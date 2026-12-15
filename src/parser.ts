@@ -26,6 +26,11 @@ export interface ParsedTodoDoc {
   style: DocStyle
   items: TodoItem[]
   itemOriginBlock: Map<string, number>
+  itemOriginHeading: Map<string, string>
+  itemOriginalRev: Map<string, string>
+  itemOriginalSnapshot: Map<string, TodoItem>
+  itemRawLines: Map<string, string[]>
+  itemExtraSubLines: Map<string, string[]>
   headerLines: string[]
   blocks: DocBlock[]
   hasManagedSections: boolean
@@ -44,6 +49,13 @@ const DEFAULT_HEADINGS: Record<DocStyle, Record<TodoSection, string>> = {
     done: '## 🟢 Completed / Dismissed'
   }
 }
+
+const INLINE_NOTE_RE = /\s+[|｜]\s+(?:📝\s*)?(?:(?:老板)?备注|note)[：:]\s*(.+)$/i
+const SUB_NOTE_RE = /^\s{2,}-\s+(?:📝\s*)?(?:(?:老板)?备注|note)[：:]\s*(.+)$/i
+const SUB_DETAIL_RE = /^\s{2,}>\s?(.*)$/
+const INDENTED_SUBLINE_RE = /^\s{2,}\S/
+const TASK_LINE_RE = /^\s*-\s+\[([ xX])\]\s+(.+)$/
+const PLACEHOLDER_RE = /^\s*<!--\s*(?:暂无条目|No items)\s*-->\s*$/i
 
 export function expandUserPath(rawPath: string, home: string = homedir()): string {
   const trimmed = (rawPath || '').trim() || '~/orca/TODO.md'
@@ -144,7 +156,6 @@ function extractLinksFromTail(line: string): { body: string; links: TodoLink[] }
   const scanned = scanMarkdownLinks(tail)
   if (scanned.length === 0) return { body: line.trim(), links: [] }
 
-  // 检查除链接外是否仅剩空白或常见连接符（· • , | /）
   let cursor = 0
   for (const l of scanned) {
     const gap = tail.slice(cursor, l.start)
@@ -192,8 +203,31 @@ function extractSuggestedBot(text: string): { cleaned: string; bot: string } {
   return { cleaned: text, bot: '' }
 }
 
-export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>): string {
+/** 解析平衡括号来源标签，如 `(Ops (CN))` 或 `（项目群（研发））`，绝不截断嵌套括号 */
+function extractBalancedSource(text: string): { source: string; rest: string } {
+  const open = text[0]
+  if (open !== '(' && open !== '（') return { source: '', rest: text }
+  const close = open === '(' ? ')' : '）'
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === open) depth++
+    else if (ch === close) {
+      depth--
+      if (depth === 0) {
+        return {
+          source: text.slice(1, i).trim(),
+          rest: text.slice(i + 1).trim()
+        }
+      }
+    }
+  }
+  return { source: '', rest: text }
+}
+
+export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>, originHeading = ''): string {
   const payload = JSON.stringify([
+    originHeading,
     item.section,
     item.checked,
     item.timestamp,
@@ -214,18 +248,39 @@ function makeStableId(seed: string, seedCounts: Map<string, number>): string {
   return count === 1 ? `td_${base}` : `td_${base}_${count}`
 }
 
-function parseSingleItem(
+interface PendingItemDraft {
+  id: string
+  section: TodoSection
+  checked: boolean
+  timestamp: string
+  title: string
+  source: string
+  detailLines: string[]
+  suggestedBot: string
+  tailLinks: TodoLink[]
+  noteLines: string[]
+  originBlockIndex: number
+  originHeading: string
+  rawLines: string[]
+  extraSubLines: string[]
+  trailingBlankCount: number
+}
+
+function parseItemHead(
   rawLine: string,
+  lineContent: string,
   section: TodoSection,
   checked: boolean,
+  originBlockIndex: number,
+  originHeading: string,
   seedCounts: Map<string, number>
-): TodoItem {
-  let work = rawLine.trim()
-  let note = ''
+): PendingItemDraft {
+  let work = lineContent.trim()
+  const noteLines: string[] = []
 
-  const inlineNoteMatch = work.match(/\s+[|｜]\s+(?:📝\s*)?(?:(?:老板)?备注|note)[：:]\s*(.+)$/i)
+  const inlineNoteMatch = work.match(INLINE_NOTE_RE)
   if (inlineNoteMatch && inlineNoteMatch.index !== undefined) {
-    note = inlineNoteMatch[1].trim()
+    noteLines.push(inlineNoteMatch[1].trim())
     work = work.slice(0, inlineNoteMatch.index).trim()
   }
 
@@ -233,7 +288,8 @@ function parseSingleItem(
   let rest = beforeLinks
 
   let timestamp = ''
-  const tsMatch = rest.match(/^`?\[([^\]]+)\]`?\s*/)
+  // 负向先行 `(?!\()` 避免把 `[PR](https://...)` 行内链接误判为时间戳 `[PR]`
+  const tsMatch = rest.match(/^`?\[([^\]]+)\]`?(?!\()\s*/)
   if (tsMatch) {
     timestamp = tsMatch[1].trim()
     rest = rest.slice(tsMatch[0].length).trim()
@@ -244,67 +300,48 @@ function parseSingleItem(
 
   let title = ''
   let source = ''
-  let detail = ''
+  let detailFirst = ''
 
-  const boldMatch = rest.match(/^\*\*([^*]+)\*\*\s*(.*)$/)
+  // 支持标题内单个 `*`（如 `Check *.ts`）与转义的 `\*\*`（如 `2 \*\* 3`）
+  const boldMatch = rest.match(/^\*\*((?:\\\*\\\*|(?!\*\*).)+)\*\*\s*(.*)$/)
   if (boldMatch) {
-    title = boldMatch[1].trim()
-    let afterTitle = boldMatch[2].trim()
-    const srcMatch = afterTitle.match(/^[（(]([^）)]+)[）)]\s*(.*)$/)
-    if (srcMatch) {
-      source = srcMatch[1].trim()
-      afterTitle = srcMatch[2].trim()
-    }
-    detail = afterTitle.replace(/^[：:]\s*/, '').trim()
+    title = boldMatch[1].replace(/\\\*\\\*/g, '**').trim()
+    const extracted = extractBalancedSource(boldMatch[2].trim())
+    source = extracted.source
+    detailFirst = extracted.rest.replace(/^[：:]\s*/, '').trim()
   } else {
     const colonIdx = rest.search(/[：:]/)
     if (colonIdx > 0 && colonIdx <= 56 && !rest.slice(0, colonIdx).includes('http')) {
       title = rest.slice(0, colonIdx).trim()
-      detail = rest.slice(colonIdx + 1).trim()
+      detailFirst = rest.slice(colonIdx + 1).trim()
     } else {
       title = rest.trim()
-      detail = ''
+      detailFirst = ''
     }
   }
 
-  const allLinks = collectAllLinks(title, detail, tailLinks)
   // 以真实 checkbox 状态为准：若在 Done 分区被手工改为 `[ ]`，不静默覆写回 done
   const effectiveSection: TodoSection = checked ? 'done' : section === 'done' ? 'todo' : section
-  // 种子包含完整首行详情与建议 Bot，确保同名不同内容任务移动分组后 ID 不互换
-  const seed = `${tailLinks[0]?.url || ''}|${title}|${timestamp}|${source}|${detail}|${suggestedBot}`
+  const seed = `${tailLinks[0]?.url || ''}|${title}|${timestamp}|${source}|${detailFirst}|${suggestedBot}`
   const id = makeStableId(seed, seedCounts)
 
-  const base: Omit<TodoItem, 'id' | 'rev'> = {
+  return {
+    id,
     section: effectiveSection,
     checked,
     timestamp,
     title: title || '(Untitled)',
     source,
-    detail,
+    detailLines: detailFirst ? [detailFirst] : [],
     suggestedBot,
-    links: allLinks,
-    note
+    tailLinks,
+    noteLines,
+    originBlockIndex,
+    originHeading,
+    rawLines: [rawLine],
+    extraSubLines: [],
+    trailingBlankCount: 0
   }
-
-  return {
-    id,
-    rev: computeItemRev(base),
-    ...base
-  }
-}
-
-function finalizeItemRev(item: TodoItem): void {
-  item.rev = computeItemRev({
-    section: item.section,
-    checked: item.checked,
-    timestamp: item.timestamp,
-    title: item.title,
-    source: item.source,
-    detail: item.detail,
-    suggestedBot: item.suggestedBot,
-    links: item.links,
-    note: item.note
-  })
 }
 
 export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'en'): ParsedTodoDoc {
@@ -316,6 +353,11 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
   let detectedStyle: DocStyle | null = null
   const items: TodoItem[] = []
   const itemOriginBlock = new Map<string, number>()
+  const itemOriginHeading = new Map<string, string>()
+  const itemOriginalRev = new Map<string, string>()
+  const itemOriginalSnapshot = new Map<string, TodoItem>()
+  const itemRawLines = new Map<string, string[]>()
+  const itemExtraSubLines = new Map<string, string[]>()
   const seedCounts = new Map<string, number>()
 
   const headerLines: string[] = []
@@ -330,12 +372,53 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
   // 代码围栏状态追踪（支持 ``` 与 ~~~，至少 3 个字符）
   let fenceChar = ''
   let fenceLen = 0
-  let lastManagedItem: TodoItem | null = null
+  let pending: PendingItemDraft | null = null
+
+  /** 延迟在单条任务完整读完后一次性汇总链接与 rev，消除长多行详情的 O(L^2) 平方开销 */
+  const flushPending = () => {
+    if (!pending) return
+    const d = pending
+    pending = null
+    // 剔除任务末尾游离空行，仅保留任务本体及紧邻/宽松附属子行
+    if (d.trailingBlankCount > 0) {
+      d.rawLines.splice(d.rawLines.length - d.trailingBlankCount, d.trailingBlankCount)
+    }
+    const detail = d.detailLines.join('\n')
+    const note = d.noteLines.join('\n')
+    const allLinks = collectAllLinks(d.title, detail, d.tailLinks)
+    const base: Omit<TodoItem, 'id' | 'rev'> = {
+      section: d.section,
+      checked: d.checked,
+      timestamp: d.timestamp,
+      title: d.title,
+      source: d.source,
+      detail,
+      suggestedBot: d.suggestedBot,
+      links: allLinks,
+      note
+    }
+    // rev 绑定来源分区标题（如 ## Todo: Team A vs Team B），杜绝同内容跨分区误删
+    const rev = computeItemRev(base, d.originHeading)
+    const item: TodoItem = { id: d.id, rev, ...base }
+    items.push(item)
+    if (d.originBlockIndex >= 0) {
+      itemOriginBlock.set(d.id, d.originBlockIndex)
+    }
+    itemOriginHeading.set(d.id, d.originHeading)
+    itemOriginalRev.set(d.id, rev)
+    // 保存字段独立快照，避免调用方原地修改 item 属性绕过变更检测，同时序列化比对零 SHA-1 开销
+    itemOriginalSnapshot.set(d.id, { ...item, links: allLinks.map((l) => ({ ...l })) })
+    itemRawLines.set(d.id, d.rawLines)
+    if (d.extraSubLines.length > 0) {
+      itemExtraSubLines.set(d.id, d.extraSubLines)
+    }
+  }
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
     const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/)
     if (fenceMatch) {
+      flushPending()
       const ch = fenceMatch[1][0]
       const flen = fenceMatch[1].length
       if (!fenceChar) {
@@ -345,7 +428,6 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
         fenceChar = ''
         fenceLen = 0
       }
-      lastManagedItem = null
       if (!seenAnyH2) headerLines.push(rawLine)
       else if (activeBlock?.kind === 'custom') activeBlock.lines.push(rawLine)
       else if (activeBlock?.kind === 'managed') {
@@ -365,10 +447,11 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
       continue
     }
 
-    // 仅在文档头部（首个 ## 分区之前且不在围栏内）的引用行解析更新时间，并记录行号避免误改代码示例
+    // 仅在文档头部（首个 ## 之前且不在围栏内）的引用行解析更新时间，并记录精确行号
     if (!seenAnyH2) {
       const updMatch = rawLine.match(/^\s*>\s*(?:最后更新|Last updated)[：:]\s*(.+)$/i)
       if (updMatch) {
+        flushPending()
         updatedAt = updMatch[1].trim()
         updatedAtLineIndex = headerLines.length
         if (rawLine.includes('最后更新')) detectedStyle = 'zh'
@@ -380,8 +463,8 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
 
     // H2 分区标题
     if (/^##\s+/.test(trimmed)) {
+      flushPending()
       seenAnyH2 = true
-      lastManagedItem = null
       currentManagedSawTask = false
       const mapped = detectManagedSection(trimmed)
       if (mapped) {
@@ -408,59 +491,71 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
       continue
     }
 
-    // 自定义分区原样保留，不把其中的列表当成托管任务篡改
+    // 自定义分区原样保留，不篡改其中的任何列表或内容
     if (activeBlock?.kind === 'custom') {
       activeBlock.lines.push(rawLine)
       continue
     }
 
-    // 托管任务续行备注与多行详情续行（允许与父任务间隔单个/多个空行，符合 Markdown 宽松列表规范）
-    if (lastManagedItem) {
-      const subNoteMatch = rawLine.match(/^\s{2,}-\s+(?:📝\s*)?(?:(?:老板)?备注|note)[：:]\s*(.+)$/i)
+    // 托管任务附属行（备注、多行详情续行、以及其他缩进子说明如 `  - team: Alpha`）
+    if (pending) {
+      const subNoteMatch = rawLine.match(SUB_NOTE_RE)
       if (subNoteMatch) {
-        const extra = subNoteMatch[1].trim()
-        lastManagedItem.note = lastManagedItem.note ? `${lastManagedItem.note}\n${extra}` : extra
-        finalizeItemRev(lastManagedItem)
+        pending.noteLines.push(subNoteMatch[1].trim())
+        pending.rawLines.push(rawLine)
+        pending.trailingBlankCount = 0
         continue
       }
-      const subDetailMatch = rawLine.match(/^\s{2,}>\s?(.*)$/)
+      const subDetailMatch = rawLine.match(SUB_DETAIL_RE)
       if (subDetailMatch) {
-        const extra = subDetailMatch[1]
-        lastManagedItem.detail = lastManagedItem.detail ? `${lastManagedItem.detail}\n${extra}` : extra
-        lastManagedItem.links = collectAllLinks(lastManagedItem.title, lastManagedItem.detail, lastManagedItem.links)
-        finalizeItemRev(lastManagedItem)
+        pending.detailLines.push(subDetailMatch[1])
+        pending.rawLines.push(rawLine)
+        pending.trailingBlankCount = 0
+        continue
+      }
+      // 保留紧跟在任务下的其他缩进子行（如 `  - team: Alpha`），避免写回时漂移到别的任务下方
+      if (INDENTED_SUBLINE_RE.test(rawLine) && !TASK_LINE_RE.test(rawLine)) {
+        pending.rawLines.push(rawLine)
+        pending.extraSubLines.push(rawLine)
+        pending.trailingBlankCount = 0
+        continue
+      }
+      // 空行不立刻切断当前任务（允许宽松列表空行后跟缩进备注）
+      if (trimmed === '') {
+        pending.rawLines.push(rawLine)
+        pending.trailingBlankCount++
         continue
       }
     }
 
     // 托管任务行
-    const taskMatch = rawLine.match(/^\s*-\s+\[([ xX])\]\s+(.+)$/)
+    const taskMatch = rawLine.match(TASK_LINE_RE)
     if (taskMatch && (activeBlock?.kind === 'managed' || !seenAnyH2)) {
+      flushPending()
       const checked = taskMatch[1].toLowerCase() === 'x'
       const sec: TodoSection = activeBlock?.kind === 'managed' ? activeBlock.section : 'todo'
+      const originHeading = activeBlock?.kind === 'managed' ? activeBlock.headingLine.trim() : ''
       if (!seenAnyH2) inManagedFlatFallback = true
-      const parsedItem = parseSingleItem(taskMatch[2], sec, checked, seedCounts)
-      items.push(parsedItem)
-      if (activeBlock?.kind === 'managed' && activeBlockIndex >= 0) {
-        itemOriginBlock.set(parsedItem.id, activeBlockIndex)
-      }
-      lastManagedItem = parsedItem
+      pending = parseItemHead(
+        rawLine,
+        taskMatch[2],
+        sec,
+        checked,
+        activeBlock?.kind === 'managed' ? activeBlockIndex : -1,
+        originHeading,
+        seedCounts
+      )
       currentManagedSawTask = true
       continue
     }
 
     // 占位注释忽略（序列化时按需重新生成）
-    if (/^\s*<!--\s*(?:暂无条目|No items)\s*-->\s*$/i.test(rawLine)) {
-      lastManagedItem = null
+    if (PLACEHOLDER_RE.test(rawLine)) {
+      flushPending()
       continue
     }
 
-    // 托管任务后的空行不切断与后续缩进备注的关联，也不当作尾部普通正文堆积
-    if (trimmed === '' && lastManagedItem) {
-      continue
-    }
-
-    lastManagedItem = null
+    flushPending()
     if (!seenAnyH2) {
       if (!inManagedFlatFallback || trimmed !== '') headerLines.push(rawLine)
     } else if (activeBlock?.kind === 'managed') {
@@ -469,6 +564,8 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
     }
   }
 
+  flushPending()
+
   const style: DocStyle = detectedStyle ?? (/[\u4e00-\u9fff]/.test(cleanMd) ? 'zh' : fallbackStyle)
   return {
     updatedAt,
@@ -476,6 +573,11 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
     style,
     items,
     itemOriginBlock,
+    itemOriginHeading,
+    itemOriginalRev,
+    itemOriginalSnapshot,
+    itemRawLines,
+    itemExtraSubLines,
     headerLines,
     blocks,
     hasManagedSections,
@@ -501,7 +603,7 @@ function sanitizeSingleLine(s: string): string {
   return s.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim()
 }
 
-function serializeItem(item: TodoItem, style: DocStyle): string {
+function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]): string {
   const mark = item.checked ? 'x' : ' '
   const parts: string[] = [`- [${mark}]`]
   const ts = sanitizeSingleLine(item.timestamp)
@@ -509,11 +611,18 @@ function serializeItem(item: TodoItem, style: DocStyle): string {
     parts.push(`\`[${ts}]\``)
   }
 
-  const titleClean = sanitizeSingleLine(item.title).replace(/\*\*/g, '').trim() || '(Untitled)'
-  const sourceClean = sanitizeSingleLine(item.source).replace(/[（）()]/g, '')
+  // 转义标题中的 `**` 为 `\*\*`，保持 CommonMark 渲染与无损反解
+  const titleClean = sanitizeSingleLine(item.title).replace(/\*\*/g, '\\*\\*').trim() || '(Untitled)'
+  const sourceClean = sanitizeSingleLine(item.source)
   const detailLines = (item.detail || '').replace(/\r\n?/g, '\n').split('\n')
-  const detailFirst = detailLines[0].trim()
-  const detailRest = detailLines.slice(1)
+  let detailFirst = detailLines[0].trim()
+  let detailRest = detailLines.slice(1)
+
+  // 若首行详情含行内备注分隔语法（如 `review | Note: literally`）或易触发尾部箭头误拆，安全下沉为可逆 `  > ` 续行
+  if (detailFirst && (INLINE_NOTE_RE.test(` ${detailFirst}`) || extractSuggestedBot(` ${detailFirst}`).bot !== '')) {
+    detailRest = [detailFirst, ...detailRest]
+    detailFirst = ''
+  }
 
   let mainText = `**${titleClean}**`
   if (sourceClean) {
@@ -531,7 +640,7 @@ function serializeItem(item: TodoItem, style: DocStyle): string {
 
   // 基于实际已解析出的内联链接 URL 集合精确去重（避免子串误判）
   const inlineUrls = new Set([
-    ...scanMarkdownLinks(titleClean).map((l) => l.url),
+    ...scanMarkdownLinks(item.title).map((l) => l.url),
     ...scanMarkdownLinks(item.detail || '').map((l) => l.url)
   ])
   const extraLinks = item.links.filter((l) => /^https?:\/\//i.test(l.url.trim()) && !inlineUrls.has(l.url.trim()))
@@ -544,7 +653,6 @@ function serializeItem(item: TodoItem, style: DocStyle): string {
 
   const outLines = [parts.join(' ')]
 
-  // 多行详情使用可逆缩进引用续行，既不破坏 Markdown 渲染也不可能伪造新任务/标题
   for (const dl of detailRest) {
     outLines.push(`  > ${dl}`)
   }
@@ -556,6 +664,13 @@ function serializeItem(item: TodoItem, style: DocStyle): string {
       if (trimmed) outLines.push(`${notePrefix}${trimmed}`)
     }
   }
+
+  if (extraSubLines && extraSubLines.length > 0) {
+    for (const sub of extraSubLines) {
+      outLines.push(sub)
+    }
+  }
+
   return outLines.join('\n')
 }
 
@@ -574,7 +689,6 @@ function updateHeaderTimestamp(
   updatedAtLineIndex = -1
 ): string[] {
   const next = headerLines.slice()
-  // 仅替换解析阶段确认（且不在代码围栏内）的时间戳行，绝不误改头部代码示例
   if (updatedAtLineIndex >= 0 && updatedAtLineIndex < next.length) {
     next[updatedAtLineIndex] = style === 'zh' ? `> 最后更新：${updatedAt}` : `> Last updated: ${updatedAt}`
   }
@@ -605,8 +719,7 @@ export function serializeTodoMarkdownDetailed(
   style: DocStyle = 'en',
   existingDoc?: ParsedTodoDoc
 ): { markdown: string; emittedIds: string[] } {
-  // 按原始托管块索引独立分桶，完整保留同名同类型分区（如 ## Todo: Team A 与 ## Todo: Team B）的标题与各自任务归属
-  const blockBuckets = new Map<number, TodoItem[]>()
+  const blockBuckets = new Map<number, { item: TodoItem; unchanged: boolean }[]>()
   const firstBlockForSection = new Map<TodoSection, number>()
   if (existingDoc) {
     existingDoc.blocks.forEach((b, idx) => {
@@ -617,29 +730,44 @@ export function serializeTodoMarkdownDetailed(
     })
   }
 
-  const fallbackBuckets: Record<TodoSection, TodoItem[]> = {
+  const fallbackBuckets: Record<TodoSection, { item: TodoItem; unchanged: boolean }[]> = {
     urgent: [],
     todo: [],
     done: []
   }
 
   for (const item of items) {
-    // 严格以 checked 为准，未勾选条目绝不静默标为完成
     const targetSec: TodoSection = item.checked ? 'done' : item.section === 'urgent' ? 'urgent' : 'todo'
     const normalized: TodoItem = { ...item, section: targetSec, checked: targetSec === 'done' }
     const origIdx = existingDoc?.itemOriginBlock.get(item.id)
+    const origSnap = existingDoc?.itemOriginalSnapshot.get(item.id)
+    // 零哈希字段级比对：既免疫原地修改对象，又避免 5,000 条场景计算无谓 SHA-1
+    const unchanged =
+      origSnap !== undefined &&
+      existingDoc?.itemRawLines.has(item.id) === true &&
+      origSnap.section === normalized.section &&
+      origSnap.checked === normalized.checked &&
+      origSnap.timestamp === normalized.timestamp &&
+      origSnap.title === normalized.title &&
+      origSnap.source === normalized.source &&
+      origSnap.detail === normalized.detail &&
+      origSnap.suggestedBot === normalized.suggestedBot &&
+      origSnap.note === normalized.note &&
+      origSnap.links.length === normalized.links.length &&
+      origSnap.links.every((l, idx) => l.label === normalized.links[idx]?.label && l.url === normalized.links[idx]?.url)
+
     if (origIdx !== undefined) {
       const origBlock = existingDoc?.blocks[origIdx]
       if (origBlock?.kind === 'managed' && origBlock.section === targetSec) {
-        blockBuckets.get(origIdx)!.push(normalized)
+        blockBuckets.get(origIdx)!.push({ item: normalized, unchanged })
         continue
       }
     }
     const primaryIdx = firstBlockForSection.get(targetSec)
     if (primaryIdx !== undefined) {
-      blockBuckets.get(primaryIdx)!.push(normalized)
+      blockBuckets.get(primaryIdx)!.push({ item: normalized, unchanged })
     } else {
-      fallbackBuckets[targetSec].push(normalized)
+      fallbackBuckets[targetSec].push({ item: normalized, unchanged })
     }
   }
 
@@ -660,7 +788,7 @@ export function serializeTodoMarkdownDetailed(
     headingLine: string,
     preamble: string[],
     trailing: string[],
-    list: TodoItem[]
+    list: { item: TodoItem; unchanged: boolean }[]
   ) => {
     out.push(headingLine, '')
     const pre = trimBlankEdges(preamble)
@@ -668,9 +796,14 @@ export function serializeTodoMarkdownDetailed(
     if (list.length === 0) {
       out.push(style === 'zh' ? '<!-- 暂无条目 -->' : '<!-- No items -->')
     } else {
-      for (const item of list) {
-        out.push(serializeItem(item, style))
-        emittedIds.push(item.id)
+      for (const entry of list) {
+        if (entry.unchanged) {
+          const raw = existingDoc!.itemRawLines.get(entry.item.id)!
+          out.push(raw.join('\n'))
+        } else {
+          out.push(serializeItem(entry.item, style, existingDoc?.itemExtraSubLines.get(entry.item.id)))
+        }
+        emittedIds.push(entry.item.id)
       }
     }
     const post = trimBlankEdges(trailing)
@@ -696,7 +829,6 @@ export function serializeTodoMarkdownDetailed(
     })
   }
 
-  // 补齐缺失的标准分区
   for (const sec of ['urgent', 'todo', 'done'] as const) {
     if (!emittedSections.has(sec)) {
       if (!existingDoc || existingDoc.blocks.length === 0 || fallbackBuckets[sec].length > 0 || existingDoc.hasManagedSections) {

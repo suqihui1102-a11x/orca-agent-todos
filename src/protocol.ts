@@ -54,6 +54,7 @@ export type TodoBoard = {
   lastMutatedId?: string
   lastMutatedRev?: string
   conflict?: string
+  configWarning?: string
   storageError?: string
   error?: string
 }

@@ -1,0 +1,198 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import { formatShortTimestampLocal } from '../parser'
+import type { PendingChange } from '../protocol'
+import { hashText } from './disk'
+
+export const MAX_PENDING_CHANGES = 25
+
+function pendingStorageKey(ledgerPath: string): string {
+  return `pending:${hashText(ledgerPath).slice(0, 16)}`
+}
+
+function isPendingChangeRecord(x: unknown): x is PendingChange {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false
+  const rec = x as Record<string, unknown>
+  return typeof rec.id === 'string' && typeof rec.at === 'string' && typeof rec.summary === 'string'
+}
+
+export type LegacyPendingRecord = {
+  at: string
+  summary: string
+}
+
+export function createPendingStore(orca: OrcaWorkerApi) {
+  // 按台账追踪正在 CLI 发送中的变更 ID，防止多面板/并发请求重复派发同一批编辑
+  const inFlightByLedger = new Map<string, Set<string>>()
+
+  function getInFlightSet(ledgerPath: string): Set<string> {
+    let set = inFlightByLedger.get(ledgerPath)
+    if (!set) {
+      set = new Set<string>()
+      inFlightByLedger.set(ledgerPath, set)
+    }
+    return set
+  }
+
+  function markInFlight(ledgerPath: string, ids: string[]): void {
+    const set = getInFlightSet(ledgerPath)
+    for (const id of ids) set.add(id)
+  }
+
+  function releaseInFlight(ledgerPath: string, ids: string[]): void {
+    const set = inFlightByLedger.get(ledgerPath)
+    if (!set) return
+    for (const id of ids) set.delete(id)
+    if (set.size === 0) inFlightByLedger.delete(ledgerPath)
+  }
+
+  function filterNotInFlight(ledgerPath: string, items: PendingChange[]): PendingChange[] {
+    const set = inFlightByLedger.get(ledgerPath)
+    if (!set || set.size === 0) return items
+    return items.filter((c) => !set.has(c.id))
+  }
+
+  async function read(ledgerPath: string): Promise<{ ok: boolean; items: PendingChange[]; error?: string }> {
+    const key = pendingStorageKey(ledgerPath)
+    try {
+      const raw = await orca.storage.get(key)
+      if (raw == null || !Array.isArray(raw)) return { ok: true, items: [] }
+      return { ok: true, items: raw.filter(isPendingChangeRecord) }
+    } catch (e) {
+      return { ok: false, items: [], error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  async function write(ledgerPath: string, changes: PendingChange[]): Promise<{ ok: boolean; error?: string }> {
+    const key = pendingStorageKey(ledgerPath)
+    try {
+      const payload = changes.slice(-MAX_PENDING_CHANGES).map((c) => ({ id: c.id, at: c.at, summary: c.summary }))
+      await orca.storage.set(key, payload)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  async function append(ledgerPath: string, summary: string): Promise<{ items: PendingChange[]; storageError?: string }> {
+    const prev = await read(ledgerPath)
+    if (!prev.ok) {
+      // 读取失败绝不用空数组覆盖已有存储
+      return { items: [], storageError: `Pending queue read failed: ${prev.error}` }
+    }
+    const nextItem: PendingChange = {
+      id: `chg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      at: formatShortTimestampLocal(),
+      summary
+    }
+    const next = [...prev.items, nextItem].slice(-MAX_PENDING_CHANGES)
+    const saved = await write(ledgerPath, next)
+    if (!saved.ok) {
+      return { items: prev.items, storageError: `Pending queue write failed: ${saved.error}` }
+    }
+    return { items: next }
+  }
+
+  async function ackSentIds(ledgerPath: string, sentIds: string[]): Promise<{ storageError?: string }> {
+    const sentSet = new Set(sentIds)
+    const latest = await read(ledgerPath)
+    if (!latest.ok) {
+      return { storageError: `Pending queue read failed after notify: ${latest.error}` }
+    }
+    // 仅移除本次实际发送的那批 ID，绝不误删发送期间新产生的编辑
+    const remaining = latest.items.filter((c) => !sentSet.has(c.id))
+    const saved = await write(ledgerPath, remaining)
+    if (!saved.ok) {
+      return { storageError: `Pending queue clear failed after notify: ${saved.error}` }
+    }
+    return {}
+  }
+
+  async function readLegacy(): Promise<LegacyPendingRecord[]> {
+    try {
+      const raw = await orca.storage.get('pendingChanges')
+      if (!Array.isArray(raw)) return []
+      const out: LegacyPendingRecord[] = []
+      for (const x of raw) {
+        if (!x || typeof x !== 'object' || Array.isArray(x)) continue
+        const r = x as Record<string, unknown>
+        if (typeof r.at === 'string' && typeof r.summary === 'string') {
+          out.push({ at: r.at, summary: r.summary })
+        }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  async function writeLegacy(items: LegacyPendingRecord[]): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await orca.storage.set(
+        'pendingChanges',
+        items.map((x) => ({ at: x.at, summary: x.summary }))
+      )
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  /**
+   * 按当前队列剩余容量安全迁移 v0.1 遗留记录：
+   * 只移除实际成功落盘进当前台账的那部分遗留项；容量不足时保留剩余项并显式提示，绝不静默截断丢数据
+   */
+  async function adoptLegacy(ledgerPath: string): Promise<{ migratedCount: number; remainingLegacy: number; storageError?: string }> {
+    const legacy = await readLegacy()
+    if (legacy.length === 0) return { migratedCount: 0, remainingLegacy: 0 }
+
+    const cur = await read(ledgerPath)
+    if (!cur.ok) {
+      return { migratedCount: 0, remainingLegacy: legacy.length, storageError: `Pending queue read failed: ${cur.error}` }
+    }
+
+    const availableSlots = Math.max(0, MAX_PENDING_CHANGES - cur.items.length)
+    if (availableSlots === 0) {
+      return {
+        migratedCount: 0,
+        remainingLegacy: legacy.length,
+        storageError: `Pending queue is full (${MAX_PENDING_CHANGES}/${MAX_PENDING_CHANGES}); sync or clear current edits before attaching legacy records.`
+      }
+    }
+
+    const toAdopt = legacy.slice(0, availableSlots)
+    const leftover = legacy.slice(availableSlots)
+    const migrated: PendingChange[] = toAdopt.map((l, idx) => ({
+      id: `leg_${Date.now()}_${idx}`,
+      at: l.at,
+      summary: l.summary
+    }))
+    const saved = await write(ledgerPath, [...migrated, ...cur.items])
+    if (!saved.ok) {
+      return { migratedCount: 0, remainingLegacy: legacy.length, storageError: `Pending queue migrate failed: ${saved.error}` }
+    }
+
+    const updatedLegacy = await writeLegacy(leftover)
+    const partialWarning =
+      leftover.length > 0
+        ? `Attached ${toAdopt.length} legacy edit(s); ${leftover.length} left because queue reached ${MAX_PENDING_CHANGES} items.`
+        : undefined
+    return {
+      migratedCount: toAdopt.length,
+      remainingLegacy: leftover.length,
+      storageError: !updatedLegacy.ok ? `Legacy cleanup failed: ${updatedLegacy.error}` : partialWarning
+    }
+  }
+
+  return {
+    read,
+    write,
+    append,
+    ackSentIds,
+    readLegacy,
+    dismissLegacy: () => writeLegacy([]),
+    adoptLegacy,
+    markInFlight,
+    releaseInFlight,
+    filterNotInFlight
+  }
+}

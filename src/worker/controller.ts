@@ -1,0 +1,789 @@
+import { execFile } from 'node:child_process'
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, extname } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { getEffectiveLocale } from '../i18n'
+import { defaultCliRunner, type CliRunner } from '../orca-cli'
+import {
+  expandUserPath,
+  formatNowLocal,
+  parseTodoMarkdown,
+  serializeTodoMarkdown,
+  serializeTodoMarkdownDetailed,
+  styleFromLocale,
+  type DocStyle,
+  type ParsedTodoDoc
+} from '../parser'
+import type {
+  LanguageMode,
+  NotifyAgentInput,
+  NotifyAgentResult,
+  PluginConfig,
+  SaveSettingsInput,
+  TodoBoard,
+  TodoDeleteInput,
+  TodoLoadInput,
+  TodoMoveInput,
+  TodoToggleInput,
+  TodoUpsertInput
+} from '../protocol'
+import {
+  buildBoardObject,
+  capBoardDual,
+  capBoardForIpc,
+  observableFingerprint,
+  POST_MAX_BYTES,
+  RESPONSE_MAX_BYTES
+} from './board'
+import { createBotService } from './bots'
+import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
+import {
+  applyDeleteMutation,
+  applyMoveMutation,
+  applyToggleMutation,
+  applyUpsertMutation,
+  type MutationOutcome
+} from './mutations'
+import { createPendingStore } from './pending'
+import { createStatusService } from './status'
+import { createLedgerWatcher } from './watcher'
+
+const DEFAULT_TODO_PATH = '~/orca/TODO.md'
+const ALLOWED_OPEN_EXTS = new Set(['.md', '.markdown', '.txt'])
+
+function clampPollSec(v: unknown): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 5
+  return Math.max(2, Math.min(120, n))
+}
+
+function normalizeLanguage(v: unknown): LanguageMode {
+  return v === 'en' || v === 'zh-CN' || v === 'auto' ? v : 'auto'
+}
+
+export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = defaultCliRunner) {
+  let config: PluginConfig = {
+    todoFilePath: DEFAULT_TODO_PATH,
+    resolvedFilePath: expandUserPath(DEFAULT_TODO_PATH),
+    defaultBot: '',
+    language: 'auto',
+    notifyOnUrgent: true,
+    pollIntervalSec: 5
+  }
+
+  const disk = createDiskReader()
+  const pendingStore = createPendingStore(orca)
+  const botsService = createBotService(runner)
+  const statusService = createStatusService(orca)
+
+  let docStyle: DocStyle = 'en'
+  let cachedDocHash = ''
+  let cachedDocPath = ''
+  let cachedFileExists = false
+  let cachedParsed: ParsedTodoDoc | null = null
+  let lastBroadcastFp = ''
+  let configWarning: string | undefined
+
+  // 全局唯一串行事务队列：保护配置切换、读写校验、pending 更新与 openRawFile 强一致
+  let txChain: Promise<unknown> = Promise.resolve()
+  function withTxLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = txChain.then(fn, fn)
+    txChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  let initPromise: Promise<void> | null = null
+  function ensureInitialized(): Promise<void> {
+    if (!initPromise) {
+      initPromise = start()
+    }
+    return initPromise
+  }
+
+  const ledgerWatcher = createLedgerWatcher({
+    getTargetPath: () => {
+      const sym = resolveSymlinkTargetSync(config.resolvedFilePath)
+      return sym.ok ? sym.targetPath : config.resolvedFilePath
+    },
+    getPollIntervalSec: () => config.pollIntervalSec,
+    onExternalTick: () =>
+      withTxLock(async () => {
+        await refreshInternal({ broadcastOnly: true, checkNewUrgent: true, useStatCache: true })
+      }),
+    onLog: (msg) => orca.log(msg)
+  })
+
+  async function loadSettingsPreserveOnFailure(): Promise<void> {
+    const readOne = async (key: string): Promise<{ ok: boolean; value: unknown }> => {
+      try {
+        return { ok: true, value: await orca.settings.get(key) }
+      } catch (e) {
+        configWarning = `Settings read warning (${key}): ${e instanceof Error ? e.message : String(e)}`
+        return { ok: false, value: undefined }
+      }
+    }
+
+    const [fpRes, botRes, langRes, notifyRes, pollRes] = await Promise.all([
+      readOne('todoFilePath'),
+      readOne('defaultBot'),
+      readOne('language'),
+      readOne('notifyOnUrgent'),
+      readOne('pollIntervalSec')
+    ])
+
+    if (fpRes.ok && botRes.ok && langRes.ok && notifyRes.ok && pollRes.ok) {
+      configWarning = undefined
+    }
+
+    const todoFilePath = fpRes.ok
+      ? typeof fpRes.value === 'string' && fpRes.value.trim()
+        ? fpRes.value.trim()
+        : DEFAULT_TODO_PATH
+      : config.todoFilePath
+    const nextResolved = expandUserPath(todoFilePath)
+
+    if (nextResolved !== config.resolvedFilePath) {
+      statusService.resetUrgentBaseline()
+      disk.invalidate()
+      cachedDocHash = ''
+      cachedDocPath = ''
+      cachedParsed = null
+    }
+
+    config = {
+      todoFilePath,
+      resolvedFilePath: nextResolved,
+      defaultBot: botRes.ok ? (typeof botRes.value === 'string' ? botRes.value.trim() : '') : config.defaultBot,
+      language: langRes.ok ? normalizeLanguage(langRes.value) : config.language,
+      notifyOnUrgent: notifyRes.ok ? notifyRes.value !== false : config.notifyOnUrgent,
+      pollIntervalSec: pollRes.ok ? clampPollSec(pollRes.value) : config.pollIntervalSec
+    }
+  }
+
+  function parseCached(snap: DiskSnapshot): ParsedTodoDoc {
+    const fallbackStyle = styleFromLocale(getEffectiveLocale(config.language))
+    if (snap.error) {
+      return parseTodoMarkdown('', fallbackStyle)
+    }
+    if (
+      cachedParsed &&
+      cachedDocPath === snap.targetPath &&
+      cachedDocHash === snap.docHash &&
+      cachedFileExists === snap.fileExists
+    ) {
+      return cachedParsed
+    }
+    const text = snap.fileExists ? snap.raw : serializeTodoMarkdown([], formatNowLocal(), fallbackStyle)
+    const parsed = parseTodoMarkdown(text, fallbackStyle)
+    cachedDocPath = snap.targetPath
+    cachedDocHash = snap.docHash
+    cachedFileExists = snap.fileExists
+    cachedParsed = parsed
+    docStyle = parsed.style
+    return parsed
+  }
+
+  async function publishBroadcastIfNeeded(fullBoard: TodoBoard, preCappedPost?: TodoBoard, forceBroadcast = false): Promise<void> {
+    await statusService.updateStatusBar(fullBoard, config, docStyle)
+    const fp = observableFingerprint(fullBoard)
+    if (forceBroadcast || fp !== lastBroadcastFp) {
+      lastBroadcastFp = fp
+      orca.panels.post('todos.changed', preCappedPost ?? capBoardForIpc(fullBoard, POST_MAX_BYTES))
+    }
+  }
+
+  async function refreshInternal(options: {
+    broadcast?: boolean
+    broadcastOnly?: boolean
+    checkNewUrgent?: boolean
+    refreshBots?: boolean
+    initUrgentBaseline?: boolean
+    useStatCache?: boolean
+    limit?: number
+    extraStorageError?: string
+  } = {}): Promise<{ fullBoard: TodoBoard; responseBoard: TodoBoard }> {
+    const snap = disk.readSync(config.resolvedFilePath, { useStatCache: options.useStatCache })
+    const ledgerPath = snap.targetPath
+
+    const [pendingRes, legacyPending, bots] = await Promise.all([
+      pendingStore.read(ledgerPath),
+      pendingStore.readLegacy(),
+      options.refreshBots ? botsService.discover(true) : Promise.resolve(botsService.getCached())
+    ])
+
+    const parsed = parseCached(snap)
+    const currentUrgent = snap.error ? [] : parsed.items.filter((i) => i.section === 'urgent' && !i.checked)
+
+    await statusService.handleUrgentNotifications(ledgerPath, currentUrgent, config, docStyle, {
+      initBaseline: options.initUrgentBaseline,
+      checkNewUrgent: options.checkNewUrgent,
+      hasError: Boolean(snap.error)
+    })
+
+    const fullBoard = buildBoardObject(
+      ledgerPath,
+      snap,
+      parsed,
+      pendingRes.items,
+      bots,
+      botsService.resolveDefaultBot(config.defaultBot, bots),
+      config,
+      {
+        legacyPendingCount: legacyPending.length,
+        configWarning,
+        storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
+      }
+    )
+
+    // 后台 watcher / poll 刷新无人消费 750 KiB 响应，直接跳过响应裁剪省去大量 CPU
+    if (options.broadcastOnly) {
+      await publishBroadcastIfNeeded(fullBoard, undefined, false)
+      return { fullBoard, responseBoard: fullBoard }
+    }
+
+    if (options.broadcast) {
+      const fp = observableFingerprint(fullBoard)
+      if (fp !== lastBroadcastFp) {
+        const { postBoard, responseBoard } = options.limit
+          ? { postBoard: capBoardForIpc(fullBoard, POST_MAX_BYTES), responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
+          : capBoardDual(fullBoard)
+        await publishBroadcastIfNeeded(fullBoard, postBoard, true)
+        return { fullBoard, responseBoard }
+      }
+      await statusService.updateStatusBar(fullBoard, config, docStyle)
+      return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
+    }
+
+    await statusService.updateStatusBar(fullBoard, config, docStyle)
+    return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
+  }
+
+  /** 在单次串行事务内执行同步直读 → 变更 → 往返完整性验证 → 原子写盘 */
+  function mutateTodoLedger(
+    expectedFilePath: string | undefined,
+    mutator: (doc: ParsedTodoDoc, snap: DiskSnapshot) => MutationOutcome
+  ): Promise<TodoBoard> {
+    return withTxLock(async () => {
+      const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+      const ledgerPath = snap.targetPath
+
+      if (expectedFilePath && expectedFilePath !== ledgerPath) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return { ...responseBoard, conflict: 'Active TODO file changed; refreshed latest ledger.' }
+      }
+
+      if (snap.error) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return {
+          ...responseBoard,
+          error: snap.error,
+          conflict: `Write blocked — cannot read TODO file: ${snap.error}`
+        }
+      }
+
+      const parsed = parseCached(snap)
+      if (snap.fileExists && parsed.hasUnclosedFence) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return {
+          ...responseBoard,
+          conflict: 'Cannot safely write TODO file: an unclosed Markdown code fence (``` or ~~~) was detected. Please close it first.'
+        }
+      }
+
+      const outcome = mutator(parsed, snap)
+      if (outcome.conflict || !outcome.items) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return { ...responseBoard, ...(outcome.conflict ? { conflict: outcome.conflict } : {}) }
+      }
+
+      const updatedAt = formatNowLocal()
+      const writeStyle: DocStyle = config.language === 'zh-CN' ? 'zh' : config.language === 'en' ? 'en' : parsed.style
+      const { markdown: nextMd, emittedIds } = serializeTodoMarkdownDetailed(
+        outcome.items,
+        updatedAt,
+        writeStyle,
+        snap.fileExists ? parsed : undefined
+      )
+
+      // 落盘前完整性验证：既校验总条数，也校验本次修改条目的核心字段往返无损
+      const reparsed = parseTodoMarkdown(nextMd, writeStyle)
+      if (reparsed.items.length !== outcome.items.length) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return {
+          ...responseBoard,
+          conflict: 'Aborted save: serialized Markdown round-trip item count mismatch (possible malformed fence/structure).'
+        }
+      }
+
+      let lastMutatedId: string | undefined
+      let lastMutatedRev: string | undefined
+      if (outcome.trackInputId) {
+        const emittedPos = emittedIds.indexOf(outcome.trackInputId)
+        if (emittedPos >= 0 && emittedPos < reparsed.items.length) {
+          const roundItem = reparsed.items[emittedPos]
+          if (
+            outcome.mutatedExpected &&
+            (roundItem.title !== outcome.mutatedExpected.title ||
+              roundItem.checked !== outcome.mutatedExpected.checked ||
+              roundItem.section !== outcome.mutatedExpected.section ||
+              roundItem.note !== outcome.mutatedExpected.note)
+          ) {
+            const { responseBoard } = await refreshInternal({ broadcast: true })
+            return {
+              ...responseBoard,
+              conflict: 'Aborted save: Markdown serialization could not round-trip the edited fields losslessly.'
+            }
+          }
+          lastMutatedId = roundItem.id
+          lastMutatedRev = roundItem.rev
+        }
+      }
+
+      try {
+        writeAtomicSync(
+          snap.targetPath,
+          nextMd,
+          snap.mode,
+          snap.fileExists ? { existed: true, hash: snap.docHash } : { existed: false }
+        )
+      } catch (e) {
+        if (e instanceof Error && e.message === 'CONFLICT_EXTERNAL_WRITE') {
+          disk.invalidate()
+          const { responseBoard } = await refreshInternal({ broadcast: true, checkNewUrgent: true })
+          return {
+            ...responseBoard,
+            conflict: 'TODO file was created, modified, or removed externally while saving; refreshed latest content.'
+          }
+        }
+        throw e
+      }
+
+      disk.invalidate()
+      ledgerWatcher.ensureWatcher()
+
+      const nextSnap: DiskSnapshot = {
+        fileExists: true,
+        raw: nextMd,
+        docHash: hashText(nextMd),
+        targetPath: snap.targetPath,
+        mode: snap.mode
+      }
+      cachedDocPath = nextSnap.targetPath
+      cachedDocHash = nextSnap.docHash
+      cachedFileExists = true
+      cachedParsed = reparsed
+      docStyle = reparsed.style
+
+      // 仅消费本次自身实际新增/移入紧急区的单条 ID，避免吞掉防抖窗口内外部新增的紧急项
+      if (lastMutatedId && outcome.mutatedExpected?.isNewUrgent) {
+        statusService.recordSelfUrgent(ledgerPath, lastMutatedId)
+      }
+
+      const [pendingResult, legacyPending] = await Promise.all([
+        outcome.summary
+          ? pendingStore.append(ledgerPath, outcome.summary)
+          : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, storageError: r.ok ? undefined : r.error })),
+        pendingStore.readLegacy()
+      ])
+
+      const bots = botsService.getCached()
+      const fullBoard = buildBoardObject(
+        ledgerPath,
+        nextSnap,
+        reparsed,
+        pendingResult.items,
+        bots,
+        botsService.resolveDefaultBot(config.defaultBot, bots),
+        config,
+        {
+          lastMutatedId,
+          lastMutatedRev,
+          legacyPendingCount: legacyPending.length,
+          configWarning,
+          storageError: pendingResult.storageError
+        }
+      )
+
+      // 单次扫描同时算出 200 KiB 广播包与 750 KiB 响应包
+      const { postBoard, responseBoard } = capBoardDual(fullBoard)
+      await publishBroadcastIfNeeded(fullBoard, postBoard, true)
+      return responseBoard
+    })
+  }
+
+  async function openPanel(): Promise<void> {
+    const listRes = await runner(['plugin', 'list', '--json'], 8_000)
+    if (!listRes.ok) {
+      orca.log(`openPanel plugin list failed: ${listRes.stderr}`)
+      return
+    }
+    try {
+      const parsed = JSON.parse(listRes.stdout) as { result?: { plugins?: { pluginKey?: unknown }[] } }
+      const key = parsed.result?.plugins
+        ?.map((p) => p.pluginKey)
+        .find((k): k is string => typeof k === 'string' && k.endsWith('.agent-todos'))
+      if (key) {
+        await runner(['plugin', 'open', key, '--panel', 'todos', '--json'], 8_000)
+      }
+    } catch (e) {
+      orca.log(`openPanel parse error: ${String(e)}`)
+    }
+  }
+
+  async function findOwningWorkspacePath(filePath: string): Promise<string | null> {
+    const res = await runner(['worktree', 'ps', '--limit', '100', '--json'], 6_000)
+    if (!res.ok) return null
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        result?: { worktrees?: { path?: unknown }[]; workspaces?: { path?: unknown; folderPath?: unknown }[] }
+      }
+      const rawPaths: string[] = []
+      for (const w of parsed.result?.worktrees ?? []) {
+        if (typeof w?.path === 'string') rawPaths.push(w.path)
+      }
+      for (const w of parsed.result?.workspaces ?? []) {
+        if (typeof w?.path === 'string') rawPaths.push(w.path)
+        if (typeof w?.folderPath === 'string') rawPaths.push(w.folderPath)
+      }
+      const normFile = filePath.replace(/\\/g, '/')
+      let best: string | null = null
+      for (const p of rawPaths) {
+        const normP = p.replace(/\\/g, '/').replace(/\/+$/, '')
+        if (normFile === normP || normFile.startsWith(`${normP}/`)) {
+          if (!best || normP.length > best.length) best = p
+        }
+      }
+      return best
+    } catch {
+      return null
+    }
+  }
+
+  async function openRawFile(): Promise<{ ok: boolean; error?: string }> {
+    await ensureInitialized()
+    const targetPath = await withTxLock(async () => {
+      const fp = config.resolvedFilePath
+      const sym = resolveSymlinkTargetSync(fp)
+      if (!sym.ok) throw new Error(sym.error)
+      const realFp = sym.targetPath
+      const ext = extname(fp).toLowerCase()
+      const realExt = extname(realFp).toLowerCase()
+      if (!ALLOWED_OPEN_EXTS.has(ext) || !ALLOWED_OPEN_EXTS.has(realExt)) {
+        throw new Error(`Refusing to open non-document file (${realExt || ext || 'no extension'}): ${realFp}`)
+      }
+      const dir = dirname(realFp)
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      if (!existsSync(realFp)) {
+        const style = styleFromLocale(getEffectiveLocale(config.language))
+        const emptyMd = serializeTodoMarkdown([], formatNowLocal(), style)
+        try {
+          writeFileSync(realFp, emptyMd, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+          disk.invalidate()
+          ledgerWatcher.ensureWatcher()
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException)?.code !== 'EEXIST') throw e
+        }
+      }
+      const st = statSync(realFp)
+      if (!st.isFile()) throw new Error(`Target is not a regular file: ${realFp}`)
+      return realFp
+    }).catch((e) => ({ err: e instanceof Error ? e.message : String(e) }))
+
+    if (typeof targetPath !== 'string') {
+      return { ok: false, error: targetPath.err }
+    }
+
+    const wsRoot = await findOwningWorkspacePath(targetPath)
+    if (wsRoot) {
+      const res = await runner(['file', 'open', targetPath, '--worktree', `path:${wsRoot}`, '--focus', '--json'], 8_000)
+      if (res.ok) return { ok: true }
+    }
+
+    let cur = dirname(targetPath)
+    for (let depth = 0; depth < 3; depth++) {
+      if (!cur || cur === dirname(cur)) break
+      const res = await runner(['file', 'open', targetPath, '--worktree', `path:${cur}`, '--focus', '--json'], 6_000)
+      if (res.ok) return { ok: true }
+      cur = dirname(cur)
+    }
+
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
+      return new Promise((resolveOpen) => {
+        execFile(opener, [targetPath], { timeout: 6_000 }, (err) => {
+          if (err) resolveOpen({ ok: false, error: err.message })
+          else resolveOpen({ ok: true })
+        })
+      })
+    }
+    if (process.platform === 'win32') {
+      return new Promise((resolveOpen) => {
+        execFile('cmd.exe', ['/c', 'start', '', targetPath], { timeout: 6_000 }, (err) => {
+          if (err) resolveOpen({ ok: false, error: err.message })
+          else resolveOpen({ ok: true })
+        })
+      })
+    }
+    return { ok: false, error: 'Unsupported platform for opening file externally.' }
+  }
+
+  async function notifyAgent(input: NotifyAgentInput): Promise<NotifyAgentResult> {
+    await ensureInitialized()
+
+    // 在进入事务锁前完成异步 Bot 发现，避免阻塞后续读写或造成发现窗口期内的陈旧快照
+    const bots = await botsService.discover(false)
+
+    type NotifyPrep =
+      | { ok: false; error: string }
+      | { ok: true; ledgerPath: string; targetBot: string; subject: string; body: string; sentChangeIds: string[]; isZh: boolean }
+
+    const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
+      const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+      const ledgerPath = snap.targetPath
+      const isZh = getEffectiveLocale(config.language, docStyle === 'zh' ? 'zh-CN' : 'en') === 'zh-CN'
+
+      if (input.expectedFilePath && input.expectedFilePath !== ledgerPath) {
+        return {
+          ok: false,
+          error: isZh ? '台账路径已切换，面板已刷新，请确认后再发送。' : 'Active TODO file changed; please refresh and retry.'
+        }
+      }
+      if (snap.error) return { ok: false, error: snap.error }
+
+      const parsed = parseCached(snap)
+      const targetBot = (input.targetBot || botsService.resolveDefaultBot(config.defaultBot, bots)).trim()
+      if (!targetBot) {
+        return { ok: false, error: isZh ? '未配置或未发现可用的目标 Bot。' : 'No available target Orca bot found.' }
+      }
+      if (/[\r\n\0]/.test(targetBot)) {
+        return { ok: false, error: 'Invalid target bot name.' }
+      }
+
+      const instruction = (input.instruction || '').trim()
+
+      if (input.itemId) {
+        const item = parsed.items.find((i) => i.id === input.itemId)
+        if (!item) {
+          return {
+            ok: false,
+            error: isZh ? '该待办已被删除或修改，请刷新确认后再发送。' : 'This item was removed or changed externally. Please refresh first.'
+          }
+        }
+        if (input.expectedItemRev && item.rev !== input.expectedItemRev) {
+          return {
+            ok: false,
+            error: isZh ? '该待办内容已被外部更新，面板已刷新，请重新确认后再发送。' : 'This item was updated externally. Please review the latest text before sending.'
+          }
+        }
+        const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh)
+        return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds: [], isZh }
+      }
+
+      const pendingRes = await pendingStore.read(ledgerPath)
+      if (!pendingRes.ok) {
+        return { ok: false, error: `Pending queue read failed: ${pendingRes.error}` }
+      }
+      // 跨面板/跨请求并发防重：排除另一路正在发送中的变更 ID
+      const eligible = pendingStore.filterNotInFlight(ledgerPath, pendingRes.items)
+      if (eligible.length === 0 && !instruction) {
+        const alreadySending = pendingRes.items.length > 0
+        return {
+          ok: false,
+          error: alreadySending
+            ? isZh
+              ? '该批变更正在同步发送中，请勿重复提交。'
+              : 'These edits are already being synced to the bot.'
+            : isZh
+              ? '当前没有待同步的本地编辑记录。'
+              : 'No pending local edits to sync.'
+        }
+      }
+
+      const sentChangeIds = eligible.map((c) => c.id)
+      if (sentChangeIds.length > 0) pendingStore.markInFlight(ledgerPath, sentChangeIds)
+      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh)
+      return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds, isZh }
+    })
+
+    if (!prep.ok) {
+      const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
+      return { ok: false, targetBot: input.targetBot || '', message: prep.error, board: responseBoard }
+    }
+
+    try {
+      const res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body)
+      if (!res.ok) {
+        const errDetail = (res.stderr || res.stdout || 'send failed').trim().slice(0, 220)
+        return {
+          ok: false,
+          targetBot: prep.targetBot,
+          message: prep.isZh ? `发送给 ${prep.targetBot} 失败：${errDetail}` : `Failed to notify ${prep.targetBot}: ${errDetail}`
+        }
+      }
+
+      let updatedBoard: TodoBoard | undefined
+      if (input.clearPendingChanges && prep.sentChangeIds.length > 0) {
+        updatedBoard = await withTxLock(async () => {
+          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds)
+          const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
+          return responseBoard
+        })
+      }
+
+      return {
+        ok: true,
+        targetBot: prep.targetBot,
+        message: prep.isZh ? `已发送给 ${prep.targetBot}` : `Sent to ${prep.targetBot}`,
+        ...(updatedBoard ? { board: updatedBoard } : {})
+      }
+    } finally {
+      if (prep.sentChangeIds.length > 0) {
+        pendingStore.releaseInFlight(prep.ledgerPath, prep.sentChangeIds)
+      }
+    }
+  }
+
+  async function handleToggle(input: TodoToggleInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    return mutateTodoLedger(input.expectedFilePath, (doc) => applyToggleMutation(doc, input))
+  }
+
+  async function handleMove(input: TodoMoveInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    return mutateTodoLedger(input.expectedFilePath, (doc) => applyMoveMutation(doc, input))
+  }
+
+  async function handleUpsert(input: TodoUpsertInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    return mutateTodoLedger(input.expectedFilePath, (doc) => applyUpsertMutation(doc, input))
+  }
+
+  async function handleDelete(input: TodoDeleteInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    return mutateTodoLedger(input.expectedFilePath, (doc) => applyDeleteMutation(doc, input))
+  }
+
+  async function handleSaveSettings(input: SaveSettingsInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    return withTxLock(async () => {
+      if (input.todoFilePath !== undefined) {
+        await orca.settings.set('todoFilePath', input.todoFilePath.trim() || DEFAULT_TODO_PATH)
+      }
+      if (input.defaultBot !== undefined) {
+        await orca.settings.set('defaultBot', input.defaultBot.trim())
+      }
+      if (input.language !== undefined) {
+        await orca.settings.set('language', normalizeLanguage(input.language))
+      }
+      if (input.notifyOnUrgent !== undefined) {
+        await orca.settings.set('notifyOnUrgent', Boolean(input.notifyOnUrgent))
+      }
+      if (input.pollIntervalSec !== undefined) {
+        await orca.settings.set('pollIntervalSec', clampPollSec(input.pollIntervalSec))
+      }
+      await loadSettingsPreserveOnFailure()
+      ledgerWatcher.restart()
+      const { responseBoard } = await refreshInternal({ broadcast: true, refreshBots: true, initUrgentBaseline: true })
+      return responseBoard
+    })
+  }
+
+  async function handleLoad(input?: TodoLoadInput): Promise<TodoBoard> {
+    await ensureInitialized()
+    if (input?.force) await botsService.discover(true)
+    const { responseBoard } = await withTxLock(() =>
+      refreshInternal({
+        broadcast: false,
+        checkNewUrgent: false,
+        refreshBots: false,
+        useStatCache: !input?.force,
+        limit: input?.limit
+      })
+    )
+    return responseBoard
+  }
+
+  /** 供命令面板刷新命令使用：基于完整未裁剪台账统计准确未结数 */
+  async function handleRefreshCommand(): Promise<string> {
+    await ensureInitialized()
+    await botsService.discover(true)
+    const { fullBoard } = await withTxLock(() =>
+      refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, useStatCache: false })
+    )
+    const open = fullBoard.items.filter((i) => !i.checked).length
+    return `Refreshed Agent Todos: ${open} open items`
+  }
+
+  async function handleClearPending(input?: {
+    expectedFilePath?: string
+    adoptLegacy?: boolean
+    dismissLegacy?: boolean
+  }): Promise<TodoBoard> {
+    await ensureInitialized()
+    return withTxLock(async () => {
+      const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+      const ledgerPath = snap.targetPath
+      if (input?.expectedFilePath && input.expectedFilePath !== ledgerPath) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return responseBoard
+      }
+      if (input?.dismissLegacy) {
+        await pendingStore.dismissLegacy()
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return responseBoard
+      }
+      if (input?.adoptLegacy) {
+        const res = await pendingStore.adoptLegacy(ledgerPath)
+        const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: res.storageError })
+        return responseBoard
+      }
+      const saved = await pendingStore.write(ledgerPath, [])
+      const { responseBoard } = await refreshInternal({
+        broadcast: true,
+        extraStorageError: saved.ok ? undefined : `Pending queue clear failed: ${saved.error}`
+      })
+      return responseBoard
+    })
+  }
+
+  async function start(): Promise<void> {
+    await botsService.discover(true)
+    await withTxLock(async () => {
+      await loadSettingsPreserveOnFailure()
+      await refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, initUrgentBaseline: true })
+      ledgerWatcher.restart()
+    })
+  }
+
+  function stop(): void {
+    ledgerWatcher.stop()
+  }
+
+  return {
+    start: ensureInitialized,
+    stop,
+    loadSettings: loadSettingsPreserveOnFailure,
+    restartWatcherAndTimer: () => ledgerWatcher.restart(),
+    handleLoad,
+    handleRefreshCommand,
+    handleToggle,
+    handleMove,
+    handleUpsert,
+    handleDelete,
+    handleSaveSettings,
+    handleClearPending,
+    openPanel,
+    openRawFile,
+    notifyAgent,
+    onSettingsChangedExternal: async () => {
+      await botsService.discover(true)
+      await withTxLock(async () => {
+        await loadSettingsPreserveOnFailure()
+        ledgerWatcher.restart()
+        await refreshInternal({ broadcast: true, refreshBots: false, initUrgentBaseline: true })
+      })
+    }
+  }
+}

@@ -86,6 +86,7 @@ export interface Strings {
   settingsBotLabel: string
   settingsBotAuto: string
   settingsLangLabel: string
+  settingsPollLabel: string
   settingsNotifyLabel: string
   settingsSave: string
   noBotsHint: string
@@ -94,6 +95,7 @@ export interface Strings {
   showMore: (rem: number) => string
   truncatedHint: (shown: number, total: number) => string
   conflictHint: string
+  crossLedgerConflictHint: string
   openExternalBlocked: string
   conflictReloadLatest: string
   conflictOverwriteAnyway: string
@@ -186,6 +188,7 @@ const ZH: Strings = {
   settingsBotLabel: '默认协作 Bot',
   settingsBotAuto: '自动检测（优先 secretary 或首个 Bot）',
   settingsLangLabel: '界面语言',
+  settingsPollLabel: '兜底轮询间隔（秒）',
   settingsNotifyLabel: '外部新增紧急待办时弹窗提醒',
   settingsSave: '保存配置',
   noBotsHint: '未检测到本机 Orca Bot，请先在 Orca 中创建 Bot。',
@@ -194,6 +197,7 @@ const ZH: Strings = {
   showMore: (rem) => `展开其余 ${rem} 条`,
   truncatedHint: (shown, total) => `台账共 ${total} 条，当前已加载前 ${shown} 条（超出 IPC 传输预算部分已折叠）`,
   conflictHint: '该条目已被外部更新或删除，面板已刷新最新内容，请确认后再操作。',
+  crossLedgerConflictHint: '当前台账已切换，原草稿/操作来自旧台账，已阻止跨文件写入。',
   openExternalBlocked: '外部链接未打开（已取消或宿主不可用）',
   conflictReloadLatest: '加载最新版本',
   conflictOverwriteAnyway: '保留草稿并强行覆盖',
@@ -286,6 +290,7 @@ const EN: Strings = {
   settingsBotLabel: 'Default Bot',
   settingsBotAuto: 'Auto-detect (secretary or first bot)',
   settingsLangLabel: 'Language',
+  settingsPollLabel: 'Backup Poll (sec)',
   settingsNotifyLabel: 'Desktop notification on new Urgent todos',
   settingsSave: 'Save Settings',
   noBotsHint: 'No local Orca bots found. Create a bot in Orca first.',
@@ -294,6 +299,7 @@ const EN: Strings = {
   showMore: (rem) => `Show ${rem} more items`,
   truncatedHint: (shown, total) => `Showing first ${shown} of ${total} items (capped to fit Orca IPC limit)`,
   conflictHint: 'This item was modified or deleted externally. The board has been refreshed—please review and retry.',
+  crossLedgerConflictHint: 'Active TODO ledger switched; blocked action from previous ledger.',
   openExternalBlocked: 'External link was not opened (cancelled or unavailable)',
   conflictReloadLatest: 'Load latest',
   conflictOverwriteAnyway: 'Keep draft & overwrite',

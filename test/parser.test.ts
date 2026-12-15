@@ -250,3 +250,67 @@ test('preserves blank-line-separated notes, multi-block same-section headings, h
   const parsedBroken = parseTodoMarkdown(brokenFence, 'en')
   assert.equal(parsedBroken.hasUnclosedFence, true)
 })
+
+test('preserves unmodified raw lines & custom sub-bullets, round-trips special chars, distinguishes cross-block duplicates, and parses 2,000-line detail linearly', () => {
+  // 1. 同内容跨分区任务 rev 不同，防止删 Team A 后误删 Team B
+  const crossBlock = `# Ledger
+
+## 🟡 Todo: Team A
+
+- [ ] **Release**
+  - team: Alpha
+
+## 🟡 Todo: Team B
+
+- [ ] **Release**
+- [ ] [PR](https://example.com/pr/1)
+`
+  const p = parseTodoMarkdown(crossBlock, 'en')
+  assert.equal(p.items.length, 3)
+  assert.notEqual(p.items[0].rev, p.items[1].rev)
+  // [PR](https://...) 绝不被误判为时间戳
+  assert.equal(p.items[2].timestamp, '')
+  assert.equal(p.items[2].links[0].url, 'https://example.com/pr/1')
+
+  // 添加一条无关任务后，A 的附属行 `  - team: Alpha` 紧跟 A 不漂移到 B 下方
+  const added = [
+    {
+      id: 'new_1',
+      rev: '',
+      section: 'todo' as const,
+      checked: false,
+      timestamp: '',
+      title: '2 ** 3 and Check *.ts',
+      source: 'Ops (CN)',
+      detail: 'review | Note: literally',
+      suggestedBot: '',
+      links: [],
+      note: 'Real note'
+    },
+    ...p.items
+  ]
+  const out = serializeTodoMarkdown(added, '2026-12-15 21:00 (+00:00)', 'en', p)
+  const idxA = out.indexOf('**Release**')
+  const idxSub = out.indexOf('  - team: Alpha')
+  const idxTeamB = out.indexOf('## 🟡 Todo: Team B')
+  assert.ok(idxA > 0 && idxSub > idxA && idxSub < idxTeamB)
+
+  const reparsed = parseTodoMarkdown(out, 'en')
+  const newBack = reparsed.items[0]
+  assert.equal(newBack.title, '2 ** 3 and Check *.ts')
+  assert.equal(newBack.source, 'Ops (CN)')
+  assert.equal(newBack.detail, 'review | Note: literally')
+  assert.equal(newBack.note, 'Real note')
+
+  // 2. 单条任务 2,000 行多行详情必须线性时间解析（消除平方级回溯/重算 rev）
+  const longDetailLines = ['# Long Detail', '', '## 🟡 Todo', '', '- [ ] **Long Task**: line 0']
+  for (let i = 1; i <= 2000; i++) {
+    longDetailLines.push(`  > continuation line ${i} with context`)
+  }
+  const t0 = performance.now()
+  const pLong = parseTodoMarkdown(longDetailLines.join('\n'), 'en')
+  const tLong = performance.now() - t0
+  assert.equal(pLong.items.length, 1)
+  assert.equal(pLong.items[0].detail.split('\n').length, 2001)
+  assert.ok(tLong < 80, `2,000-line detail quadratic regression: ${tLong.toFixed(1)}ms`)
+})

@@ -606,6 +606,86 @@ test('CONCURRENCY & CONFLICTS: blocks stale rev edits/dispatches, selective pend
       raceCtrl.stop()
     }
 
+    // 9. 并发两个批次同步请求对同一组 pending 编辑防重（只实际调用一次 CLI）
+    const dedupFile = join(dir, 'dedup-sync.md')
+    writeFileSync(dedupFile, '# Dedup\n\n## 🟡 Todo\n\n- [ ] **Sync once**\n', 'utf8')
+    const dedupStore = new Map<string, unknown>()
+    let releaseDedup!: () => void
+    const dedupGate = new Promise<void>((r) => {
+      releaseDedup = r
+    })
+    let sendInvocations = 0
+    const dedupOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: dedupFile, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 },
+      storageMap: dedupStore
+    })
+    const dedupCtrl = createTodoController(dedupOrca, async (args) => {
+      if (args[0] === 'bot') return { ok: true, code: 0, stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }] } }), stderr: '' }
+      if (args[0] === 'orchestration') {
+        sendInvocations++
+        await dedupGate
+        return { ok: true, code: 0, stdout: '{}', stderr: '' }
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' }
+    })
+    try {
+      await dedupCtrl.start()
+      await dedupCtrl.handleUpsert({ expectedFilePath: dedupFile, section: 'todo', title: 'Edit to sync once' })
+      const p1 = dedupCtrl.notifyAgent({ targetBot: 'secretary', expectedFilePath: dedupFile, instruction: '', clearPendingChanges: true })
+      const p2 = dedupCtrl.notifyAgent({ targetBot: 'secretary', expectedFilePath: dedupFile, instruction: '', clearPendingChanges: true })
+      await new Promise((r) => setTimeout(r, 30))
+      releaseDedup()
+      const [r1, r2] = await Promise.all([p1, p2])
+      assert.equal(sendInvocations, 1)
+      assert.equal(Number(r1.ok) + Number(r2.ok), 1)
+    } finally {
+      dedupCtrl.stop()
+    }
+
+    // 10. v0.1 遗留队列在当前队列已满 25 条时绝不截断丢失遗留记录
+    const capFile = join(dir, 'legacy-cap.md')
+    writeFileSync(capFile, '# Cap\n\n## 🟡 Todo\n\n- [ ] **Item**\n', 'utf8')
+    const capStore = new Map<string, unknown>()
+    capStore.set('pendingChanges', [{ at: '12-14 08:00', summary: 'Must not vanish' }])
+    const capOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: capFile, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 },
+      storageMap: capStore
+    })
+    const capCtrl = createTodoController(capOrca, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    try {
+      await capCtrl.start()
+      // 填满当前台账 25 条待同步队列
+      for (let i = 0; i < 25; i++) {
+        await capCtrl.handleUpsert({ expectedFilePath: capFile, section: 'todo', title: `Fill ${i}` })
+      }
+      const adoptFull = await capCtrl.handleClearPending({ expectedFilePath: capFile, adoptLegacy: true })
+      assert.ok(adoptFull.storageError?.includes('full'))
+      assert.equal(adoptFull.legacyPendingCount, 1)
+      assert.equal((capStore.get('pendingChanges') as unknown[]).length, 1)
+    } finally {
+      capCtrl.stop()
+    }
+
+    // 11. 跨分区同内容任务：删除 Team A 后，陈旧面板拿 Team A 的 id+rev 删除绝不误删 Team B
+    const dupBlockFile = join(dir, 'dup-block.md')
+    writeFileSync(dupBlockFile, '# Teams\n\n## 🟡 Todo: Team A\n\n- [ ] **Release**\n\n## 🟡 Todo: Team B\n\n- [ ] **Release**\n', 'utf8')
+    const dupOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: dupBlockFile, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 }
+    })
+    const dupCtrl = createTodoController(dupOrca, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    try {
+      await dupCtrl.start()
+      const initDup = await dupCtrl.handleLoad()
+      const teamA = initDup.items[0]
+      // 外部删除 Team A，Team B 成为第一条并承接 td_xxx，但 rev 仍绑定 Team B 标题
+      writeFileSync(dupBlockFile, '# Teams\n\n## 🟡 Todo: Team A\n\n<!-- No items -->\n\n## 🟡 Todo: Team B\n\n- [ ] **Release**\n', 'utf8')
+      const staleDel = await dupCtrl.handleDelete({ id: teamA.id, expectedRev: teamA.rev, expectedFilePath: dupBlockFile })
+      assert.ok(staleDel.conflict)
+      assert.equal(parseTodoMarkdown(readFileSync(dupBlockFile, 'utf8'), 'en').items.length, 1)
+    } finally {
+      dupCtrl.stop()
+    }
+
     ctrl.stop()
   } finally {
     rmSync(dir, { recursive: true, force: true })
