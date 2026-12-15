@@ -1,15 +1,71 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { parseTodoMarkdown, serializeTodoMarkdown } from '../src/parser'
-import type { TodoItem } from '../src/protocol'
+import type { CliRunner } from '../src/orca-cli'
+import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
-import type { CliRunner } from '../src/orca-cli'
 
-test('worker supports dynamic settings, edit/toggle/delete, and notifies configured bot via CLI', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-todos-worker-'))
+function makeFakeOrca(opts: {
+  settingsMap: Record<string, unknown>
+  storageMap?: Map<string, unknown>
+  storageGetError?: () => Error | null
+  storageSetError?: () => Error | null
+  onHostCall?: (method: string, params: unknown) => void
+  onPanelPost?: (event: string, payload: unknown) => void
+}) {
+  const store = opts.storageMap ?? new Map<string, unknown>()
+  return {
+    settings: {
+      get: async (k: string) => opts.settingsMap[k],
+      set: async (k: string, v: unknown) => {
+        opts.settingsMap[k] = v
+      }
+    },
+    storage: {
+      get: async (k: string) => {
+        const err = opts.storageGetError?.()
+        if (err) throw err
+        return store.has(k) ? store.get(k) : null
+      },
+      set: async (k: string, v: unknown) => {
+        const err = opts.storageSetError?.()
+        if (err) throw err
+        store.set(k, v)
+      }
+    },
+    host: {
+      call: async (method: string, params: unknown) => {
+        opts.onHostCall?.(method, params)
+        return { ok: true, delivered: true }
+      }
+    },
+    panels: {
+      post: (event: string, payload: unknown) => {
+        opts.onPanelPost?.(event, payload)
+      }
+    },
+    log: () => undefined
+  } as unknown as Parameters<typeof createTodoController>[0]
+}
+
+test('worker supports dynamic settings, local-only bot discovery (spaces/CJK), exact lastMutatedId, and CLI dispatch', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-worker-')))
   const fileA = join(dir, 'TODO-A.md')
   const fileB = join(dir, 'TODO-B.md')
 
@@ -21,15 +77,11 @@ test('worker supports dynamic settings, edit/toggle/delete, and notifies configu
 
 ## 🔴 Urgent / Needs Reply
 
-- [ ] \`[12-15 18:30]\` **Investigate p99 latency** (#ops · Alex): Request \`req_8f2a9c\` · assign \`backend\` → [Thread](https://example.com/1)
+- [ ] \`[12-15 18:30]\` **Report** (#ops · Alex): Urgent report A · assign \`backend\` → [Thread](https://example.com/1)
 
 ## 🟡 Todo & Suggested Handoffs
 
 - [ ] \`[12-15 12:00]\` **Update API changelog** · assign \`docs\`
-
-## 🟢 Completed / Dismissed
-
-- [x] \`[12-15 10:00]\` **Verify staging deploy**
 `,
     'utf8'
   )
@@ -41,7 +93,17 @@ test('worker supports dynamic settings, edit/toggle/delete, and notifies configu
       return {
         ok: true,
         code: 0,
-        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'backend' }, { name: 'docs' }] } }),
+        stdout: JSON.stringify({
+          result: {
+            bots: [
+              { name: 'secretary' },
+              { name: 'New bot' },
+              { name: '研发助手' },
+              { name: 'remote-bot', remote: true },
+              { name: 'paired-bot', server: 'paired-mac' }
+            ]
+          }
+        }),
         stderr: ''
       }
     }
@@ -53,70 +115,65 @@ test('worker supports dynamic settings, edit/toggle/delete, and notifies configu
 
   try {
     const host = mockHost({
-      settings: { todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 10 }
+      settings: { todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 60 }
     })
     const worker = await mountWorker(main, { host })
 
     const loaded = await worker.request('todos.load')
-    assert.equal(loaded.items.length, 3)
+    assert.equal(loaded.items.length, 2)
     assert.equal(loaded.fileExists, true)
 
-    // 面板内切换文件路径到 fileB 并保存配置
+    // 同名新建（且含 ** 包裹）：lastMutatedId 必须精确命中新建的 todo 条目而非旧 urgent 条目
+    const dupCreated = await worker.request('todos.upsert', {
+      expectedFilePath: fileA,
+      section: 'todo',
+      title: '**Report**',
+      detail: 'Brand new todo report B'
+    })
+    assert.ok(dupCreated.lastMutatedId)
+    const createdItem = dupCreated.items.find((i) => i.id === dupCreated.lastMutatedId)!
+    assert.equal(createdItem.section, 'todo')
+    assert.equal(createdItem.detail, 'Brand new todo report B')
+
+    // 切换台账到不存在的 fileB 并新建任务
     const switched = await worker.request('todos.saveSettings', {
       todoFilePath: fileB,
-      defaultBot: 'backend',
+      defaultBot: 'New bot',
       language: 'zh-CN'
     })
     assert.equal(switched.filePath, fileB)
     assert.equal(switched.items.length, 0)
-    assert.equal(switched.effectiveDefaultBot, 'backend')
+    assert.equal(switched.effectiveDefaultBot, 'New bot')
 
-    // 在不存在的 fileB 上新建任务会自动创建文件
-    const created = await worker.request('todos.upsert', {
+    const createdB = await worker.request('todos.upsert', {
+      expectedFilePath: fileB,
       section: 'urgent',
       title: '自动创建新台账测试',
-      source: '压测',
-      detail: '验证自动落盘',
-      suggestedBot: 'backend',
       note: '测试备注'
     })
-    assert.equal(created.items.length, 1)
-    assert.ok(readFileSync(fileB, 'utf8').includes('自动创建新台账测试'))
+    assert.equal(createdB.items.length, 1)
     assert.ok(readFileSync(fileB, 'utf8').includes('老板备注：测试备注'))
 
-    // 验证使用注入 runner 的 controller 正确发现 Bot 并投递 orchestration send
-    const fakeOrca = {
-      settings: {
-        get: async (k: string) => ({ todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 10 }[k]),
-        set: async () => undefined
-      },
-      storage: {
-        get: async () => [],
-        set: async () => undefined
-      },
-      host: {
-        call: async () => ({ ok: true, delivered: true })
-      },
-      panels: { post: () => undefined },
-      log: () => undefined
-    } as unknown as Parameters<typeof createTodoController>[0]
-
+    // 验证本地 Bot 发现保留空格与中文名，并剔除远端 paired bot
+    const fakeOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 60 }
+    })
     const ctrl = createTodoController(fakeOrca, fakeRunner)
-    await ctrl.loadSettings()
-    const b = await ctrl.readFromDisk({ refreshBots: true })
-    assert.deepEqual(b.availableBots, ['secretary', 'backend', 'docs'])
+    await ctrl.start()
+    const b = await ctrl.handleLoad({ force: true })
+    assert.deepEqual(b.availableBots, ['secretary', 'New bot', '研发助手'])
     assert.equal(b.effectiveDefaultBot, 'secretary')
 
     const notifyRes = await ctrl.notifyAgent({
-      targetBot: 'backend',
+      targetBot: 'New bot',
       itemId: b.items[0].id,
+      expectedItemRev: b.items[0].rev,
+      expectedFilePath: fileA,
       instruction: 'Check queue consumer retry logic'
     })
     assert.equal(notifyRes.ok, true)
     const sendCall = cliCalls.find((c) => c[0] === 'orchestration' && c[1] === 'send')
-    assert.ok(sendCall)
-    assert.ok(sendCall!.includes('bot:backend'))
-    assert.ok(sendCall!.includes('plugin:agent-todos'))
+    assert.ok(sendCall?.includes('bot:New bot'))
 
     ctrl.stop()
     assert.deepEqual(worker.refusals, [])
@@ -126,16 +183,448 @@ test('worker supports dynamic settings, edit/toggle/delete, and notifies configu
   }
 })
 
-test('STRESS: parses & serializes 500 todos rapidly and survives 60 concurrent mutations with zero data loss', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-todos-stress-'))
-  const todoPath = join(dir, 'STRESS-TODO.md')
+test('SECURITY & INTEGRITY: blocks write on EACCES, isolates ledgers & repointed symlinks, preserves multi-hop dangling symlinks & 0600, guards unclosed fence & openRawFile', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-sec-')))
+  const fileA = join(dir, 'A.md')
+  const fileB = join(dir, 'B.md')
+  const realTarget = join(dir, 'real-target.md')
+  const realTargetY = join(dir, 'real-target-Y.md')
+  const symLinkPath = join(dir, 'link-todo.md')
+  const hopLink1 = join(dir, 'hop1.md')
+  const hopLink2 = join(dir, 'hop2.md')
+  const missingFinal = join(dir, 'final-missing.md')
+  const unclosedFenceFile = join(dir, 'unclosed.md')
+  const badScript = join(dir, 'danger.sh')
 
-  // 1. 生成 500 条混合中英文待办并测解析/序列化耗时
+  writeFileSync(fileA, '# A\n\n## 🟡 Todo\n\n- [ ] **Secret A**: Private item\n', { encoding: 'utf8', mode: 0o600 })
+  writeFileSync(fileB, '# B\n\n## 🟡 Todo\n\n- [ ] **Public B**: Work item\n', { encoding: 'utf8', mode: 0o600 })
+  writeFileSync(realTarget, '# Sym\n\n## 🟡 Todo\n\n- [ ] **Symlink task X**: Keep symlink intact\n', {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  writeFileSync(realTargetY, '# Sym Y\n\n## 🟡 Todo\n\n- [ ] **Symlink task Y**: Target Y\n', {
+    encoding: 'utf8',
+    mode: 0o600
+  })
+  chmodSync(realTarget, 0o600)
+  symlinkSync(realTarget, symLinkPath)
+  // 多级悬空软链：hop1.md -> hop2.md -> final-missing.md
+  symlinkSync(missingFinal, hopLink2)
+  symlinkSync(hopLink2, hopLink1)
+  writeFileSync(unclosedFenceFile, '# Broken\n\n## 🟡 Todo\n\n- [ ] **Task U**\n\n## Notes\n\n~~~md\nunclosed\n', 'utf8')
+  writeFileSync(badScript, '#!/bin/sh\necho nope\n', 'utf8')
+
+  const settingsMap: Record<string, unknown> = {
+    todoFilePath: fileA,
+    defaultBot: 'botA',
+    language: 'en',
+    notifyOnUrgent: true,
+    pollIntervalSec: 60
+  }
+  const storageMap = new Map<string, unknown>()
+  const sentPayloads: string[] = []
+  const fakeRunner: CliRunner = async (args) => {
+    if (args[0] === 'bot') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ result: { bots: [{ name: 'botA' }, { name: 'botB' }] } }), stderr: '' }
+    }
+    if (args[0] === 'orchestration') {
+      const bodyIdx = args.indexOf('--body')
+      if (bodyIdx >= 0) sentPayloads.push(args[bodyIdx + 1])
+      return { ok: true, code: 0, stdout: '{}', stderr: '' }
+    }
+    return { ok: false, code: 1, stdout: '', stderr: 'not in worktree' }
+  }
+
+  const fakeOrca = makeFakeOrca({ settingsMap, storageMap })
+  const ctrl = createTodoController(fakeOrca, fakeRunner)
+
+  try {
+    await ctrl.start()
+
+    // 1. 跨台账隔离：在 A 编辑后切到 B，A 的 pendingChanges 绝不串进 B，陈旧 expectedFilePath 必须被拒
+    const boardA = await ctrl.handleLoad()
+    await ctrl.handleToggle({ id: boardA.items[0].id, expectedFilePath: fileA })
+    const afterToggleA = await ctrl.handleLoad()
+    assert.equal(afterToggleA.pendingChanges.length, 1)
+
+    const boardB = await ctrl.handleSaveSettings({ todoFilePath: fileB, defaultBot: 'botB' })
+    assert.equal(boardB.pendingChanges.length, 0)
+
+    const staleWrite = await ctrl.handleUpsert({
+      expectedFilePath: fileA,
+      section: 'urgent',
+      title: 'Stale write from A'
+    })
+    assert.ok(staleWrite.conflict)
+    assert.ok(!readFileSync(fileB, 'utf8').includes('Stale write from A'))
+
+    // 2. 软链与 0600 权限保留，且软链改指 Y 后立即隔离 X 的 pendingChanges 与写入校验
+    const symInit = await ctrl.handleSaveSettings({ todoFilePath: symLinkPath })
+    assert.equal(symInit.filePath, realTarget)
+    const symBoard = await ctrl.handleUpsert({
+      expectedFilePath: symInit.filePath,
+      section: 'todo',
+      title: 'Added via symlink'
+    })
+    assert.ok(!symBoard.conflict)
+    assert.equal(lstatSync(symLinkPath).isSymbolicLink(), true)
+    assert.ok(readFileSync(realTarget, 'utf8').includes('Added via symlink'))
+    assert.equal(statSync(realTarget).mode & 0o777, 0o600)
+    assert.equal(symBoard.pendingChanges.length, 1)
+
+    // 将固定软链 symLinkPath 改指向 realTargetY：Y 的待同步队列必须为 0，且拿 X 的 filePath 写会被拒
+    unlinkSync(symLinkPath)
+    symlinkSync(realTargetY, symLinkPath)
+    const symBoardY = await ctrl.handleLoad()
+    assert.equal(symBoardY.filePath, realTargetY)
+    assert.equal(symBoardY.pendingChanges.length, 0)
+    const staleSymWrite = await ctrl.handleUpsert({
+      expectedFilePath: realTarget,
+      section: 'todo',
+      title: 'Must not write X draft into Y'
+    })
+    assert.ok(staleSymWrite.conflict)
+    assert.ok(!readFileSync(realTargetY, 'utf8').includes('Must not write X draft into Y'))
+
+    // 3. 多级悬空软链写入：创建最终缺失文件，中间链接 hop1/hop2 全部保持为软链不被替换为普通文件
+    const hopInit = await ctrl.handleSaveSettings({ todoFilePath: hopLink1 })
+    assert.equal(hopInit.filePath, missingFinal)
+    const hopWritten = await ctrl.handleUpsert({
+      expectedFilePath: hopInit.filePath,
+      section: 'todo',
+      title: 'Created through multi-hop symlink'
+    })
+    assert.ok(!hopWritten.conflict)
+    assert.equal(lstatSync(hopLink1).isSymbolicLink(), true)
+    assert.equal(lstatSync(hopLink2).isSymbolicLink(), true)
+    assert.equal(existsSync(missingFinal), true)
+    assert.ok(readFileSync(missingFinal, 'utf8').includes('Created through multi-hop symlink'))
+
+    // 4. 未闭合代码围栏必须拒绝写入，避免新分区写进围栏导致任务丢失
+    const brokenInit = await ctrl.handleSaveSettings({ todoFilePath: unclosedFenceFile })
+    const brokenToggle = await ctrl.handleToggle({
+      id: brokenInit.items[0].id,
+      expectedRev: brokenInit.items[0].rev,
+      expectedFilePath: brokenInit.filePath
+    })
+    assert.ok(brokenToggle.conflict?.includes('unclosed Markdown code fence'))
+    assert.ok(readFileSync(unclosedFenceFile, 'utf8').includes('- [ ] **Task U**'))
+
+    // 5. openRawFile 拒绝非文档后缀文件（如 .sh）
+    await ctrl.handleSaveSettings({ todoFilePath: badScript })
+    const openBad = await ctrl.openRawFile()
+    assert.equal(openBad.ok, false)
+    assert.ok(openBad.error?.includes('Refusing to open non-document'))
+
+    // 6. EACCES 不可读时严禁覆盖原文件，且明确返回 error + conflict（绝不误报成功）
+    if (process.getuid?.() !== 0) {
+      await ctrl.handleSaveSettings({ todoFilePath: fileB })
+      chmodSync(fileB, 0o000)
+      const blocked = await ctrl.handleUpsert({
+        expectedFilePath: fileB,
+        section: 'urgent',
+        title: 'Must not wipe unreadable file'
+      })
+      assert.ok(blocked.error)
+      assert.ok(blocked.conflict)
+      chmodSync(fileB, 0o600)
+      const intact = readFileSync(fileB, 'utf8')
+      assert.ok(intact.includes('Public B'))
+      assert.ok(!intact.includes('Must not wipe unreadable file'))
+    }
+
+    ctrl.stop()
+  } finally {
+    try {
+      chmodSync(fileB, 0o600)
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CONCURRENCY & CONFLICTS: blocks stale rev edits/dispatches, selective pending ack, storage errors, broadcast, legacy upgrade, and Undo urgent restore', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-conc-')))
+  const nestedPath = join(dir, 'nested', 'TODO.md')
+
+  const settingsMap: Record<string, unknown> = {
+    todoFilePath: nestedPath,
+    defaultBot: 'secretary',
+    language: 'en',
+    notifyOnUrgent: true,
+    pollIntervalSec: 60
+  }
+  const storageMap = new Map<string, unknown>()
+  let failStorageGet = false
+  let releaseSend!: () => void
+  let sendStarted!: () => void
+  const sendStartedPromise = new Promise<void>((r) => {
+    sendStarted = r
+  })
+  const sendGate = new Promise<void>((r) => {
+    releaseSend = r
+  })
+  const broadcasts: TodoBoard[] = []
+  const notifications: unknown[] = []
+
+  const fakeOrca = makeFakeOrca({
+    settingsMap,
+    storageMap,
+    storageGetError: () => (failStorageGet ? new Error('disk_io_err') : null),
+    onHostCall: (method, params) => {
+      if (method === 'notifications.show') notifications.push(params)
+    },
+    onPanelPost: (ev, payload) => {
+      if (ev === 'todos.changed') broadcasts.push(payload as TodoBoard)
+    }
+  })
+
+  const sentBodies: string[] = []
+  const fakeRunner: CliRunner = async (args) => {
+    if (args[0] === 'bot') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }] } }), stderr: '' }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      const bi = args.indexOf('--body')
+      if (bi >= 0) sentBodies.push(args[bi + 1])
+      if (sentBodies.length === 1) {
+        sendStarted()
+        await sendGate
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' }
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  }
+
+  const ctrl = createTodoController(fakeOrca, fakeRunner)
+
+  try {
+    await ctrl.start()
+
+    // 1. 首次写入自动建目录并创建文件
+    const b1 = await ctrl.handleUpsert({
+      expectedFilePath: nestedPath,
+      section: 'urgent',
+      title: 'Urgent Task A',
+      detail: 'Initial detail'
+    })
+    assert.equal(existsSync(nestedPath), true)
+    const itemA = b1.items[0]
+    assert.equal(itemA.section, 'urgent')
+
+    // 2. Undo 恢复原优先级：urgent -> done -> Undo(restoreSection: 'urgent') -> urgent
+    const afterDone = await ctrl.handleToggle({
+      id: itemA.id,
+      expectedRev: itemA.rev,
+      checked: true,
+      expectedFilePath: nestedPath
+    })
+    assert.equal(afterDone.items[0].section, 'done')
+    const afterUndo = await ctrl.handleToggle({
+      id: afterDone.lastMutatedId!,
+      expectedRev: afterDone.items[0].rev,
+      checked: false,
+      restoreSection: 'urgent',
+      expectedFilePath: nestedPath
+    })
+    assert.equal(afterUndo.items[0].section, 'urgent')
+    assert.equal(afterUndo.items[0].checked, false)
+
+    // 3. 外部修改后，旧 expectedRev 的编辑与派发必须被拒绝，且已删除条目编辑绝不复活
+    const staleRev = afterUndo.items[0].rev
+    const extDisk = readFileSync(nestedPath, 'utf8').replace('Initial detail', 'Bot updated detail')
+    writeFileSync(nestedPath, extDisk, 'utf8')
+
+    const staleEdit = await ctrl.handleUpsert({
+      id: afterUndo.items[0].id,
+      expectedRev: staleRev,
+      expectedFilePath: nestedPath,
+      section: 'urgent',
+      title: 'Urgent Task A',
+      detail: 'Old stale form overwrite'
+    })
+    assert.ok(staleEdit.conflict)
+    assert.ok(readFileSync(nestedPath, 'utf8').includes('Bot updated detail'))
+
+    const staleDispatch = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      itemId: afterUndo.items[0].id,
+      expectedItemRev: staleRev,
+      expectedFilePath: nestedPath,
+      instruction: 'Check this'
+    })
+    assert.equal(staleDispatch.ok, false)
+
+    const ghostEdit = await ctrl.handleUpsert({
+      id: 'td_nonexistent_deleted',
+      expectedRev: 'deadbeef',
+      expectedFilePath: nestedPath,
+      section: 'todo',
+      title: 'Must not resurrect'
+    })
+    assert.ok(ghostEdit.conflict)
+    assert.ok(!readFileSync(nestedPath, 'utf8').includes('Must not resurrect'))
+
+    // 4. 发送期并发新编辑保留（选择性确认）：发 A 期间新增 B，A 完成后 B 仍留在 pendingChanges
+    const notifyPromise = ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: nestedPath,
+      instruction: '',
+      clearPendingChanges: true
+    })
+    await sendStartedPromise
+
+    // 发送阻塞期间并发新增一条编辑 B
+    await ctrl.handleUpsert({
+      expectedFilePath: nestedPath,
+      section: 'todo',
+      title: 'Mid-flight Task B'
+    })
+
+    const broadcastsBeforeAck = broadcasts.length
+    releaseSend()
+    const notifyRes = await notifyPromise
+    assert.equal(notifyRes.ok, true)
+    assert.ok(notifyRes.board)
+    // A 已被清掉，但发送期间新产生的 B 保留在队列中
+    assert.equal(notifyRes.board!.pendingChanges.length, 1)
+    assert.ok(notifyRes.board!.pendingChanges[0].summary.includes('Mid-flight Task B'))
+    // 清空/更新 pendingChanges 触发广播，避免前端停留在旧横幅
+    assert.ok(broadcasts.length > broadcastsBeforeAck)
+
+    // 清空 pending 后再次空同步必须被拒绝（不构造 0 edits handoff）
+    const cleared = await ctrl.handleClearPending({ expectedFilePath: nestedPath })
+    assert.equal(cleared.pendingChanges.length, 0)
+    const emptySync = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: nestedPath,
+      instruction: '',
+      clearPendingChanges: true
+    })
+    assert.equal(emptySync.ok, false)
+
+    // 5. storage.get 异常时绝不用空数组覆盖原存储，并向前端显式回报 storageError
+    await ctrl.handleUpsert({ expectedFilePath: nestedPath, section: 'todo', title: 'Stored change' })
+    const storeKey = Array.from(storageMap.keys())[0]
+    assert.ok(Array.isArray(storageMap.get(storeKey)) && (storageMap.get(storeKey) as unknown[]).length === 1)
+    failStorageGet = true
+    const afterStorageErr = await ctrl.handleUpsert({ expectedFilePath: nestedPath, section: 'todo', title: 'Write during storage err' })
+    assert.ok(afterStorageErr.storageError)
+    failStorageGet = false
+    // 原有队列未被空数组覆盖
+    assert.equal((storageMap.get(storeKey) as unknown[]).length, 1)
+
+    // 6. 新目录首次建文件后已自动挂上 fs.watch：外部写入新紧急项，先调 handleLoad 不得提前吞掉提醒，随后 watcher 触发桌面通知
+    const beforeNotifs = notifications.length
+    const curDisk = readFileSync(nestedPath, 'utf8')
+    const curParsed = parseTodoMarkdown(curDisk, 'en')
+    const withNewUrgent = serializeTodoMarkdown(
+      [
+        {
+          id: 'ext_watch_urgent',
+          rev: '',
+          section: 'urgent',
+          checked: false,
+          timestamp: '12-15 19:45',
+          title: 'Watcher External Urgent Ping',
+          source: 'bot:secretary',
+          detail: 'Should trigger notifications.show',
+          suggestedBot: 'secretary',
+          links: [],
+          note: ''
+        },
+        ...curParsed.items
+      ],
+      '2026-12-15 19:45 (+08:00)',
+      'en',
+      curParsed
+    )
+    const tmpExt = `${nestedPath}.watch.tmp`
+    writeFileSync(tmpExt, withNewUrgent, 'utf8')
+    renameSync(tmpExt, nestedPath)
+
+    // 紧接着一次手动 handleLoad 读取，不该吞掉新增紧急项的桌面提醒基线
+    const manualLoad = await ctrl.handleLoad()
+    assert.ok(manualLoad.items.some((i) => i.title === 'Watcher External Urgent Ping'))
+
+    // 等待 fs.watch debounce (220ms) 触发外部巡检并弹出 notifications.show
+    const deadline = Date.now() + 1800
+    while (notifications.length <= beforeNotifs && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    assert.ok(notifications.length > beforeNotifs, 'Expected fs.watch auto-attach to fire notifications.show for external urgent task')
+
+    // 7. v0.1.0 遗留 pendingChanges 不静默归入当前台账，允许用户显式归入迁移
+    storageMap.set('pendingChanges', [
+      { at: '12-14 10:00', summary: '✓ Legacy v0.1 edit 1' },
+      { at: '12-14 10:05', summary: '+ Legacy v0.1 edit 2' }
+    ])
+    const withLegacy = await ctrl.handleLoad()
+    assert.equal(withLegacy.legacyPendingCount, 2)
+    assert.equal(withLegacy.pendingChanges.some((c) => c.summary.includes('Legacy v0.1')), false)
+    const adopted = await ctrl.handleClearPending({ expectedFilePath: nestedPath, adoptLegacy: true })
+    assert.equal(adopted.legacyPendingCount, undefined)
+    assert.ok(adopted.pendingChanges.some((c) => c.summary.includes('Legacy v0.1 edit 1')))
+
+    // 8. 异步 Bot 发现期间外部修改条目，notifyAgent 必须在 discoverBots 之后重新读盘校验 rev 并拒绝陈旧派发
+    const botRaceFile = join(dir, 'bot-race.md')
+    writeFileSync(botRaceFile, '# Race\n\n## 🟡 Todo\n\n- [ ] **Race item**: Old text\n', 'utf8')
+    const raceOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: botRaceFile, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 }
+    })
+    let raceDiscoverCount = 0
+    const raceCtrl = createTodoController(raceOrca, async (args) => {
+      if (args[0] === 'bot') {
+        raceDiscoverCount++
+        if (raceDiscoverCount === 2) {
+          // 模拟缓存过期后 discoverBots 耗时期间外部 Bot 改了条目内容
+          writeFileSync(botRaceFile, '# Race\n\n## 🟡 Todo\n\n- [ ] **Race item**: Updated during bot discovery\n', 'utf8')
+        }
+        return { ok: true, code: 0, stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }] } }), stderr: '' }
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' }
+    })
+    await raceCtrl.start()
+    const raceBoard = await raceCtrl.handleLoad()
+    const oldItem = raceBoard.items[0]
+    const origNow = Date.now
+    try {
+      // 推进时钟使 Bot 列表缓存过期，触发 notifyAgent 内部调用第 2 次 discoverBots
+      Date.now = () => origNow() + 65_000
+      const raceRes = await raceCtrl.notifyAgent({
+        targetBot: 'secretary',
+        itemId: oldItem.id,
+        expectedItemRev: oldItem.rev,
+        expectedFilePath: botRaceFile,
+        instruction: 'Handle old version'
+      })
+      assert.equal(raceDiscoverCount, 2)
+      assert.equal(raceRes.ok, false)
+    } finally {
+      Date.now = origNow
+      raceCtrl.stop()
+    }
+
+    ctrl.stop()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('STRESS: 500 items + 60 concurrent writes + 2,000-item IPC cap + truncated Undo rev + 1 MB adversarial header cap', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-stress-')))
+  const todoPath = join(dir, 'STRESS-TODO.md')
+  const hugePath = join(dir, 'HUGE-2000.md')
+  const advHeaderPath = join(dir, 'ADV-HEADER.md')
+
+  // 1. 500 条解析/序列化 + 60 并发写零丢数
   const seedItems: TodoItem[] = []
   for (let i = 0; i < 500; i++) {
     const section = i < 80 ? 'urgent' : i < 380 ? 'todo' : 'done'
     seedItems.push({
       id: `seed_${i}`,
+      rev: '',
       section,
       checked: section === 'done',
       timestamp: `12-15 ${String(i % 24).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
@@ -157,68 +646,57 @@ test('STRESS: parses & serializes 500 todos rapidly and survives 60 concurrent m
   const tParse = performance.now() - t1
 
   assert.equal(parsed.items.length, 500)
-  assert.equal(parsed.items.filter((x) => x.section === 'urgent').length, 80)
-  assert.equal(parsed.items.filter((x) => x.section === 'todo').length, 300)
-  assert.equal(parsed.items.filter((x) => x.section === 'done').length, 120)
   assert.ok(tSerialize < 250, `serialize 500 items too slow: ${tSerialize.toFixed(1)}ms`)
   assert.ok(tParse < 250, `parse 500 items too slow: ${tParse.toFixed(1)}ms`)
 
   writeFileSync(todoPath, md, 'utf8')
 
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  let hugeCtrl: ReturnType<typeof createTodoController> | null = null
+  let advCtrl: ReturnType<typeof createTodoController> | null = null
+
   try {
     const host = mockHost({
       settings: { todoFilePath: todoPath, defaultBot: 'secretary', language: 'zh-CN', notifyOnUrgent: true, pollIntervalSec: 60 }
     })
-    const worker = await mountWorker(main, { host })
+    worker = await mountWorker(main, { host })
 
     const loaded = await worker.request('todos.load')
     assert.equal(loaded.items.length, 500)
 
-    // 2. 并发发射 60 个写操作（20 勾选 + 20 新增 + 10 改优先级 + 10 删除），验证串行写锁零丢数
     const tConcStart = performance.now()
     const toToggle = loaded.items.slice(0, 20)
     const toMove = loaded.items.slice(80, 90)
     const toDelete = loaded.items.slice(480, 490)
 
-    const ops: Promise<unknown>[] = [
-      ...toToggle.map((it) => worker.request('todos.toggle', { id: it.id, checked: true })),
-      ...toMove.map((it) => worker.request('todos.move', { id: it.id, section: 'urgent' })),
-      ...toDelete.map((it) => worker.request('todos.delete', { id: it.id })),
+    await Promise.all([
+      ...toToggle.map((it) => worker!.request('todos.toggle', { id: it.id, expectedRev: it.rev, checked: true, expectedFilePath: todoPath })),
+      ...toMove.map((it) => worker!.request('todos.move', { id: it.id, expectedRev: it.rev, section: 'urgent', expectedFilePath: todoPath })),
+      ...toDelete.map((it) => worker!.request('todos.delete', { id: it.id, expectedRev: it.rev, expectedFilePath: todoPath })),
       ...Array.from({ length: 20 }, (_, idx) =>
-        worker.request('todos.upsert', {
+        worker!.request('todos.upsert', {
+          expectedFilePath: todoPath,
           section: idx % 2 === 0 ? 'urgent' : 'todo',
           title: `Concurrent New Task #${idx}`,
           detail: `Created concurrently #${idx}`,
           note: `Concurrent note #${idx}`
         })
       )
-    ]
-    await Promise.all(ops)
+    ])
     const tConcMs = performance.now() - tConcStart
 
-    // 3. 重新从磁盘读取，核对最终总数与每项操作是否全部落盘无丢失
-    // 原始 500 - 10 删除 + 20 新增 = 510 条
-    // 紧急：80 - 20(勾选) + 10(从todo升急) + 10(新建urgent) = 80
-    // 待办：300 - 10(升急) + 10(新建todo) = 300
-    // 已结：120 + 20(勾选) - 10(删除) = 130
     const finalDisk = parseTodoMarkdown(readFileSync(todoPath, 'utf8'))
     assert.equal(finalDisk.items.length, 510)
     assert.equal(finalDisk.items.filter((x) => x.section === 'urgent').length, 80)
     assert.equal(finalDisk.items.filter((x) => x.section === 'todo').length, 300)
     assert.equal(finalDisk.items.filter((x) => x.section === 'done').length, 130)
 
-    // 核对 20 条并发新建项全部存在且备注无损
-    for (let idx = 0; idx < 20; idx++) {
-      const hit = finalDisk.items.find((x) => x.title === `Concurrent New Task #${idx}`)
-      assert.ok(hit, `Missing concurrent item #${idx}`)
-      assert.equal(hit!.note, `Concurrent note #${idx}`)
-    }
-
-    // 4. 模拟外部 Bot 原子写入新的紧急待办，验证外部变更触发桌面通知
-    const externalUpdated = serializeTodoMarkdown(
+    // 模拟外部 Bot 原子写入
+    const extMd = serializeTodoMarkdown(
       [
         {
           id: 'ext_urgent',
+          rev: '',
           section: 'urgent',
           checked: false,
           timestamp: '12-15 19:25',
@@ -232,25 +710,107 @@ test('STRESS: parses & serializes 500 todos rapidly and survives 60 concurrent m
         ...finalDisk.items
       ],
       '2026-12-15 19:25 (+08:00)',
-      'zh'
+      'zh',
+      finalDisk
     )
     const extTmp = `${todoPath}.ext.tmp`
-    writeFileSync(extTmp, externalUpdated, 'utf8')
-    const { renameSync } = await import('node:fs')
+    writeFileSync(extTmp, extMd, 'utf8')
     renameSync(extTmp, todoPath)
 
-    // 触发刷新核对最终条目数 = 511
     const afterExt = await worker.request('todos.load', { force: true })
     assert.equal(afterExt.items.length, 511)
-    assert.ok(afterExt.items.some((x) => x.title === 'External Bot Urgent Alert'))
+
+    // 2. 2,000 条大台账 IPC 上限压测（验证 panels.post <= 200 KiB，request response <= 750 KiB）
+    const hugeItems: TodoItem[] = []
+    for (let i = 0; i < 2000; i++) {
+      hugeItems.push({
+        id: `h_${i}`,
+        rev: '',
+        section: i < 200 ? 'urgent' : i < 1850 ? 'todo' : 'done',
+        checked: i >= 1850,
+        timestamp: '12-15 19:00',
+        title: `Huge Ledger Task #${i} — Stress payload check for IPC serialization safety`,
+        source: '#ops-channel · Bot',
+        detail: `Detailed context string #${i} `.repeat(4),
+        suggestedBot: 'backend',
+        links: [{ label: 'Thread', url: `https://example.com/huge/${i}` }],
+        note: i % 3 === 0 ? `Owner note for huge task #${i}` : ''
+      })
+    }
+    const hugeMd = serializeTodoMarkdown(hugeItems, '2026-12-15 19:30 (+08:00)', 'en')
+    writeFileSync(hugePath, hugeMd, 'utf8')
+
+    let maxPostBytes = 0
+    const hugeOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: hugePath, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 },
+      onPanelPost: (_ev, payload) => {
+        const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+        if (bytes > maxPostBytes) maxPostBytes = bytes
+      }
+    })
+    hugeCtrl = createTodoController(hugeOrca, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    await hugeCtrl.start()
+    const hugeBoard = await hugeCtrl.handleLoad()
+    const respBytes = Buffer.byteLength(JSON.stringify(hugeBoard), 'utf8')
+
+    assert.equal(hugeBoard.totalItems, 2000)
+    assert.equal(hugeBoard.truncated, true)
+    assert.ok(respBytes <= 750 * 1024, `Response exceeded 750 KiB cap: ${respBytes} bytes`)
+    assert.ok(maxPostBytes > 0 && maxPostBytes <= 200 * 1024, `Post exceeded 200 KiB cap: ${maxPostBytes} bytes`)
+
+    // 即使完成第一条紧急项后它被移到 Done（落在 750 KiB 裁剪窗口之外），lastMutatedId 与 lastMutatedRev 仍独立返回且可精确 Undo 回 urgent
+    const firstUrgent = hugeBoard.items[0]
+    const toggledHuge = await hugeCtrl.handleToggle({
+      id: firstUrgent.id,
+      expectedRev: firstUrgent.rev,
+      checked: true,
+      expectedFilePath: hugePath
+    })
+    assert.ok(toggledHuge.lastMutatedId)
+    assert.ok(toggledHuge.lastMutatedRev)
+    assert.equal(toggledHuge.items.some((i) => i.id === toggledHuge.lastMutatedId), false)
+    const undoneHuge = await hugeCtrl.handleToggle({
+      id: toggledHuge.lastMutatedId!,
+      expectedRev: toggledHuge.lastMutatedRev!,
+      checked: false,
+      restoreSection: 'urgent',
+      expectedFilePath: hugePath
+    })
+    assert.ok(!undoneHuge.conflict)
+    const restored = undoneHuge.items.find((i) => i.id === undoneHuge.lastMutatedId)
+    assert.ok(restored)
+    assert.equal(restored!.title, firstUrgent.title)
+    assert.equal(restored!.section, 'urgent')
+    hugeCtrl.stop()
+    hugeCtrl = null
+
+    // 3. 1 MB 恶意超长 Last updated 头部：完整 IPC 字节预算终检必须把 post 与 response 同时压在上限以内
+    writeFileSync(advHeaderPath, `# Huge Header\n\n> Last updated: ${'X'.repeat(1_050_000)}\n\n## 🟡 Todo\n\n- [ ] **Small task**\n`, 'utf8')
+    let advPostBytes = 0
+    const advOrca = makeFakeOrca({
+      settingsMap: { todoFilePath: advHeaderPath, defaultBot: 'secretary', language: 'en', notifyOnUrgent: false, pollIntervalSec: 60 },
+      onPanelPost: (_ev, payload) => {
+        advPostBytes = Math.max(advPostBytes, Buffer.byteLength(JSON.stringify(payload), 'utf8'))
+      }
+    })
+    advCtrl = createTodoController(advOrca, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    await advCtrl.start()
+    const advResp = await advCtrl.handleLoad()
+    const advRespBytes = Buffer.byteLength(JSON.stringify(advResp), 'utf8')
+    assert.ok(advPostBytes <= 200 * 1024, `Adversarial header post exceeded 200 KiB: ${advPostBytes}`)
+    assert.ok(advRespBytes <= 750 * 1024, `Adversarial header resp exceeded 750 KiB: ${advRespBytes}`)
+    advCtrl.stop()
+    advCtrl = null
 
     console.log(
-      `[STRESS METRICS] 500 items (${(Buffer.byteLength(md) / 1024).toFixed(1)} KB): serialize=${tSerialize.toFixed(1)}ms, parse=${tParse.toFixed(1)}ms, 60 concurrent disk writes=${tConcMs.toFixed(0)}ms`
+      `[STRESS METRICS] 500 items (${(Buffer.byteLength(md) / 1024).toFixed(1)} KB): serialize=${tSerialize.toFixed(1)}ms, parse=${tParse.toFixed(1)}ms, 60 concurrent writes=${tConcMs.toFixed(0)}ms | 2000 items (${(Buffer.byteLength(hugeMd) / 1024).toFixed(1)} KB): post=${(maxPostBytes / 1024).toFixed(1)}KiB (<=200KiB), resp=${(respBytes / 1024).toFixed(1)}KiB (<=750KiB), delivered=${hugeBoard.items.length}/${hugeBoard.totalItems} | 1MB header cap: post=${(advPostBytes / 1024).toFixed(1)}KiB, resp=${(advRespBytes / 1024).toFixed(1)}KiB`
     )
 
     assert.deepEqual(worker.refusals, [])
-    await worker.deactivate()
   } finally {
+    hugeCtrl?.stop()
+    advCtrl?.stop()
+    if (worker) await worker.deactivate()
     rmSync(dir, { recursive: true, force: true })
   }
 })

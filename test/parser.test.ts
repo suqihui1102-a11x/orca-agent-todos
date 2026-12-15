@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { expandUserPath, parseTodoMarkdown, serializeTodoMarkdown } from '../src/parser'
+import { expandUserPath, parseTodoMarkdown, scanMarkdownLinks, serializeTodoMarkdown } from '../src/parser'
 
 test('expands ~ paths cleanly across home directories', () => {
   assert.equal(expandUserPath('~/orca/TODO.md', '/home/alice'), '/home/alice/orca/TODO.md')
@@ -33,7 +33,7 @@ test('round-trips both English and Chinese TODO Markdown without losing links, b
   assert.equal(parsedEn.items[1].links[0].url, 'https://example.com/pr/142')
   assert.equal(parsedEn.items[2].checked, true)
 
-  const roundEn = parseTodoMarkdown(serializeTodoMarkdown(parsedEn.items, parsedEn.updatedAt, 'en'), 'en')
+  const roundEn = parseTodoMarkdown(serializeTodoMarkdown(parsedEn.items, parsedEn.updatedAt, 'en', parsedEn), 'en')
   assert.equal(roundEn.items.length, 3)
   assert.equal(roundEn.items[0].note, 'Check dedupe key before standup')
   assert.equal(roundEn.items[0].links[0].url, 'https://example.com/t/1')
@@ -64,19 +64,189 @@ test('round-trips both English and Chinese TODO Markdown without losing links, b
   assert.equal(parsedZh.items[2].checked, true)
 })
 
-test('handles malformed, duplicate-title, and edge-case Markdown inputs safely', () => {
-  const messy = `
-random header line
-- [ ]
-- [ ] duplicate title
-- [ ] duplicate title
-- [X] uppercase checked item | Note: inline note works
-  - 📝 Note: second line note
+test('preserves custom sections, prose, tables, and fenced code blocks verbatim on write-back', () => {
+  const doc = `\uFEFF# Team Ledger\r\n\r\n> Last updated: 2026-12-15 10:00 (+00:00)\r\n\r\n## 🔴 Urgent / Needs Reply\r\n\r\n- [ ] **Real urgent task**: Fix lock\r\n\r\n\`\`\`markdown\r\n## 🔴 Urgent / Needs Reply\r\n- [ ] **Fenced example task**: Must not become real\r\n\`\`\`\r\n\r\n## Project Architecture Notes\r\n\r\n| Service | Owner |\r\n| --- | --- |\r\n| API | Alice |\r\n\r\n- [ ] Custom section checklist stays untouched\r\n\r\n~~~\r\n- [ ] Tilde fenced example\r\n~~~\r\n\r\n## 🟡 Todo & Suggested Handoffs\r\n\r\n- [ ] **Normal task**: Write tests\r\n`
+  const parsed = parseTodoMarkdown(doc, 'en')
+  assert.equal(parsed.items.length, 2)
+  assert.equal(parsed.items[0].title, 'Real urgent task')
+  assert.equal(parsed.items[1].title, 'Normal task')
+
+  const written = serializeTodoMarkdown(parsed.items, '2026-12-15 11:00 (+00:00)', 'en', parsed)
+  assert.ok(written.includes('## Project Architecture Notes'))
+  assert.ok(written.includes('| API | Alice |'))
+  assert.ok(written.includes('- [ ] Custom section checklist stays untouched'))
+  assert.ok(written.includes('**Fenced example task**'))
+  assert.ok(written.includes('Tilde fenced example'))
+
+  const reparsed = parseTodoMarkdown(written, 'en')
+  assert.equal(reparsed.items.length, 2)
+})
+
+test('respects checkbox state under Done, anchors Last updated to header, and round-trips multi-line detail', () => {
+  const doc = `# Ledger
+
+> Last updated: 2026-12-15 10:00 (+00:00)
+
+## 🟡 Todo
+
+- [ ] **Review**: Last updated: yesterday
+  - 📝 Note: 最后更新：明天确认
+
+## 🟢 Completed
+
+- [ ] **Manually reopened item**: Should not be forced back to checked
+- [x] **Truly done item**
 `
-  const parsed = parseTodoMarkdown(messy)
+  const parsed = parseTodoMarkdown(doc, 'en')
+  assert.equal(parsed.updatedAt, '2026-12-15 10:00 (+00:00)')
   assert.equal(parsed.items.length, 3)
-  // 重复标题仍获得唯一稳定 ID
-  assert.notEqual(parsed.items[0].id, parsed.items[1].id)
-  assert.equal(parsed.items[2].checked, true)
-  assert.equal(parsed.items[2].note, 'inline note works\nsecond line note')
+  assert.equal(parsed.items[0].title, 'Review')
+  assert.equal(parsed.items[0].detail, 'Last updated: yesterday')
+  assert.equal(parsed.items[0].note, '最后更新：明天确认')
+
+  const reopened = parsed.items.find((i) => i.title === 'Manually reopened item')!
+  assert.equal(reopened.checked, false)
+  assert.equal(reopened.section, 'todo')
+
+  // 多行详情含伪造任务和伪造分区标题，必须可逆编解码且绝不产生脏条目
+  parsed.items[0].detail = 'Line one\nLine two\n- [ ] Fake injected task\n## 🔴 Urgent'
+  const serialized = serializeTodoMarkdown(parsed.items, '2026-12-15 12:00 (+00:00)', 'en', parsed)
+  const reparsed = parseTodoMarkdown(serialized, 'en')
+  assert.equal(reparsed.items.length, 3)
+  assert.equal(reparsed.items[0].detail, 'Line one\nLine two\n- [ ] Fake injected task\n## 🔴 Urgent')
+  assert.equal(reparsed.items.find((i) => i.title === 'Manually reopened item')!.checked, false)
+})
+
+test('requires explicit bot delimiters and preserves balanced-paren URLs, prose arrows, and exact link dedup', () => {
+  const doc = `# Ledger
+
+## 🟡 Todo
+
+- [ ] **fix assignment**: don't reassign Bob
+- [ ] **Spaced bot task**: Verify output · assign \`New bot\`
+- [ ] **CJK bot task**：同步状态 · 建议交 \`研发助手\`
+- [ ] **Arrow prose**: Investigate → [metric](https://example.org/id_(1)) follow up
+- [ ] **Balanced tail**: Read docs → [Wiki](https://en.wikipedia.org/wiki/Orca_(software))
+- [ ] **Substring URL**: Check [PR #10](https://example.com/pr/10) → [PR #1](https://example.com/pr/1)
+`
+  const parsed = parseTodoMarkdown(doc, 'en')
+  assert.equal(parsed.items.length, 6)
+
+  // 普通英文不被误拆为 bot 委派
+  assert.equal(parsed.items[0].title, 'fix assignment')
+  assert.equal(parsed.items[0].detail, "don't reassign Bob")
+  assert.equal(parsed.items[0].suggestedBot, '')
+
+  // 带反引号的空格 Bot 和中文 Bot 正常识别
+  assert.equal(parsed.items[1].suggestedBot, 'New bot')
+  assert.equal(parsed.items[2].suggestedBot, '研发助手')
+
+  // 箭头后还有正文时绝不截断正文，且平衡括号 URL 完整提取
+  assert.ok(parsed.items[3].detail.includes('follow up'))
+  assert.equal(parsed.items[3].links[0].url, 'https://example.org/id_(1)')
+
+  // 纯链接尾部剥离正常且平衡括号完整
+  assert.equal(parsed.items[4].detail, 'Read docs')
+  assert.equal(parsed.items[4].links[0].url, 'https://en.wikipedia.org/wiki/Orca_(software)')
+
+  // 精确 URL 去重，不因 /pr/1 是 /pr/10 前缀而误删
+  const written = serializeTodoMarkdown(parsed.items, '2026-12-15 12:00 (+00:00)', 'en', parsed)
+  assert.ok(written.includes('https://example.com/pr/10'))
+  assert.ok(written.includes('https://example.com/pr/1)'))
+  assert.ok(written.includes('follow up'))
+})
+
+test('duplicate-title items with different details never swap IDs across section moves', () => {
+  const doc = `# Ledger
+
+## 🟡 Todo
+
+- [ ] **Report**: Quarterly metrics A
+- [ ] **Report**: Security audit B
+`
+  const first = parseTodoMarkdown(doc, 'en')
+  const idA = first.items[0].id
+  const idB = first.items[1].id
+  assert.notEqual(idA, idB)
+
+  // 完成 A 移入 Done（顺序变到 B 之后），两者 ID 必须保持不变
+  const movedItems = first.items.map((it) => (it.id === idA ? { ...it, checked: true, section: 'done' as const } : it))
+  const second = parseTodoMarkdown(serializeTodoMarkdown(movedItems, '2026-12-15 12:00 (+00:00)', 'en', first), 'en')
+  const afterA = second.items.find((i) => i.detail === 'Quarterly metrics A')!
+  const afterB = second.items.find((i) => i.detail === 'Security audit B')!
+  assert.equal(afterA.id, idA)
+  assert.equal(afterB.id, idB)
+})
+
+test('STRESS & SECURITY: linear-time parsing on 20k unclosed brackets (anti-ReDoS) and 4,000 duplicate-seed items', () => {
+  // 1. 20,000 个未闭合 `[` 字符绝不触发回溯爆炸
+  const pathological = '['.repeat(20_000) + ' [ok](https://example.com/ok)'
+  const t0 = performance.now()
+  const links = scanMarkdownLinks(pathological)
+  const tScan = performance.now() - t0
+  assert.equal(links.length, 1)
+  assert.equal(links[0].url, 'https://example.com/ok')
+  assert.ok(tScan < 100, `scanMarkdownLinks ReDoS regression: ${tScan.toFixed(1)}ms`)
+
+  // 2. 4,000 条完全相同种子的重复条目必须是 O(n) 耗时
+  const dupLines = ['# Stress', '', '## 🟡 Todo', '']
+  for (let i = 0; i < 4000; i++) {
+    dupLines.push('- [ ] **Identical Task**: Same detail')
+  }
+  const t1 = performance.now()
+  const parsed = parseTodoMarkdown(dupLines.join('\n'), 'en')
+  const tDup = performance.now() - t1
+  assert.equal(parsed.items.length, 4000)
+  assert.equal(new Set(parsed.items.map((i) => i.id)).size, 4000)
+  assert.ok(tDup < 350, `duplicate-seed parsing O(n^2) regression: ${tDup.toFixed(1)}ms`)
+})
+
+test('preserves blank-line-separated notes, multi-block same-section headings, header fenced timestamps, and detects unclosed fences', () => {
+  // 1. 空行分隔的缩进备注仍绑定原任务 A，不遗留到 B 下方
+  const looseNotes = `# Ledger
+
+\`\`\`md
+> Last updated: fixed sample inside header fence
+\`\`\`
+
+> Last updated: 2026-12-15 09:00 (+00:00)
+
+## 🟡 Todo: Team A
+
+- [ ] **Task A**: From team A
+
+  - 📝 Note: Keep attached to A
+
+## 🟡 Todo: Team B
+
+- [ ] **Task B**: From team B
+`
+  const p = parseTodoMarkdown(looseNotes, 'en')
+  assert.equal(p.hasUnclosedFence, false)
+  assert.equal(p.updatedAt, '2026-12-15 09:00 (+00:00)')
+  assert.equal(p.items.length, 2)
+  assert.equal(p.items[0].note, 'Keep attached to A')
+  assert.equal(p.items[1].note, '')
+
+  // 完成 Task A 后写回：
+  // - 头部代码围栏内的 fixed sample 必须原样不动，真实更新时间被刷新
+  // - ## Todo: Team B 标题及 Task B 归属必须完整保留，不被并入 Team A
+  const updated = p.items.map((it) => (it.title === 'Task A' ? { ...it, checked: true, section: 'done' as const } : it))
+  const out = serializeTodoMarkdown(updated, '2026-12-15 10:30 (+00:00)', 'en', p)
+  assert.ok(out.includes('> Last updated: fixed sample inside header fence'))
+  assert.ok(out.includes('> Last updated: 2026-12-15 10:30 (+00:00)'))
+  assert.ok(out.includes('## 🟡 Todo: Team A'))
+  assert.ok(out.includes('## 🟡 Todo: Team B'))
+  const teamBIdx = out.indexOf('## 🟡 Todo: Team B')
+  const taskBIdx = out.indexOf('**Task B**')
+  assert.ok(teamBIdx > 0 && taskBIdx > teamBIdx)
+
+  const reparsed = parseTodoMarkdown(out, 'en')
+  assert.equal(reparsed.items.find((i) => i.title === 'Task A')!.note, 'Keep attached to A')
+  assert.equal(reparsed.items.find((i) => i.title === 'Task B')!.note, '')
+
+  // 2. 未闭合代码围栏必须被显式检出
+  const brokenFence = `# Ledger\n\n## 🟡 Todo\n\n- [ ] **Task X**\n\n## Appendix\n\n~~~md\nUnclosed fence\n`
+  const parsedBroken = parseTodoMarkdown(brokenFence, 'en')
+  assert.equal(parsedBroken.hasUnclosedFence, true)
 })

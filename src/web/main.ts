@@ -7,7 +7,10 @@ type FilterTab = 'open' | 'urgent' | 'todo' | 'done'
 interface ToastState {
   message: string
   undoItemId?: string
+  undoRev?: string
+  undoFilePath?: string
   undoChecked?: boolean
+  undoSection?: TodoSection
 }
 
 const PAGE_LIMIT = 60
@@ -16,9 +19,14 @@ const styleEl = document.createElement('style')
 styleEl.textContent = STYLES
 document.head.append(styleEl)
 
-const root = document.createElement('div')
-root.className = 'app'
-document.body.append(root)
+// 分离持久顶栏、动态内容区和独立 Toast 容器，避免重绘打断搜索框中文 IME 与正在编辑的表单
+const appRoot = document.createElement('div')
+appRoot.className = 'app'
+const topbarMount = document.createElement('div')
+const boardMount = document.createElement('div')
+const toastMount = document.createElement('div')
+appRoot.append(topbarMount, boardMount, toastMount)
+document.body.append(appRoot)
 
 orca.on('theme', ({ colorScheme }) => {
   document.documentElement.classList.toggle('light', colorScheme === 'light')
@@ -27,6 +35,7 @@ orca.on('theme', ({ colorScheme }) => {
 const state: {
   board: TodoBoard | null
   loading: boolean
+  busy: boolean
   tab: FilterTab
   search: string
   botFilter: string
@@ -34,7 +43,13 @@ const state: {
   creating: boolean
   settingsOpen: boolean
   editingId: string | null
+  editingRev: string
+  editConflict: string | null
+  draftFilePath: string
+  draftNotifyBot: string
   dispatchId: string | null
+  dispatchRev: string
+  dispatchFilePath: string
   dispatchTarget: string
   dispatchText: string
   dispatching: boolean
@@ -61,6 +76,7 @@ const state: {
 } = {
   board: null,
   loading: true,
+  busy: false,
   tab: 'open',
   search: '',
   botFilter: 'all',
@@ -68,7 +84,13 @@ const state: {
   creating: false,
   settingsOpen: false,
   editingId: null,
+  editingRev: '',
+  editConflict: null,
+  draftFilePath: '',
+  draftNotifyBot: '',
   dispatchId: null,
+  dispatchRev: '',
+  dispatchFilePath: '',
   dispatchTarget: '',
   dispatchText: '',
   dispatching: false,
@@ -95,20 +117,23 @@ const state: {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let searchInputEl: HTMLInputElement | null = null
+let topbarBuilt = false
+let topbarLocaleKey = ''
 
 function t(): Strings {
   const mode: LanguageMode = state.board?.config.language ?? 'auto'
   return getStrings(getEffectiveLocale(mode, orca.locale))
 }
 
-function showToast(toast: ToastState, ms = 3600): void {
+function showToast(toast: ToastState, ms = 3800): void {
   state.toast = toast
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     state.toast = null
-    render()
+    renderToast()
   }, ms)
-  render()
+  renderToast()
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -166,9 +191,21 @@ const ICONS = {
   send: 'M22 2L11 13|M22 2l-7 20-4-9-9-4 20-7z'
 }
 
-function openExternalSafe(url: string): void {
+async function openExternalSafe(url: string): Promise<void> {
   if (!/^https?:\/\//i.test(url)) return
-  void orca.shell.openExternal(url)
+  const shellApi = orca.shell
+  if (!shellApi) {
+    showToast({ message: t().openExternalBlocked })
+    return
+  }
+  try {
+    const res = await shellApi.openExternal(url)
+    if (!res.opened && res.reason !== 'cancelled') {
+      showToast({ message: t().openExternalBlocked })
+    }
+  } catch {
+    showToast({ message: t().openExternalBlocked })
+  }
 }
 
 function botColorClass(name: string): string {
@@ -177,50 +214,111 @@ function botColorClass(name: string): string {
   return `c${h % 6}`
 }
 
-function collectBotNames(): string[] {
-  const set = new Set<string>()
-  const def = state.board?.effectiveDefaultBot
-  if (def) set.add(def)
-  for (const b of state.board?.availableBots ?? []) set.add(b)
+/** 仅返回经宿主 Orca 验证存在的本机 Bot（不混入 Markdown 外部声明的任意字符串） */
+function verifiedBotNames(): string[] {
+  const list = [...(state.board?.availableBots ?? [])]
+  const cfgBot = state.board?.config.defaultBot
+  if (cfgBot && !list.includes(cfgBot)) list.unshift(cfgBot)
+  return list
+}
+
+/** 筛选下拉可包含 Markdown 里出现过的建议 Bot 名称 */
+function filterBotNames(): string[] {
+  const set = new Set<string>(verifiedBotNames())
   for (const item of state.board?.items ?? []) {
     if (item.suggestedBot) set.add(item.suggestedBot)
   }
   return Array.from(set)
 }
 
+/** 线性扫描内联 `code` 与平衡括号 `[label](https://...)`，零 ReDoS 且零 innerHTML */
 function renderRichText(container: HTMLElement, text: string): void {
-  const tokenRe = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g
-  let last = 0
-  let m: RegExpExecArray | null
-  while ((m = tokenRe.exec(text)) !== null) {
-    if (m.index > last) container.append(document.createTextNode(text.slice(last, m.index)))
-    const tok = m[0]
-    if (tok.startsWith('`') && tok.endsWith('`')) {
-      container.append(el('code', undefined, tok.slice(1, -1)))
-    } else {
-      const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/)
-      if (lm) {
-        const a = el('a', { class: 'inline-link', title: lm[2] }, lm[1])
-        a.addEventListener('click', (e) => {
-          e.preventDefault()
-          openExternalSafe(lm[2])
-        })
-        container.append(a)
-      } else {
-        container.append(document.createTextNode(tok))
+  const len = text.length
+  let i = 0
+  let plainStart = 0
+
+  const flushPlain = (end: number) => {
+    if (end > plainStart) container.append(document.createTextNode(text.slice(plainStart, end)))
+  }
+
+  while (i < len) {
+    const ch = text[i]
+    if (ch === '`') {
+      const close = text.indexOf('`', i + 1)
+      if (close > i + 1) {
+        flushPlain(i)
+        container.append(el('code', undefined, text.slice(i + 1, close)))
+        i = close + 1
+        plainStart = i
+        continue
+      }
+    } else if (ch === '[') {
+      const closeBracket = text.indexOf(']', i + 1)
+      const nested = closeBracket > i ? text.indexOf('[', i + 1) : -1
+      if (closeBracket > i + 1 && (nested < 0 || nested > closeBracket) && text[closeBracket + 1] === '(') {
+        let j = closeBracket + 2
+        let depth = 1
+        let bad = false
+        while (j < len && depth > 0) {
+          const c = text[j]
+          if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+            bad = true
+            break
+          }
+          if (c === '(') depth++
+          else if (c === ')') depth--
+          j++
+        }
+        if (!bad && depth === 0) {
+          const label = text.slice(i + 1, closeBracket).trim()
+          const url = text.slice(closeBracket + 2, j - 1).trim()
+          if (label && /^https?:\/\//i.test(url)) {
+            flushPlain(i)
+            const a = el('a', { class: 'inline-link', title: url }, label)
+            a.addEventListener('click', (e) => {
+              e.preventDefault()
+              void openExternalSafe(url)
+            })
+            container.append(a)
+            i = j
+            plainStart = i
+            continue
+          }
+        }
       }
     }
-    last = m.index + tok.length
+    i++
   }
-  if (last < text.length) container.append(document.createTextNode(text.slice(last)))
+  flushPlain(len)
+}
+
+function applyBoardResponse(next: TodoBoard): boolean {
+  state.board = next
+  updateTopbarMetaAndCounts()
+  if (next.conflict) {
+    showToast({ message: next.conflict }, 4500)
+    return false
+  }
+  if (next.error) {
+    showToast({ message: next.error }, 5000)
+    return false
+  }
+  if (next.storageError) {
+    showToast({ message: next.storageError }, 4500)
+  }
+  return true
 }
 
 function openCreateComposer(): void {
   state.creating = !state.creating
   state.settingsOpen = false
   state.editingId = null
+  state.editConflict = null
   state.dispatchId = null
   if (state.creating) {
+    // 发起时固定台账路径与目标 Bot，外部切换台账后绝不串写或误派发
+    state.draftFilePath = state.board?.filePath || ''
+    state.draftNotifyBot = state.board?.effectiveDefaultBot || ''
     state.draft = {
       section: state.tab === 'todo' ? 'todo' : 'urgent',
       title: '',
@@ -233,9 +331,9 @@ function openCreateComposer(): void {
       notifyDefaultBot: false
     }
   }
-  render()
+  renderBoard()
   if (state.creating) {
-    root.querySelector<HTMLInputElement>('#draft-title')?.focus()
+    boardMount.querySelector<HTMLInputElement>('#draft-title')?.focus()
   }
 }
 
@@ -252,11 +350,15 @@ function toggleSettings(): void {
       notifyOnUrgent: state.board.config.notifyOnUrgent
     }
   }
-  render()
+  updateTopbarMetaAndCounts()
+  renderBoard()
 }
 
 function startEdit(item: TodoItem): void {
   state.editingId = item.id
+  state.editingRev = item.rev
+  state.editConflict = null
+  state.draftFilePath = state.board?.filePath || ''
   state.creating = false
   state.settingsOpen = false
   state.dispatchId = null
@@ -272,19 +374,23 @@ function startEdit(item: TodoItem): void {
     linkUrl: item.links[0]?.url ?? '',
     notifyDefaultBot: false
   }
-  render()
+  renderBoard()
 }
 
 function startDispatch(item: TodoItem): void {
   if (state.dispatchId === item.id) {
     state.dispatchId = null
-    render()
+    renderBoard()
     return
   }
   const s = t()
-  const defBot = state.board?.effectiveDefaultBot || 'secretary'
+  const verified = verifiedBotNames()
+  const defBot = state.board?.effectiveDefaultBot || verified[0] || ''
   state.dispatchId = item.id
+  state.dispatchRev = item.rev
+  state.dispatchFilePath = state.board?.filePath || ''
   state.editingId = null
+  state.editConflict = null
   state.creating = false
   state.settingsOpen = false
   state.confirmDeleteId = null
@@ -293,23 +399,25 @@ function startDispatch(item: TodoItem): void {
     item.suggestedBot && item.suggestedBot !== defBot
       ? s.presetDelegateText(item.suggestedBot)
       : s.presetCheckText
-  render()
+  renderBoard()
 }
 
 async function loadBoard(force = false): Promise<void> {
   state.loading = !state.board
-  render()
+  renderAll()
   try {
-    state.board = await orca.plugin.request('todos.load', { force })
+    const next = await orca.plugin.request('todos.load', { force })
+    state.board = next
   } catch (e) {
     showToast({ message: `Load failed: ${e instanceof Error ? e.message : String(e)}` })
   } finally {
     state.loading = false
-    render()
+    renderAll()
   }
 }
 
 async function submitCreate(): Promise<void> {
+  if (state.busy) return
   const s = t()
   const title = state.draft.title.trim()
   if (!title) {
@@ -321,36 +429,55 @@ async function submitCreate(): Promise<void> {
     : []
 
   const shouldNotify = state.draft.notifyDefaultBot
-  const targetBot = state.board?.effectiveDefaultBot || 'secretary'
+  // 使用发起新建时锁定的台账路径与目标 Bot，绝不因外部切换台账而串写或发错 Bot
+  const expectedPath = state.draftFilePath || state.board?.filePath
+  const targetBot = state.draftNotifyBot
   const noteVal = state.draft.note.trim()
 
-  const nextBoard = await orca.plugin.request('todos.upsert', {
-    section: state.draft.section,
-    title,
-    source: state.draft.source,
-    detail: state.draft.detail,
-    suggestedBot: state.draft.suggestedBot,
-    note: noteVal,
-    links
-  })
-  state.board = nextBoard
-  state.creating = false
-  render()
-
-  if (shouldNotify) {
-    const newItem = nextBoard.items.find((i) => i.title === title)
-    const res = await orca.plugin.request('todos.notifyAgent', {
-      targetBot,
-      itemId: newItem?.id,
-      instruction: noteVal ? `${s.presetCheckText} (${noteVal})` : s.presetCheckText
+  state.busy = true
+  renderBoard()
+  try {
+    const nextBoard = await orca.plugin.request('todos.upsert', {
+      expectedFilePath: expectedPath,
+      section: state.draft.section,
+      title,
+      source: state.draft.source,
+      detail: state.draft.detail,
+      suggestedBot: state.draft.suggestedBot,
+      note: noteVal,
+      links
     })
-    showToast({ message: res.ok ? s.toastSynced(targetBot) : res.message })
-  } else {
-    showToast({ message: s.toastSaved })
+    const ok = applyBoardResponse(nextBoard)
+    if (!ok) {
+      renderBoard()
+      return
+    }
+    state.creating = false
+    renderBoard()
+
+    // 独立于 IPC 裁剪列表直接使用 Worker 返回的 lastMutatedId + lastMutatedRev
+    if (shouldNotify && targetBot && nextBoard.lastMutatedId && nextBoard.lastMutatedRev) {
+      const res = await orca.plugin.request('todos.notifyAgent', {
+        targetBot,
+        itemId: nextBoard.lastMutatedId,
+        expectedItemRev: nextBoard.lastMutatedRev,
+        expectedFilePath: nextBoard.filePath,
+        instruction: noteVal ? `${s.presetCheckText} (${noteVal})` : s.presetCheckText
+      })
+      showToast({ message: res.ok ? s.toastSynced(targetBot) : res.message })
+    } else {
+      showToast({ message: s.toastSaved })
+    }
+  } catch (e) {
+    showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+  } finally {
+    state.busy = false
+    renderBoard()
   }
 }
 
 async function submitEdit(item: TodoItem): Promise<void> {
+  if (state.busy) return
   const s = t()
   const title = state.draft.title.trim()
   if (!title) {
@@ -365,59 +492,91 @@ async function submitEdit(item: TodoItem): Promise<void> {
     if (!nextLinks.some((l) => l.url === extra.url)) nextLinks.push(extra)
   }
 
-  state.board = await orca.plugin.request('todos.upsert', {
-    id: item.id,
-    section: state.draft.section,
-    title,
-    timestamp: item.timestamp,
-    source: state.draft.source,
-    detail: state.draft.detail,
-    suggestedBot: state.draft.suggestedBot,
-    note: state.draft.note,
-    links: nextLinks
-  })
-  state.editingId = null
-  showToast({ message: s.toastSaved })
+  state.busy = true
+  renderBoard()
+  try {
+    const nextBoard = await orca.plugin.request('todos.upsert', {
+      id: item.id,
+      expectedRev: state.editingRev,
+      expectedFilePath: state.draftFilePath || state.board?.filePath,
+      section: state.draft.section,
+      title,
+      timestamp: item.timestamp,
+      source: state.draft.source,
+      detail: state.draft.detail,
+      suggestedBot: state.draft.suggestedBot,
+      note: state.draft.note,
+      links: nextLinks
+    })
+    const ok = applyBoardResponse(nextBoard)
+    if (ok) {
+      state.editingId = null
+      state.editingRev = ''
+      state.editConflict = null
+      showToast({ message: s.toastSaved })
+    } else if (nextBoard.conflict) {
+      state.editConflict = nextBoard.conflict
+    }
+  } catch (e) {
+    showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+  } finally {
+    state.busy = false
+    renderBoard()
+  }
 }
 
 async function sendDispatch(itemId: string): Promise<void> {
-  if (state.dispatching) return
+  if (state.dispatching || !state.dispatchTarget) return
   state.dispatching = true
-  render()
+  renderBoard()
   try {
     const res = await orca.plugin.request('todos.notifyAgent', {
       targetBot: state.dispatchTarget,
       itemId,
+      expectedItemRev: state.dispatchRev,
+      expectedFilePath: state.dispatchFilePath || state.board?.filePath,
       instruction: state.dispatchText.trim()
     })
+    if (res.board) applyBoardResponse(res.board)
     if (res.ok) {
       state.dispatchId = null
+      state.dispatchRev = ''
       showToast({ message: `✓ ${res.message}` })
     } else {
       showToast({ message: res.message }, 5000)
     }
+  } catch (e) {
+    showToast({ message: `Dispatch failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
   } finally {
     state.dispatching = false
-    render()
+    renderBoard()
   }
 }
 
 async function syncPendingToDefaultBot(): Promise<void> {
   if (state.syncingPending) return
   const s = t()
-  const target = state.board?.effectiveDefaultBot || 'secretary'
+  const target = state.board?.effectiveDefaultBot || ''
+  if (!target) {
+    showToast({ message: s.noBotsHint })
+    return
+  }
   state.syncingPending = true
-  render()
+  renderBoard()
   try {
     const res = await orca.plugin.request('todos.notifyAgent', {
       targetBot: target,
+      expectedFilePath: state.board?.filePath,
       instruction: '',
       clearPendingChanges: true
     })
+    if (res.board) applyBoardResponse(res.board)
     showToast({ message: res.ok ? s.toastSynced(target) : res.message }, 4200)
+  } catch (e) {
+    showToast({ message: `Sync failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
   } finally {
     state.syncingPending = false
-    render()
+    renderBoard()
   }
 }
 
@@ -433,7 +592,8 @@ function buildSettingsDrawer(): HTMLElement {
         const close = el('button', { class: 'ghost-btn', type: 'button' }, s.cancel)
         close.addEventListener('click', () => {
           state.settingsOpen = false
-          render()
+          updateTopbarMetaAndCounts()
+          renderBoard()
         })
         return close
       })()
@@ -457,10 +617,7 @@ function buildSettingsDrawer(): HTMLElement {
   botCol.append(el('label', { class: 'field-label', style: 'margin-bottom:0;' }, s.settingsBotLabel))
   const botSelect = el('select', { class: 'select' })
   botSelect.append(el('option', { value: '', selected: state.settingsDraft.defaultBot === '' }, s.settingsBotAuto))
-  const bots = collectBotNames()
-  if (state.settingsDraft.defaultBot && !bots.includes(state.settingsDraft.defaultBot)) {
-    bots.unshift(state.settingsDraft.defaultBot)
-  }
+  const bots = verifiedBotNames()
   for (const b of bots) {
     botSelect.append(el('option', { value: b, selected: state.settingsDraft.defaultBot === b }, b))
   }
@@ -491,16 +648,29 @@ function buildSettingsDrawer(): HTMLElement {
     state.settingsDraft.notifyOnUrgent = notifyChk.checked
   })
 
-  const saveBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'button' }, s.settingsSave)
+  const saveBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'button', disabled: state.busy }, s.settingsSave)
   saveBtn.addEventListener('click', async () => {
-    state.board = await orca.plugin.request('todos.saveSettings', {
-      todoFilePath: state.settingsDraft.todoFilePath,
-      defaultBot: state.settingsDraft.defaultBot,
-      language: state.settingsDraft.language,
-      notifyOnUrgent: state.settingsDraft.notifyOnUrgent
-    })
-    state.settingsOpen = false
-    showToast({ message: t().toastSettingsSaved })
+    if (state.busy) return
+    state.busy = true
+    renderBoard()
+    try {
+      const next = await orca.plugin.request('todos.saveSettings', {
+        todoFilePath: state.settingsDraft.todoFilePath,
+        defaultBot: state.settingsDraft.defaultBot,
+        language: state.settingsDraft.language,
+        notifyOnUrgent: state.settingsDraft.notifyOnUrgent
+      })
+      state.board = next
+      state.settingsOpen = false
+      topbarBuilt = false
+      renderAll()
+      showToast({ message: t().toastSettingsSaved })
+    } catch (e) {
+      showToast({ message: `Settings save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+    } finally {
+      state.busy = false
+      renderBoard()
+    }
   })
 
   box.append(
@@ -521,12 +691,50 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
       cancel.addEventListener('click', () => {
         state.creating = false
         state.editingId = null
-        render()
+        state.editingRev = ''
+        state.editConflict = null
+        renderBoard()
       })
       return cancel
     })()
   )
   form.append(head)
+
+  // 编辑冲突恢复栏：展示最新外部版本详情，允许明确选择“加载最新版本”或“保留草稿强行覆盖”
+  if (mode === 'edit' && state.editConflict && item) {
+    const latest = state.board?.items.find((i) => i.id === item.id)
+    const conflictBox = el('div', { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);margin:0;flex-direction:column;align-items:stretch;gap:6px;' })
+    conflictBox.append(el('div', { class: 'sync-banner-text', style: 'font-weight:600;' }, state.editConflict))
+    if (latest) {
+      conflictBox.append(
+        el(
+          'div',
+          { class: 'sync-banner-sub', style: 'white-space:normal;' },
+          `${latest.title}${latest.detail ? ` — ${latest.detail}` : ''}${latest.note ? ` [📝 ${latest.note}]` : ''}`
+        )
+      )
+      const actRow = el('div', { class: 'action-group' })
+      const reloadBtn = el('button', { class: 'btn btn-xs', type: 'button' }, s.conflictReloadLatest)
+      reloadBtn.addEventListener('click', () => startEdit(latest))
+      const forceBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'button' }, s.conflictOverwriteAnyway)
+      forceBtn.addEventListener('click', () => {
+        state.editingRev = latest.rev
+        state.draftFilePath = state.board?.filePath || state.draftFilePath
+        state.editConflict = null
+        void submitEdit(latest)
+      })
+      actRow.append(reloadBtn, forceBtn)
+      conflictBox.append(actRow)
+    }
+    form.append(conflictBox)
+  }
+
+  const submitShortcut = (e: KeyboardEvent) => {
+    if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault()
+      void (mode === 'create' ? submitCreate() : item && submitEdit(item))
+    }
+  }
 
   const titleInput = el('input', {
     id: 'draft-title',
@@ -538,11 +746,7 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
   titleInput.addEventListener('input', () => {
     state.draft.title = titleInput.value
   })
-  titleInput.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      void (mode === 'create' ? submitCreate() : item && submitEdit(item))
-    }
-  })
+  titleInput.addEventListener('keydown', submitShortcut)
   form.append(titleInput)
 
   const row1 = el('div', { class: 'field-row' })
@@ -560,7 +764,7 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
 
   const botSelect = el('select', { class: 'select field-half' })
   botSelect.append(el('option', { value: '', selected: state.draft.suggestedBot === '' }, s.botNone))
-  const botNames = collectBotNames()
+  const botNames = verifiedBotNames()
   if (state.draft.suggestedBot && !botNames.includes(state.draft.suggestedBot)) {
     botNames.unshift(state.draft.suggestedBot)
   }
@@ -589,6 +793,7 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
   detailInput.addEventListener('input', () => {
     state.draft.detail = detailInput.value
   })
+  detailInput.addEventListener('keydown', submitShortcut)
   form.append(detailInput)
 
   const noteInput = el('input', {
@@ -600,6 +805,7 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
   noteInput.addEventListener('input', () => {
     state.draft.note = noteInput.value
   })
+  noteInput.addEventListener('keydown', submitShortcut)
   form.append(noteInput)
 
   const linkRow = el('div', { class: 'field-row' })
@@ -627,8 +833,8 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
   form.append(linkRow)
 
   const footer = el('div', { class: 'composer-footer' })
-  const defBot = state.board?.effectiveDefaultBot || 'secretary'
-  if (mode === 'create') {
+  const defBot = mode === 'create' ? state.draftNotifyBot : state.board?.effectiveDefaultBot || ''
+  if (mode === 'create' && defBot) {
     const chk = el('input', { type: 'checkbox', checked: state.draft.notifyDefaultBot })
     chk.addEventListener('change', () => {
       state.draft.notifyDefaultBot = chk.checked
@@ -638,7 +844,11 @@ function buildEditorForm(mode: 'create' | 'edit', item?: TodoItem): HTMLElement 
     footer.append(el('span', { style: 'font-size: 11px; color: var(--muted-fg);' }, s.shortcutHint))
   }
 
-  const saveBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'button' }, mode === 'create' ? s.addSubmit : s.saveSubmit)
+  const saveBtn = el(
+    'button',
+    { class: 'btn btn-primary btn-xs', type: 'button', disabled: state.busy },
+    mode === 'create' ? s.addSubmit : s.saveSubmit
+  )
   saveBtn.addEventListener('click', () => {
     void (mode === 'create' ? submitCreate() : item && submitEdit(item))
   })
@@ -659,18 +869,44 @@ function buildCard(item: TodoItem): HTMLElement {
 
   const chk = el(
     'button',
-    { class: `chk${item.checked ? ' checked' : ''}`, type: 'button' },
+    { class: `chk${item.checked ? ' checked' : ''}`, type: 'button', disabled: state.busy },
     item.checked ? svgIcon(ICONS.check, 12) : null
   )
   chk.addEventListener('click', async () => {
+    if (state.busy) return
     const prevChecked = item.checked
-    state.board = await orca.plugin.request('todos.toggle', { id: item.id, checked: !prevChecked })
-    const shortTitle = item.title.slice(0, 22)
-    showToast({
-      message: !prevChecked ? s.toastCompleted(shortTitle) : s.toastReopened(shortTitle),
-      undoItemId: item.id,
-      undoChecked: prevChecked
-    })
+    const prevSection = item.section
+    state.busy = true
+    try {
+      const next = await orca.plugin.request('todos.toggle', {
+        id: item.id,
+        expectedRev: item.rev,
+        checked: !prevChecked,
+        expectedFilePath: state.board?.filePath
+      })
+      const ok = applyBoardResponse(next)
+      if (ok) {
+        const shortTitle = item.title.slice(0, 22)
+        // 严格使用独立于 IPC 裁剪列表的 lastMutatedId + lastMutatedRev + filePath，缺准确回执时不提供无版本 Undo
+        showToast({
+          message: !prevChecked ? s.toastCompleted(shortTitle) : s.toastReopened(shortTitle),
+          ...(next.lastMutatedId && next.lastMutatedRev
+            ? {
+                undoItemId: next.lastMutatedId,
+                undoRev: next.lastMutatedRev,
+                undoFilePath: next.filePath,
+                undoChecked: prevChecked,
+                undoSection: prevSection
+              }
+            : {})
+        })
+      }
+    } catch (e) {
+      showToast({ message: `Toggle failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+    } finally {
+      state.busy = false
+      renderBoard()
+    }
   })
   main.append(chk)
 
@@ -686,11 +922,17 @@ function buildCard(item: TodoItem): HTMLElement {
     body.append(meta)
   }
 
-  body.append(el('h3', { class: 'card-title' }, item.title))
+  const titleEl = el('h3', { class: 'card-title' })
+  renderRichText(titleEl, item.title)
+  body.append(titleEl)
 
   if (item.detail) {
     const detailEl = el('p', { class: 'card-detail' })
-    renderRichText(detailEl, item.detail)
+    const detailLines = item.detail.split('\n')
+    detailLines.forEach((ln, idx) => {
+      if (idx > 0) detailEl.append(document.createElement('br'))
+      renderRichText(detailEl, ln)
+    })
     body.append(detailEl)
   }
 
@@ -702,7 +944,7 @@ function buildCard(item: TodoItem): HTMLElement {
     const linksRow = el('div', { class: 'links-row' })
     for (const l of item.links) {
       const btn = el('button', { class: 'link-chip', type: 'button', title: l.url }, l.label || 'Link', svgIcon(ICONS.ext, 10))
-      btn.addEventListener('click', () => openExternalSafe(l.url))
+      btn.addEventListener('click', () => void openExternalSafe(l.url))
       linksRow.append(btn)
     }
     body.append(linksRow)
@@ -717,10 +959,26 @@ function buildCard(item: TodoItem): HTMLElement {
 
   if (!item.checked) {
     const moveTarget: TodoSection = item.section === 'urgent' ? 'todo' : 'urgent'
-    const moveBtn = el('button', { class: 'ghost-btn', type: 'button' }, moveTarget === 'urgent' ? s.markUrgent : s.demoteTodo)
+    const moveBtn = el('button', { class: 'ghost-btn', type: 'button', disabled: state.busy }, moveTarget === 'urgent' ? s.markUrgent : s.demoteTodo)
     moveBtn.addEventListener('click', async () => {
-      state.board = await orca.plugin.request('todos.move', { id: item.id, section: moveTarget })
-      showToast({ message: moveTarget === 'urgent' ? s.toastUrgent : s.toastTodo })
+      if (state.busy) return
+      state.busy = true
+      try {
+        const next = await orca.plugin.request('todos.move', {
+          id: item.id,
+          expectedRev: item.rev,
+          section: moveTarget,
+          expectedFilePath: state.board?.filePath
+        })
+        if (applyBoardResponse(next)) {
+          showToast({ message: moveTarget === 'urgent' ? s.toastUrgent : s.toastTodo })
+        }
+      } catch (e) {
+        showToast({ message: `Move failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+      } finally {
+        state.busy = false
+        renderBoard()
+      }
     })
     leftGroup.append(moveBtn)
   }
@@ -731,23 +989,38 @@ function buildCard(item: TodoItem): HTMLElement {
 
   const rightGroup = el('div', { class: 'action-group' })
   if (state.confirmDeleteId === item.id) {
-    const delConfirm = el('button', { class: 'btn btn-xs btn-danger', type: 'button' }, s.confirmDelete)
+    const delConfirm = el('button', { class: 'btn btn-xs btn-danger', type: 'button', disabled: state.busy }, s.confirmDelete)
     delConfirm.addEventListener('click', async () => {
+      if (state.busy) return
+      state.busy = true
       state.confirmDeleteId = null
-      state.board = await orca.plugin.request('todos.delete', { id: item.id })
-      showToast({ message: s.toastDeleted })
+      try {
+        const next = await orca.plugin.request('todos.delete', {
+          id: item.id,
+          expectedRev: item.rev,
+          expectedFilePath: state.board?.filePath
+        })
+        if (applyBoardResponse(next)) {
+          showToast({ message: s.toastDeleted })
+        }
+      } catch (e) {
+        showToast({ message: `Delete failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+      } finally {
+        state.busy = false
+        renderBoard()
+      }
     })
     const delCancel = el('button', { class: 'ghost-btn', type: 'button' }, s.cancel)
     delCancel.addEventListener('click', () => {
       state.confirmDeleteId = null
-      render()
+      renderBoard()
     })
     rightGroup.append(delConfirm, delCancel)
   } else {
     const delBtn = el('button', { class: 'ghost-btn danger', type: 'button', title: s.deleteTip }, svgIcon(ICONS.trash, 11))
     delBtn.addEventListener('click', () => {
       state.confirmDeleteId = item.id
-      render()
+      renderBoard()
     })
     rightGroup.append(delBtn)
   }
@@ -757,22 +1030,42 @@ function buildCard(item: TodoItem): HTMLElement {
 
   if (state.dispatchId === item.id) {
     const drawer = el('div', { class: 'drawer' })
-    const botChoices = collectBotNames()
+    const botChoices = verifiedBotNames()
     const botRow = el('div', { class: 'bot-pills-row' }, el('span', { style: 'font-size:11px;color:var(--muted-fg);' }, s.sendTargetLabel))
+
     if (botChoices.length === 0) {
       botRow.append(el('span', { style: 'font-size:11px;color:var(--muted-fg);' }, s.noBotsHint))
     } else {
-      for (const b of botChoices.slice(0, 8)) {
+      for (const b of botChoices.slice(0, 6)) {
         const label = item.suggestedBot === b ? `${b} ★` : b
         const choice = el('button', { class: `bot-choice${state.dispatchTarget === b ? ' selected' : ''}`, type: 'button' }, label)
         choice.addEventListener('click', () => {
           state.dispatchTarget = b
-          render()
+          renderBoard()
         })
         botRow.append(choice)
       }
+      // 超过 6 个 Bot 时提供完整下拉，不隐藏第 7+ 个 Bot
+      if (botChoices.length > 6) {
+        const moreSelect = el('select', { class: 'bot-select', style: 'height:23px;font-size:11px;' })
+        moreSelect.append(el('option', { value: '', selected: !botChoices.slice(6).includes(state.dispatchTarget) }, s.moreBotsPlaceholder))
+        for (const b of botChoices.slice(6)) {
+          moreSelect.append(el('option', { value: b, selected: state.dispatchTarget === b }, b))
+        }
+        moreSelect.addEventListener('change', () => {
+          if (moreSelect.value) {
+            state.dispatchTarget = moreSelect.value
+            renderBoard()
+          }
+        })
+        botRow.append(moreSelect)
+      }
     }
     drawer.append(botRow)
+
+    if (item.suggestedBot && !botChoices.includes(item.suggestedBot)) {
+      drawer.append(el('div', { class: 'field-hint', style: 'margin-top:0;' }, `${s.unverifiedBotTag}: ${item.suggestedBot}`))
+    }
 
     const presets = el('div', { class: 'preset-row' })
     const presetList: [string, string][] = [
@@ -786,7 +1079,7 @@ function buildCard(item: TodoItem): HTMLElement {
       const pb = el('button', { class: 'preset-chip', type: 'button' }, label)
       pb.addEventListener('click', () => {
         state.dispatchText = text
-        render()
+        renderBoard()
       })
       presets.append(pb)
     }
@@ -798,14 +1091,17 @@ function buildCard(item: TodoItem): HTMLElement {
       state.dispatchText = ta.value
     })
     ta.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') void sendDispatch(item.id)
+      if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault()
+        void sendDispatch(item.id)
+      }
     })
     drawer.append(ta)
 
     const dFooter = el(
       'div',
       { class: 'composer-footer' },
-      el('span', { style: 'font-size:10.5px;color:var(--muted-fg);' }, s.dispatchVia(state.dispatchTarget || 'bot')),
+      el('span', { style: 'font-size:10.5px;color:var(--muted-fg);' }, state.dispatchTarget ? s.dispatchVia(state.dispatchTarget) : ''),
       el(
         'div',
         { class: 'action-group' },
@@ -813,7 +1109,8 @@ function buildCard(item: TodoItem): HTMLElement {
           const c = el('button', { class: 'btn btn-xs', type: 'button' }, s.collapse)
           c.addEventListener('click', () => {
             state.dispatchId = null
-            render()
+            state.dispatchRev = ''
+            renderBoard()
           })
           return c
         })(),
@@ -838,23 +1135,19 @@ function buildCard(item: TodoItem): HTMLElement {
   return card
 }
 
-function render(): void {
+/** 构建持久顶栏：搜索输入框 DOM 仅构建一次，永远不因外部刷新或 Toast 而丢焦点/断中文 IME */
+function ensureTopbar(): void {
+  const localeKey = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
+  if (topbarBuilt && topbarLocaleKey === localeKey) {
+    updateTopbarMetaAndCounts()
+    return
+  }
+  topbarBuilt = true
+  topbarLocaleKey = localeKey
   const s = t()
-  const frag = document.createDocumentFragment()
-  const items = state.board?.items ?? []
-  const urgentItems = items.filter((i) => i.section === 'urgent' && !i.checked)
-  const todoItems = items.filter((i) => i.section === 'todo' && !i.checked)
-  const doneItems = items.filter((i) => i.checked || i.section === 'done')
-  const openCount = urgentItems.length + todoItems.length
-  const defBot = state.board?.effectiveDefaultBot || 'secretary'
 
   const topbar = el('header', { class: 'topbar' })
   const topRow = el('div', { class: 'topbar-row' })
-
-  const updatedShort = state.board?.updatedAt
-    ? state.board.updatedAt.replace(/^\d{4}-/, '').replace(/\s*\([^)]+\)/, '')
-    : '…'
-  const fileName = (state.board?.config.todoFilePath || '~/orca/TODO.md').split('/').pop() || 'TODO.md'
 
   const brand = el(
     'div',
@@ -864,12 +1157,7 @@ function render(): void {
       'div',
       undefined,
       el('h1', { class: 'brand-title' }, s.appTitle),
-      el(
-        'div',
-        { class: 'sync-meta', title: state.board?.filePath || '' },
-        el('span', { class: 'sync-dot' }),
-        el('span', undefined, `${fileName} · ${updatedShort}`)
-      )
+      el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, el('span', { class: 'sync-dot' }), el('span', { id: 'sync-meta-text' }, '…'))
     )
   )
 
@@ -881,38 +1169,34 @@ function render(): void {
 
   const openFileBtn = el('button', { class: 'btn-icon', type: 'button', title: s.openFileTip }, svgIcon(ICONS.file, 14))
   openFileBtn.addEventListener('click', async () => {
-    const res = await orca.plugin.request('todos.openFile', {})
-    if (!res.ok) showToast({ message: res.error || 'Failed to open file' })
+    try {
+      const res = await orca.plugin.request('todos.openFile')
+      if (!res.ok) showToast({ message: res.error || 'Failed to open file' })
+    } catch (e) {
+      showToast({ message: `Open failed: ${e instanceof Error ? e.message : String(e)}` })
+    }
   })
 
-  const settingsBtn = el(
-    'button',
-    { class: `btn-icon${state.settingsOpen ? ' active' : ''}`, type: 'button', title: s.settingsTip },
-    svgIcon(ICONS.settings, 14)
-  )
+  const settingsBtn = el('button', { id: 'settings-btn', class: 'btn-icon', type: 'button', title: s.settingsTip }, svgIcon(ICONS.settings, 14))
   settingsBtn.addEventListener('click', toggleSettings)
 
   topRow.append(brand, el('div', { class: 'topbar-actions' }, addBtn, refreshBtn, openFileBtn, settingsBtn))
   topbar.append(topRow)
 
-  const tabs = el('nav', { class: 'tabs' })
-  const tabDefs: { id: FilterTab; label: string; count: number; extraClass?: string }[] = [
-    { id: 'open', label: s.tabOpen, count: openCount },
-    { id: 'urgent', label: s.tabUrgent, count: urgentItems.length, extraClass: urgentItems.length > 0 ? 'urgent-tab' : '' },
-    { id: 'todo', label: s.tabTodo, count: todoItems.length },
-    { id: 'done', label: s.tabDone, count: doneItems.length }
-  ]
-  for (const td of tabDefs) {
+  const tabs = el('nav', { class: 'tabs', id: 'tabs-nav' })
+  for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
+    const label = id === 'open' ? s.tabOpen : id === 'urgent' ? s.tabUrgent : id === 'todo' ? s.tabTodo : s.tabDone
     const btn = el(
       'button',
-      { class: `tab${state.tab === td.id ? ' active' : ''}${td.extraClass ? ` ${td.extraClass}` : ''}`, type: 'button' },
-      el('span', undefined, td.label),
-      el('span', { class: 'tab-count' }, String(td.count))
+      { class: 'tab', 'data-tab': id, type: 'button' },
+      el('span', undefined, label),
+      el('span', { class: 'tab-count', 'data-count': id }, '0')
     )
     btn.addEventListener('click', () => {
-      state.tab = td.id
+      state.tab = id
       state.visibleLimit = PAGE_LIMIT
-      render()
+      updateTopbarMetaAndCounts()
+      renderBoard()
     })
     tabs.append(btn)
   }
@@ -920,57 +1204,174 @@ function render(): void {
 
   const toolbar = el('div', { class: 'toolbar' })
   const searchWrap = el('div', { class: 'search-wrap' }, el('span', { class: 'search-icon' }, svgIcon(ICONS.search, 13)))
-  const searchInput = el('input', {
+  searchInputEl = el('input', {
     class: 'search-input',
     type: 'search',
     placeholder: s.searchPlaceholder,
     value: state.search
   })
   let composing = false
-  const applySearch = () => {
-    state.search = searchInput.value
-    state.visibleLimit = PAGE_LIMIT
-    render()
-    const nextInput = root.querySelector<HTMLInputElement>('.search-input')
-    if (nextInput) {
-      nextInput.focus()
-      nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length)
-    }
-  }
-  searchInput.addEventListener('compositionstart', () => {
+  searchInputEl.addEventListener('compositionstart', () => {
     composing = true
   })
-  searchInput.addEventListener('compositionend', () => {
+  searchInputEl.addEventListener('compositionend', () => {
     composing = false
-    applySearch()
+    state.search = searchInputEl?.value ?? ''
+    state.visibleLimit = PAGE_LIMIT
+    renderBoard()
   })
-  searchInput.addEventListener('input', () => {
-    if (!composing) applySearch()
+  searchInputEl.addEventListener('input', () => {
+    if (composing) return
+    state.search = searchInputEl?.value ?? ''
+    state.visibleLimit = PAGE_LIMIT
+    renderBoard()
   })
-  searchWrap.append(searchInput)
+  searchWrap.append(searchInputEl)
 
-  const botFilter = el('select', { class: 'bot-select' })
-  botFilter.append(el('option', { value: 'all', selected: state.botFilter === 'all' }, s.allBots))
-  for (const b of collectBotNames()) {
-    botFilter.append(el('option', { value: b, selected: state.botFilter === b }, b))
-  }
-  botFilter.append(el('option', { value: 'none', selected: state.botFilter === 'none' }, s.unassignedBot))
+  const botFilter = el('select', { class: 'bot-select', id: 'bot-filter-select' })
   botFilter.addEventListener('change', () => {
     state.botFilter = botFilter.value
     state.visibleLimit = PAGE_LIMIT
-    render()
+    renderBoard()
   })
 
   toolbar.append(searchWrap, botFilter)
   topbar.append(toolbar)
-  frag.append(topbar)
+  topbarMount.replaceChildren(topbar)
+  updateTopbarMetaAndCounts()
+}
+
+function updateTopbarMetaAndCounts(): void {
+  if (!topbarBuilt) return
+  const s = t()
+  const items = state.board?.items ?? []
+  const urgentCount = items.filter((i) => i.section === 'urgent' && !i.checked).length
+  const todoCount = items.filter((i) => i.section === 'todo' && !i.checked).length
+  const doneCount = items.filter((i) => i.checked || i.section === 'done').length
+  const openCount = urgentCount + todoCount
+
+  const metaWrap = topbarMount.querySelector<HTMLElement>('#sync-meta-wrap')
+  const metaText = topbarMount.querySelector<HTMLElement>('#sync-meta-text')
+  if (metaWrap && metaText) {
+    const updatedShort = state.board?.updatedAt
+      ? state.board.updatedAt.replace(/^\d{4}-/, '').replace(/\s*\([^)]+\)/, '')
+      : '…'
+    const fileName = (state.board?.config.todoFilePath || '~/orca/TODO.md').split('/').pop() || 'TODO.md'
+    metaWrap.title = state.board?.filePath || ''
+    metaText.textContent = `${fileName} · ${updatedShort}`
+  }
+
+  const settingsBtn = topbarMount.querySelector<HTMLElement>('#settings-btn')
+  settingsBtn?.classList.toggle('active', state.settingsOpen)
+
+  const counts: Record<FilterTab, number> = { open: openCount, urgent: urgentCount, todo: todoCount, done: doneCount }
+  for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
+    const btn = topbarMount.querySelector<HTMLElement>(`button[data-tab="${id}"]`)
+    const badge = topbarMount.querySelector<HTMLElement>(`span[data-count="${id}"]`)
+    if (btn) {
+      btn.classList.toggle('active', state.tab === id)
+      btn.classList.toggle('urgent-tab', id === 'urgent' && urgentCount > 0)
+    }
+    if (badge) badge.textContent = String(counts[id])
+  }
+
+  const botFilter = topbarMount.querySelector<HTMLSelectElement>('#bot-filter-select')
+  if (botFilter) {
+    const botList = filterBotNames()
+    const desiredValues = ['all', ...botList, 'none']
+    const existingValues = Array.from(botFilter.options).map((o) => o.value)
+    if (desiredValues.join('\0') !== existingValues.join('\0')) {
+      botFilter.replaceChildren()
+      botFilter.append(el('option', { value: 'all' }, s.allBots))
+      for (const b of botList) botFilter.append(el('option', { value: b }, b))
+      botFilter.append(el('option', { value: 'none' }, s.unassignedBot))
+    }
+    if (!desiredValues.includes(state.botFilter)) state.botFilter = 'all'
+    botFilter.value = state.botFilter
+  }
+}
+
+function renderBoard(): void {
+  const s = t()
+  const frag = document.createDocumentFragment()
+  const items = state.board?.items ?? []
+  const urgentItems = items.filter((i) => i.section === 'urgent' && !i.checked)
+  const todoItems = items.filter((i) => i.section === 'todo' && !i.checked)
+  const doneItems = items.filter((i) => i.checked || i.section === 'done')
+  const defBot = state.board?.effectiveDefaultBot || ''
 
   if (state.board?.error) {
     frag.append(el('div', { class: 'error-banner' }, state.board.error))
   }
 
+  if (state.board?.storageError) {
+    frag.append(
+      el(
+        'div',
+        { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
+        el('div', { class: 'sync-banner-text' }, state.board.storageError)
+      )
+    )
+  }
+
+  if (state.board?.truncated) {
+    frag.append(
+      el(
+        'div',
+        { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
+        el('div', { class: 'sync-banner-text' }, s.truncatedHint(state.board.items.length, state.board.totalItems))
+      )
+    )
+  }
+
   if (state.settingsOpen) {
     frag.append(buildSettingsDrawer())
+  }
+
+  const legacyCount = state.board?.legacyPendingCount ?? 0
+  if (legacyCount > 0 && !state.settingsOpen) {
+    const legBanner = el(
+      'div',
+      { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
+      el('div', { class: 'sync-banner-text' }, s.legacyPendingHint(legacyCount)),
+      el(
+        'div',
+        { class: 'sync-banner-actions' },
+        (() => {
+          const adoptBtn = el('button', { class: 'btn btn-xs', type: 'button' }, s.legacyAdoptBtn)
+          adoptBtn.addEventListener('click', async () => {
+            try {
+              const next = await orca.plugin.request('todos.clearPending', {
+                expectedFilePath: state.board?.filePath,
+                adoptLegacy: true
+              })
+              applyBoardResponse(next)
+              renderBoard()
+            } catch (e) {
+              showToast({ message: `Adopt failed: ${e instanceof Error ? e.message : String(e)}` })
+            }
+          })
+          return adoptBtn
+        })(),
+        (() => {
+          const disBtn = el('button', { class: 'ghost-btn', type: 'button' }, s.legacyDismissBtn)
+          disBtn.addEventListener('click', async () => {
+            try {
+              const next = await orca.plugin.request('todos.clearPending', {
+                expectedFilePath: state.board?.filePath,
+                dismissLegacy: true
+              })
+              applyBoardResponse(next)
+              renderBoard()
+            } catch (e) {
+              showToast({ message: `Dismiss failed: ${e instanceof Error ? e.message : String(e)}` })
+            }
+          })
+          return disBtn
+        })()
+      )
+    )
+    frag.append(legBanner)
   }
 
   const pending = state.board?.pendingChanges ?? []
@@ -988,21 +1389,28 @@ function render(): void {
       el(
         'div',
         { class: 'sync-banner-actions' },
-        (() => {
-          const notifyBtn = el(
-            'button',
-            { class: 'btn btn-soft btn-xs', type: 'button', disabled: state.syncingPending },
-            svgIcon(ICONS.send, 11),
-            state.syncingPending ? s.syncing : s.notifyBot(defBot)
-          )
-          notifyBtn.addEventListener('click', () => void syncPendingToDefaultBot())
-          return notifyBtn
-        })(),
+        defBot
+          ? (() => {
+              const notifyBtn = el(
+                'button',
+                { class: 'btn btn-soft btn-xs', type: 'button', disabled: state.syncingPending },
+                svgIcon(ICONS.send, 11),
+                state.syncingPending ? s.syncing : s.notifyBot(defBot)
+              )
+              notifyBtn.addEventListener('click', () => void syncPendingToDefaultBot())
+              return notifyBtn
+            })()
+          : null,
         (() => {
           const dismissBtn = el('button', { class: 'ghost-btn', type: 'button', title: s.dismissPendingTip }, '×')
           dismissBtn.addEventListener('click', async () => {
-            state.board = await orca.plugin.request('todos.clearPending', {})
-            render()
+            try {
+              const next = await orca.plugin.request('todos.clearPending', { expectedFilePath: state.board?.filePath })
+              applyBoardResponse(next)
+              renderBoard()
+            } catch (e) {
+              showToast({ message: `Clear failed: ${e instanceof Error ? e.message : String(e)}` })
+            }
           })
           return dismissBtn
         })()
@@ -1081,7 +1489,7 @@ function render(): void {
         const moreBtn = el('button', { class: 'show-more-btn', type: 'button' }, s.showMore(totalVisible - renderedCount))
         moreBtn.addEventListener('click', () => {
           state.visibleLimit += PAGE_LIMIT
-          render()
+          renderBoard()
         })
         content.append(moreBtn)
       }
@@ -1089,32 +1497,61 @@ function render(): void {
   }
 
   frag.append(content)
+  boardMount.replaceChildren(frag)
+}
 
-  if (state.toast) {
-    const toastObj = state.toast
-    const toastEl = el('div', { class: 'toast' }, el('span', undefined, toastObj.message))
-    if (toastObj.undoItemId !== undefined && toastObj.undoChecked !== undefined) {
-      const undo = el('button', { class: 'toast-undo', type: 'button' }, s.undo)
-      undo.addEventListener('click', async () => {
-        const id = toastObj.undoItemId!
-        const chk = toastObj.undoChecked!
-        state.toast = null
-        state.board = await orca.plugin.request('todos.toggle', { id, checked: chk })
-        render()
-      })
-      toastEl.append(undo)
-    }
-    frag.append(toastEl)
+function renderToast(): void {
+  toastMount.replaceChildren()
+  if (!state.toast) return
+  const s = t()
+  const toastObj = state.toast
+  const toastEl = el('div', { class: 'toast' }, el('span', undefined, toastObj.message))
+  if (toastObj.undoItemId !== undefined && toastObj.undoRev !== undefined && toastObj.undoChecked !== undefined) {
+    const undo = el('button', { class: 'toast-undo', type: 'button' }, s.undo)
+    undo.addEventListener('click', async () => {
+      if (state.busy) return
+      const id = toastObj.undoItemId!
+      const undoRev = toastObj.undoRev!
+      const undoPath = toastObj.undoFilePath
+      const chk = toastObj.undoChecked!
+      const prevSec = toastObj.undoSection
+      state.toast = null
+      renderToast()
+      state.busy = true
+      try {
+        const next = await orca.plugin.request('todos.toggle', {
+          id,
+          expectedRev: undoRev,
+          checked: chk,
+          restoreSection: prevSec,
+          expectedFilePath: undoPath
+        })
+        applyBoardResponse(next)
+      } catch (e) {
+        showToast({ message: `Undo failed: ${e instanceof Error ? e.message : String(e)}` })
+      } finally {
+        state.busy = false
+        renderBoard()
+      }
+    })
+    toastEl.append(undo)
   }
+  toastMount.append(toastEl)
+}
 
-  root.replaceChildren(frag)
+function renderAll(): void {
+  ensureTopbar()
+  renderBoard()
+  renderToast()
 }
 
 orca.plugin.on('todos.changed', (nextBoard) => {
   state.board = nextBoard
   state.loading = false
+  ensureTopbar()
+  // 编辑/新建/派发/设置表单打开时不覆盖用户草稿，只更新顶栏计数
   if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
-    render()
+    renderBoard()
   }
 })
 

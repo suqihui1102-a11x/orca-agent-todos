@@ -89,7 +89,17 @@ export interface Strings {
   settingsNotifyLabel: string
   settingsSave: string
   noBotsHint: string
+  unverifiedBotTag: string
+  moreBotsPlaceholder: string
   showMore: (rem: number) => string
+  truncatedHint: (shown: number, total: number) => string
+  conflictHint: string
+  openExternalBlocked: string
+  conflictReloadLatest: string
+  conflictOverwriteAnyway: string
+  legacyPendingHint: (n: number) => string
+  legacyAdoptBtn: string
+  legacyDismissBtn: string
   statusClear: string
   statusUrgentAndTodo: (u: number, t: number) => string
   statusUrgentOnly: (u: number) => string
@@ -178,8 +188,18 @@ const ZH: Strings = {
   settingsLangLabel: '界面语言',
   settingsNotifyLabel: '外部新增紧急待办时弹窗提醒',
   settingsSave: '保存配置',
-  noBotsHint: '未检测到 Orca Bot，可先在 Orca 创建 Bot 或在配置中填写目标 Bot 名称。',
+  noBotsHint: '未检测到本机 Orca Bot，请先在 Orca 中创建 Bot。',
+  unverifiedBotTag: '未在 Orca 中找到该建议 Bot',
+  moreBotsPlaceholder: '更多 Bot…',
   showMore: (rem) => `展开其余 ${rem} 条`,
+  truncatedHint: (shown, total) => `台账共 ${total} 条，当前已加载前 ${shown} 条（超出 IPC 传输预算部分已折叠）`,
+  conflictHint: '该条目已被外部更新或删除，面板已刷新最新内容，请确认后再操作。',
+  openExternalBlocked: '外部链接未打开（已取消或宿主不可用）',
+  conflictReloadLatest: '加载最新版本',
+  conflictOverwriteAnyway: '保留草稿并强行覆盖',
+  legacyPendingHint: (n) => `检测到升级前遗留的 ${n} 条未同步编辑（未自动归属当前台账）。`,
+  legacyAdoptBtn: '归入当前台账',
+  legacyDismissBtn: '忽略清理',
   statusClear: '待办 清零',
   statusUrgentAndTodo: (u, t) => `待办 ${u}急·${t}`,
   statusUrgentOnly: (u) => `待办 ${u}急`,
@@ -268,8 +288,18 @@ const EN: Strings = {
   settingsLangLabel: 'Language',
   settingsNotifyLabel: 'Desktop notification on new Urgent todos',
   settingsSave: 'Save Settings',
-  noBotsHint: 'No Orca bots found yet. Create a bot in Orca or enter a default bot name in Settings.',
+  noBotsHint: 'No local Orca bots found. Create a bot in Orca first.',
+  unverifiedBotTag: 'Suggested bot not found in Orca',
+  moreBotsPlaceholder: 'More bots…',
   showMore: (rem) => `Show ${rem} more items`,
+  truncatedHint: (shown, total) => `Showing first ${shown} of ${total} items (capped to fit Orca IPC limit)`,
+  conflictHint: 'This item was modified or deleted externally. The board has been refreshed—please review and retry.',
+  openExternalBlocked: 'External link was not opened (cancelled or unavailable)',
+  conflictReloadLatest: 'Load latest',
+  conflictOverwriteAnyway: 'Keep draft & overwrite',
+  legacyPendingHint: (n) => `Found ${n} unsynced v0.1 edit(s) from before upgrade (not auto-assigned).`,
+  legacyAdoptBtn: 'Attach to this ledger',
+  legacyDismissBtn: 'Dismiss',
   statusClear: 'Todos Clear',
   statusUrgentAndTodo: (u, t) => `Todos ${u}! · ${t}`,
   statusUrgentOnly: (u) => `Todos ${u}!`,
