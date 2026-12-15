@@ -1,0 +1,123 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "agent-todos",
+  "name": "Agent Todos",
+  "version": "0.1.0",
+  "description": "Global sidebar & status-bar task board synced bidirectionally with any Markdown TODO file: edit, prioritize, annotate, and dispatch tasks directly to your Orca bots.",
+  "author": {
+    "name": "suqihui1102-a11x",
+    "url": "https://github.com/suqihui1102-a11x"
+  },
+  "repository": "https://github.com/suqihui1102-a11x/orca-agent-todos",
+  "homepage": "https://github.com/suqihui1102-a11x/orca-agent-todos",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Agent Todos for Orca: global status bar badge, dark and light sidebar task board synced with Markdown TODO.md, and one-click dispatch to Orca bots"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "caption": "Dark theme sidebar with urgency sections, owner notes, and inline agent dispatch",
+      "alt": "Orca dark mode window with TODO.md beside the Agent Todos sidebar, owner notes, inline bot dispatch drawer, and status bar badge",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "caption": "Light theme sidebar with status filters, search, and one-click sync to your bot",
+      "alt": "Orca light mode window showing TODO.md editor beside the Agent Todos sidebar with search, bot filter, edit-sync banner, and status bar badge",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.265"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "todos",
+        "title": "Agent Todos",
+        "icon": "flag",
+        "entry": "src/web/main.ts",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agent-todos.open",
+        "title": "Agent Todos: Open Sidebar Panel"
+      },
+      {
+        "id": "agent-todos.refresh",
+        "title": "Agent Todos: Refresh TODO File"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "todos-badge",
+        "text": "Todos …",
+        "icon": "flag",
+        "tone": "neutral",
+        "tooltip": "Agent Todos — click to open sidebar",
+        "command": "agent-todos.open"
+      }
+    ],
+    "settings": [
+      {
+        "key": "todoFilePath",
+        "title": "TODO Markdown File Path",
+        "description": "Path to the Markdown TODO file shared with your Orca bots. Supports ~ for your home directory.",
+        "type": "string",
+        "default": "~/orca/TODO.md"
+      },
+      {
+        "key": "defaultBot",
+        "title": "Default Bot",
+        "description": "Default Orca bot name for edit-sync notifications and quick task dispatch (leave blank to auto-detect).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Panel UI and status bar language. Auto follows Orca's UI locale.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "en", "zh-CN"],
+        "enumLabels": ["Auto (follow Orca)", "English", "简体中文"]
+      },
+      {
+        "key": "notifyOnUrgent",
+        "title": "Notify on New Urgent Todos",
+        "description": "Show a desktop notification when an external agent adds a new Urgent item to the TODO file.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Backup Poll Interval (seconds)",
+        "description": "Fallback polling interval alongside filesystem watching.",
+        "type": "integer",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 120
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
