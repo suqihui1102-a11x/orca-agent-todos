@@ -22,6 +22,9 @@ export interface Strings {
   secDoing: string
   secTodo: string
   secDone: string
+  sectionCollapsedHint: string
+  collapseSectionTip: string
+  expandSectionTip: string
   searchPlaceholder: string
   allBots: string
   unassignedBot: string
@@ -68,6 +71,11 @@ export interface Strings {
   markDoing: string
   unmarkDoing: string
   sendToAgent: string
+  openChatShort: string
+  openChatLabel: (bot: string) => string
+  openChatTip: (bot: string, bound: boolean) => string
+  openSavedChatBtn: string
+  openingChat: string
   confirmDelete: string
   deleteBtn: string
   deleteTip: string
@@ -143,7 +151,7 @@ export interface Strings {
   legacyPendingHint: (n: number) => string
   legacyAdoptBtn: string
   legacyDismissBtn: string
-  dockHints: { expand: string; done: string; reopen: string; priority: string; doing: string; idle: string }
+  dockHints: { expand: string; done: string; reopen: string; priority: string; doing: string; chat: string; idle: string }
   statusClear: string
   statusSummary: (u: number, d: number, t: number) => string
 }
@@ -164,6 +172,9 @@ const ZH: Strings = {
   secDoing: '进行中 / 跟进中',
   secTodo: '普通待办',
   secDone: '已结项（含已忽略）',
+  sectionCollapsedHint: '已收起',
+  collapseSectionTip: '点击收起该分组',
+  expandSectionTip: '点击展开该分组',
   searchPlaceholder: '搜标题、来源、详情、备注… (/)',
   allBots: '全部 Bot',
   unassignedBot: '未指定',
@@ -210,6 +221,11 @@ const ZH: Strings = {
   markDoing: '标为进行中',
   unmarkDoing: '移回普通',
   sendToAgent: '交给 Agent',
+  openChatShort: '对话',
+  openChatLabel: (bot) => `打开 ${bot} 对话`,
+  openChatTip: (bot, bound) => (bound ? `跳转到 ${bot} 关联对话` : `查找并跳转到 ${bot} 对应对话`),
+  openSavedChatBtn: '打开会话',
+  openingChat: '跳转中…',
   confirmDelete: '确认删除',
   deleteBtn: '删除',
   deleteTip: '删除这条待办',
@@ -296,7 +312,8 @@ const ZH: Strings = {
     reopen: '恢复',
     priority: '紧急',
     doing: '进行中',
-    idle: 'J/K 移动 · ↵ 展开 · A 委派 · I 进行中 · X 结项 · F 专注'
+    chat: '对话',
+    idle: 'J/K 移动 · ↵ 展开 · A 委派 · G 对话 · I 进行中 · X 结项'
   },
   statusClear: '待办已清空',
   statusSummary: (u, d, t) => {
@@ -324,6 +341,9 @@ const EN: Strings = {
   secDoing: 'In Progress',
   secTodo: 'Normal Todos',
   secDone: 'Done / Dismissed',
+  sectionCollapsedHint: 'Collapsed',
+  collapseSectionTip: 'Collapse section',
+  expandSectionTip: 'Expand section',
   searchPlaceholder: 'Search title, source, details, notes… (/)',
   allBots: 'All bots',
   unassignedBot: 'Unassigned',
@@ -370,6 +390,11 @@ const EN: Strings = {
   markDoing: 'In Progress',
   unmarkDoing: 'Back to Normal',
   sendToAgent: 'Send to Agent',
+  openChatShort: 'Chat',
+  openChatLabel: (bot) => `Open ${bot} chat`,
+  openChatTip: (bot, bound) => (bound ? `Jump to linked ${bot} chat` : `Find & open ${bot} chat`),
+  openSavedChatBtn: 'Open chat',
+  openingChat: 'Opening…',
   confirmDelete: 'Confirm Delete',
   deleteBtn: 'Delete',
   deleteTip: 'Delete this item',
@@ -456,7 +481,8 @@ const EN: Strings = {
     reopen: 'Reopen',
     priority: 'Urgent',
     doing: 'Doing',
-    idle: 'J/K move · ↵ expand · A agent · I doing · X done · F focus'
+    chat: 'Chat',
+    idle: 'J/K move · ↵ expand · A agent · G chat · I doing · X done'
   },
   statusClear: 'Todos Clear',
   statusSummary: (u, d, t) => {

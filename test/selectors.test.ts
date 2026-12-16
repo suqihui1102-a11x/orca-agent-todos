@@ -3,7 +3,9 @@ import type { TodoBoard } from '../src/protocol'
 import {
   computeFilteredBoard,
   deriveBoardView,
+  isSectionCollapsedInView,
   parseQuickCapture,
+  resolveItemChatTarget,
   selectFilteredSections,
   splitTimestampAndStatus
 } from '../src/web/selectors'
@@ -186,5 +188,49 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
     title: '直接高优 @unknown',
     urgent: true,
     suggestedBot: ''
+  })
+
+  // 分组折叠判定：仅「未完成」视图生效；关键词搜索时默认展开且仅受临时覆盖控制
+  assert.equal(isSectionCollapsedInView('open', 'doing', '', { doing: true }, {}), true)
+  assert.equal(isSectionCollapsedInView('open', 'urgent', '', { doing: true }, {}), false)
+  assert.equal(isSectionCollapsedInView('doing', 'doing', '', { doing: true }, {}), false)
+  assert.equal(isSectionCollapsedInView('done', 'done', '', { done: true }, {}), false)
+  assert.equal(isSectionCollapsedInView('open', 'doing', '没流量', { doing: true }, {}), false)
+  assert.equal(isSectionCollapsedInView('open', 'doing', '没流量', { doing: true }, { doing: true }), true)
+
+  // 对话跳转目标解析：优先已绑定 itemChats，其次「进行中」备注中的委派 Bot / 建议 Bot / 默认 Bot；未绑定的普通项不展示
+  const boundBoard: TodoBoard = {
+    ...board,
+    itemChats: {
+      '1': { xiaoer: 'chat-1' }
+    }
+  }
+  assert.deepEqual(resolveItemChatTarget(board.items[0], boundBoard), {
+    bot: 'xiaoer',
+    chatId: 'chat-1',
+    bound: true
+  })
+  assert.equal(resolveItemChatTarget(board.items[1], boundBoard), null)
+  const doingFromNote = {
+    ...board.items[1],
+    id: 'doing_1',
+    section: 'doing' as const,
+    note: '14:00 已派 secretary 跟进\n15:24 已派 xiaoer 跟进'
+  }
+  assert.deepEqual(resolveItemChatTarget(doingFromNote, boundBoard), {
+    bot: 'xiaoer',
+    chatId: '',
+    bound: false
+  })
+  const doingEnNote = {
+    ...board.items[1],
+    id: 'doing_2',
+    section: 'doing' as const,
+    note: '16:00 Dispatched to mindai'
+  }
+  assert.deepEqual(resolveItemChatTarget(doingEnNote, boundBoard), {
+    bot: 'mindai',
+    chatId: '',
+    bound: false
   })
 })

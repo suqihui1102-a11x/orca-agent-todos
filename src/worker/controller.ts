@@ -18,6 +18,8 @@ import type {
   LanguageMode,
   NotifyAgentInput,
   NotifyAgentResult,
+  OpenChatInput,
+  OpenChatResult,
   PluginConfig,
   ResolvedLocale,
   SaveSettingsInput,
@@ -36,7 +38,7 @@ import {
   POST_MAX_BYTES,
   RESPONSE_MAX_BYTES
 } from './board'
-import { createBotService } from './bots'
+import { createBotService, extractDelegatedBotFromNote, findHomeBotChat, findMatchingBotChat, type BotChatSummary } from './bots'
 import { createDispatchChatStore } from './chats'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import {
@@ -429,6 +431,13 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       if (lastMutatedId && outcome.mutatedExpected?.isNewUrgent) {
         statusService.recordSelfUrgent(ledgerPath, lastMutatedId)
       }
+      if (outcome.trackInputId && lastMutatedId && outcome.trackInputId !== lastMutatedId) {
+        const mutatedItem = reparsed.items.find((i) => i.id === lastMutatedId)
+        await chatStore.migrateItemChats(ledgerPath, outcome.trackInputId, lastMutatedId, {
+          title: mutatedItem?.title,
+          primaryUrl: mutatedItem?.links[0]?.url
+        })
+      }
 
       const [pendingResult, legacyPending, itemChats] = await Promise.all([
         outcome.summary
@@ -583,6 +592,167 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     return { ok: false, error: 'Unsupported platform for opening file externally.' }
   }
 
+  async function openChat(input: OpenChatInput): Promise<OpenChatResult> {
+    await ensureInitialized()
+    const bots = await botsService.discover(false)
+
+    const prep = await withTxLock(async () => {
+      const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+      const ledgerPath = snap.targetPath
+      const isZh = getEffectiveLocale(config.language, clientLocale ?? (docStyle === 'zh' ? 'zh-CN' : 'en')) === 'zh-CN'
+      if (input.expectedFilePath && input.expectedFilePath !== ledgerPath) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return {
+          ok: false as const,
+          message: isZh ? '台账路径已切换，面板已刷新，请重试。' : 'Active TODO file changed; board refreshed.',
+          board: responseBoard
+        }
+      }
+      if (snap.error) {
+        return { ok: false as const, message: snap.error }
+      }
+      const parsed = parseCached(snap)
+      const item = parsed.items.find((i) => i.id === input.itemId)
+      if (!item) {
+        const { responseBoard } = await refreshInternal({ broadcast: true })
+        return {
+          ok: false as const,
+          message: isZh ? '该待办已被删除或更新，面板已刷新。' : 'This item was removed or updated; board refreshed.',
+          board: responseBoard
+        }
+      }
+      const saved = await chatStore.findBestItemChat(ledgerPath, item, input.bot?.trim() || undefined)
+      return { ok: true as const, ledgerPath, isZh, item, saved }
+    })
+
+    if (!prep.ok) {
+      return { ok: false, message: prep.message, ...(prep.board ? { board: prep.board } : {}) }
+    }
+
+    const { ledgerPath, isZh, item, saved } = prep
+    const itemMeta = { title: item.title, primaryUrl: item.links[0]?.url }
+    let staleCleared = false
+
+    // 1. 优先打开显式传入或持久化绑定的精确独立会话
+    const directBot = (input.bot?.trim() && input.chatId?.trim() ? input.bot.trim() : saved?.bot) || ''
+    const directChatId = (input.bot?.trim() && input.chatId?.trim() ? input.chatId.trim() : saved?.chatId) || ''
+    if (directBot && directChatId) {
+      const openRes = await botsService.openBotChat(directBot, directChatId)
+      if (openRes.ok) {
+        // 若是通过标题/主链接兜底命中，顺手补写当前 item.id 绑定加速下次打开
+        await chatStore.setItemChat(ledgerPath, item.id, directBot, directChatId, itemMeta)
+        return {
+          ok: true,
+          bot: directBot,
+          chatId: directChatId,
+          message: isZh ? `已跳转到 ${directBot} 对应对话` : `Opened ${directBot} chat`
+        }
+      }
+      if (botsService.isMissingChatError(openRes.error || '')) {
+        await chatStore.clearItemChat(ledgerPath, item.id, directBot, directChatId)
+        staleCleared = true
+      } else {
+        return {
+          ok: false,
+          bot: directBot,
+          chatId: directChatId,
+          message: isZh
+            ? `打开 ${directBot} 对话失败：${openRes.error || '未知错误'}`
+            : `Failed to open ${directBot} chat: ${openRes.error || 'unknown error'}`
+        }
+      }
+    }
+
+    // 2. 实时按备注委派 Bot / 建议 Bot / 默认 Bot 查找同名独立会话
+    const rawCandidates = [
+      input.bot?.trim() || '',
+      extractDelegatedBotFromNote(item.note),
+      item.suggestedBot.trim(),
+      botsService.resolveDefaultBot(config.defaultBot, bots)
+    ].filter(Boolean)
+    const dedupCandidates = Array.from(new Set(rawCandidates))
+    const candidates =
+      bots.length > 0 ? dedupCandidates.filter((b) => bots.includes(b)) : dedupCandidates
+
+    if (candidates.length === 0) {
+      const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
+      return {
+        ok: false,
+        ...(board ? { board } : {}),
+        message: isZh
+          ? '未找到可用的本地 Bot，请先点「交给 Agent」发起对话。'
+          : 'No local Orca bot found for this item. Use "Send to Agent" first.'
+      }
+    }
+
+    const scanned: { bot: string; chats: BotChatSummary[] }[] = []
+    for (const bot of candidates.slice(0, 2)) {
+      const chats = await botsService.listBotChats(bot, true)
+      scanned.push({ bot, chats })
+      const matched = findMatchingBotChat(chats, item.title)
+      if (matched) {
+        const openRes = await botsService.openBotChat(bot, matched.id)
+        if (!openRes.ok) {
+          return {
+            ok: false,
+            bot,
+            chatId: matched.id,
+            message: isZh
+              ? `打开 ${bot} 对话失败：${openRes.error || '未知错误'}`
+              : `Failed to open ${bot} chat: ${openRes.error || 'unknown error'}`
+          }
+        }
+        await chatStore.setItemChat(ledgerPath, item.id, bot, matched.id, itemMeta)
+        const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
+        return {
+          ok: true,
+          bot,
+          chatId: matched.id,
+          board: responseBoard,
+          message: isZh ? `已跳转到 ${bot} 对应对话` : `Opened ${bot} chat`
+        }
+      }
+    }
+
+    // 3. 兼容 v0.5.2 之前派发进主对话的历史「进行中」任务：回退打开首要目标 Bot 的 Home 对话
+    for (const entry of scanned) {
+      const homeChat = findHomeBotChat(entry.chats)
+      if (!homeChat) continue
+      const openRes = await botsService.openBotChat(entry.bot, homeChat.id)
+      if (!openRes.ok) {
+        return {
+          ok: false,
+          bot: entry.bot,
+          chatId: homeChat.id,
+          message: isZh
+            ? `打开 ${entry.bot} 主对话失败：${openRes.error || '未知错误'}`
+            : `Failed to open ${entry.bot} Home chat: ${openRes.error || 'unknown error'}`
+        }
+      }
+      const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
+      return {
+        ok: true,
+        bot: entry.bot,
+        chatId: homeChat.id,
+        isHome: true,
+        ...(board ? { board } : {}),
+        message: isZh
+          ? `未找到独立会话，已打开 ${entry.bot} 主对话`
+          : `No dedicated chat found; opened ${entry.bot} Home chat`
+      }
+    }
+
+    const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
+    return {
+      ok: false,
+      bot: candidates[0],
+      ...(board ? { board } : {}),
+      message: isZh
+        ? `未找到 ${candidates[0]} 的关联对话，可先点「交给 Agent」发起新会话。`
+        : `No linked chat found for ${candidates[0]}. Use "Send to Agent" to start one.`
+    }
+  }
+
   async function notifyAgent(input: NotifyAgentInput): Promise<NotifyAgentResult> {
     await ensureInitialized()
 
@@ -598,6 +768,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           ledgerPath: string
           targetBot: string
           itemId?: string
+          itemTitle?: string
+          itemPrimaryUrl?: string
           subject: string
           body: string
           sentChangeIds: string[]
@@ -675,7 +847,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         if (requestedMode === 'home') {
           chatArg = undefined
         } else if (requestedMode === 'reuse') {
-          const candidateChat = (input.chatId || '').trim() || (await chatStore.getItemChat(ledgerPath, item.id, targetBot))
+          const candidateChat =
+            (input.chatId || '').trim() || (await chatStore.getItemChat(ledgerPath, item.id, targetBot, item))
           if (candidateChat) {
             chatArg = candidateChat
             reusedChatId = candidateChat
@@ -696,6 +869,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           ledgerPath,
           targetBot,
           itemId: item.id,
+          itemTitle: item.title,
+          itemPrimaryUrl: item.links[0]?.url || '',
           subject: msg.subject,
           body: msg.body,
           sentChangeIds: ackIds,
@@ -791,7 +966,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             usedChatArg = 'new'
             res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body, { chat: 'new' })
           } else if (prep.itemId) {
-            await chatStore.clearItemChat(prep.ledgerPath, prep.itemId, prep.targetBot)
+            await chatStore.clearItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, prep.reusedChatId)
             const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
             return {
               ok: false,
@@ -819,7 +994,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       let chatBindingUpdated = false
       if (resolvedChatId) {
         if (prep.kind === 'item' && prep.itemId) {
-          await chatStore.setItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, resolvedChatId)
+          await chatStore.setItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, resolvedChatId, {
+            title: prep.itemTitle,
+            primaryUrl: prep.itemPrimaryUrl
+          })
           chatBindingUpdated = true
         } else if (prep.kind === 'batch') {
           await chatStore.setBatchSyncChat(prep.ledgerPath, prep.targetBot, resolvedChatId)
@@ -1067,6 +1245,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     handleClearPending,
     openPanel,
     openRawFile,
+    openChat,
     notifyAgent,
     onSettingsChangedExternal: async () => {
       if (disposed) return

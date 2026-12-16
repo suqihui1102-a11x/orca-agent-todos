@@ -17,6 +17,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('todos.upsert', async (input) => ctrl.handleUpsert(input))
   orca.panels.handle('todos.delete', async (input) => ctrl.handleDelete(input))
   orca.panels.handle('todos.openFile', async () => ctrl.openRawFile())
+  orca.panels.handle('todos.openChat', async (input) => ctrl.openChat(input))
   orca.panels.handle('todos.notifyAgent', async (input) => ctrl.notifyAgent(input))
   orca.panels.handle('todos.clearPending', async (input) => ctrl.handleClearPending(input))
   orca.panels.handle('todos.saveSettings', async (input) => ctrl.handleSaveSettings(input))

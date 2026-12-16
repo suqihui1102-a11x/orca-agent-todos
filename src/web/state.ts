@@ -53,6 +53,10 @@ export interface AppState {
   semanticChip: SemanticChip
   search: string
   botFilter: string
+  /** 「未完成」视图下持久化保存的分组折叠状态 */
+  collapsedSections: Partial<Record<TodoSection, boolean>>
+  /** 关键词搜索期间的临时分组折叠覆盖（不污染常态折叠偏好） */
+  searchCollapsedOverrides: Partial<Record<TodoSection, boolean>>
   visibleLimit: number
   /** Things 3 原位浮起展开的条目 ID */
   expandedId: string | null
@@ -91,6 +95,8 @@ export interface AppState {
   dispatchTargetChangedNotice: boolean
   dispatchGen: number
   dispatching: boolean
+  /** 正在跳转打开对应 Bot 会话的条目 ID */
+  openingChatItemId: string | null
   syncingPending: boolean
   confirmDelete: ConfirmDeleteTarget | null
   toast: ToastState | null
@@ -115,6 +121,10 @@ export function createEmptyDraft(section: TodoSection = 'todo'): EditorDraft {
   }
 }
 
+export function createDefaultCollapsedSections(): Partial<Record<TodoSection, boolean>> {
+  return { doing: true, todo: true }
+}
+
 export function createInitialState(): AppState {
   return {
     board: null,
@@ -124,6 +134,8 @@ export function createInitialState(): AppState {
     semanticChip: 'all',
     search: '',
     botFilter: 'all',
+    collapsedSections: createDefaultCollapsedSections(),
+    searchCollapsedOverrides: {},
     visibleLimit: PAGE_LIMIT,
     expandedId: null,
     activeId: null,
@@ -156,6 +168,7 @@ export function createInitialState(): AppState {
     dispatchTargetChangedNotice: false,
     dispatchGen: 0,
     dispatching: false,
+    openingChatItemId: null,
     syncingPending: false,
     confirmDelete: null,
     toast: null,

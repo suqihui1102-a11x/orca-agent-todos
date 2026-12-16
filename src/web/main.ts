@@ -1,5 +1,6 @@
 import { createPanelActions } from './actions'
 import { createBoardController, createQuickCaptureController } from './board'
+import { resolveItemChatTarget } from './selectors'
 import { createInitialState } from './state'
 import { STYLES } from './style'
 import { renderToastView } from './toast'
@@ -78,6 +79,7 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
     onStartEdit: (item) => actions.startEdit(item),
     onMove: (item, target, boundPath) => void actions.moveItem(item, target, boundPath),
     onStartDispatch: actions.startDispatch,
+    onOpenChat: (item, boundPath, override) => void actions.openItemChat(item, boundPath, override),
     onAskDelete: actions.askDelete,
     onConfirmDelete: () => void actions.confirmDelete(),
     onCancelDelete: actions.cancelDelete,
@@ -103,6 +105,7 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
   onAdoptLegacy: (boundPath) => void actions.clearPending(boundPath, { adoptLegacy: true }),
   onDismissLegacy: (boundPath) => void actions.clearPending(boundPath, { dismissLegacy: true }),
   onJumpToDone: () => actions.setTab('done'),
+  onToggleSectionCollapse: actions.toggleSectionCollapse,
   onExitTriage: actions.exitTriage,
   onSkipTriage: actions.skipTriage
 })
@@ -214,6 +217,12 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault()
       actions.startDispatch(item)
     }
+  } else if (key === 'g' && !state.triageMode) {
+    const item = actions.getFocusedItem()
+    if (item && state.board?.filePath && resolveItemChatTarget(item, state.board)) {
+      e.preventDefault()
+      void actions.openItemChat(item, state.board.filePath)
+    }
   } else if (key === 'i') {
     const item = actions.getFocusedItem()
     if (item && !item.checked && state.board?.filePath) {
@@ -234,4 +243,5 @@ document.addEventListener('keydown', (e) => {
 
 orca.plugin.on('todos.changed', actions.handleBoardBroadcast)
 
+void actions.hydrateCollapsedSections()
 void actions.loadBoard(false)

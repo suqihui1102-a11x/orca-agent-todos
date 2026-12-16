@@ -1451,3 +1451,207 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via title/url fallback, discovers by bot chats title, and falls back to Home chat', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-todos-openchat-'))
+  const fileA = join(dir, 'TODO.md')
+  writeFileSync(
+    fileA,
+    [
+      '# TODO',
+      '',
+      '## 🔵 进行中 / 跟进中',
+      '',
+      '- [ ] `[12-16 16:24 已承诺]` **蔡晓洋单聊：核查「昨天没流量」原因**（蔡晓洋私聊）：待核查 · 建议交 `xiaoer` → [打开单聊](https://example.com/chat/1)',
+      '  - 📝 老板备注：17:48 已派 xiaoer 跟进',
+      '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（阎旭阳）：待确认',
+      '  - 📝 老板备注：15:24 已派 secretary 跟进',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+
+  const store = new Map<string, unknown>()
+  const fakeOrca = {
+    settings: {
+      get: async (k: string) => {
+        if (k === 'todoFilePath') return fileA
+        if (k === 'defaultBot') return 'secretary'
+        if (k === 'language') return 'zh-CN'
+        return undefined
+      },
+      set: async () => undefined
+    },
+    storage: {
+      get: async (k: string) => (store.has(k) ? store.get(k) : null),
+      set: async (k: string, v: unknown) => {
+        store.set(k, v)
+      }
+    },
+    host: { call: async () => ({ ok: true }) },
+    panels: { post: () => undefined },
+    log: () => undefined
+  } as unknown as Parameters<typeof createTodoController>[0]
+
+  const openCalls: string[][] = []
+  const listChatCalls: string[][] = []
+  let failOpenChatId = ''
+
+  const ctrl = createTodoController(fakeOrca, async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+      openCalls.push([...args])
+      if (failOpenChatId && args[3] === failOpenChatId) {
+        return { ok: false, code: 1, stdout: '', stderr: 'chat not found' }
+      }
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ ok: true, result: { chatId: args[3], focused: true } }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      listChatCalls.push([...args])
+      const botIdx = args.indexOf('--bot')
+      const bot = botIdx >= 0 ? args[botIdx + 1] : ''
+      if (bot === 'xiaoer') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              bot: 'xiaoer',
+              chats: [
+                {
+                  id: 'aae0e01a-5510-415d-b99c-d3e282147566',
+                  title: 'plugin:agent-todos: 待办跟进：蔡晓洋单聊：核查「昨天没流量」原因',
+                  home: false,
+                  closed: false,
+                  lastActivityAt: 2000
+                },
+                {
+                  id: 'f7870165-715c-4b0b-9fc1-69f983d2c248',
+                  title: 'Home',
+                  home: true,
+                  closed: false,
+                  lastActivityAt: 1000
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (bot === 'secretary') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              bot: 'secretary',
+              chats: [
+                {
+                  id: 'c07b0d5f-eae9-4916-9540-87f6a89e036c',
+                  title: 'Home',
+                  home: true,
+                  closed: false,
+                  lastActivityAt: 1500
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  })
+
+  try {
+    const initial = await ctrl.handleLoad({ force: true })
+    const ledgerPath = initial.filePath
+    const itemXiaoer = initial.items.find((i) => i.title.includes('昨天没流量'))!
+    const itemSec = initial.items.find((i) => i.title.includes('历史双日会'))!
+
+    // 1. 尚无本地存储绑定：按备注「已派 xiaoer 跟进」查找同名独立会话，打开并持久化绑定
+    const r1 = await ctrl.openChat({ itemId: itemXiaoer.id, expectedFilePath: ledgerPath })
+    assert.equal(r1.ok, true, r1.message)
+    assert.equal(r1.bot, 'xiaoer')
+    assert.equal(r1.chatId, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    assert.equal(r1.isHome, undefined)
+    assert.equal(r1.board?.itemChats?.[itemXiaoer.id]?.xiaoer, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    assert.deepEqual(openCalls[0], [
+      'bot',
+      'chats',
+      'open',
+      'aae0e01a-5510-415d-b99c-d3e282147566',
+      '--bot',
+      'xiaoer',
+      '--focus',
+      '--json'
+    ])
+
+    // 2. 外部修改该条目时间戳与详情导致 item.id 变化：仍能通过主链接/标题直接命中绑定，无需再查 orca bot chats
+    writeFileSync(
+      fileA,
+      [
+        '# TODO',
+        '',
+        '## 🔵 进行中 / 跟进中',
+        '',
+        '- [ ] `[12-16 16:24 已承诺 · 18:42 暂回wait]` **蔡晓洋单聊：核查「昨天没流量」原因**（蔡晓洋私聊）：18:32 追问已暂回 · 建议交 `xiaoer` → [打开单聊](https://example.com/chat/1)',
+        '  - 📝 老板备注：17:48 已派 xiaoer 跟进',
+        '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（阎旭阳）：待确认',
+        '  - 📝 老板备注：15:24 已派 secretary 跟进',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    const reloaded = await ctrl.handleLoad({ force: false })
+    const renamedItem = reloaded.items.find((i) => i.title.includes('昨天没流量'))!
+    assert.notEqual(renamedItem.id, itemXiaoer.id)
+    assert.equal(reloaded.itemChats?.[renamedItem.id]?.xiaoer, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    const listCountBeforeDirect = listChatCalls.length
+    const r2 = await ctrl.openChat({ itemId: renamedItem.id, expectedFilePath: ledgerPath })
+    assert.equal(r2.ok, true, r2.message)
+    assert.equal(listChatCalls.length, listCountBeforeDirect)
+
+    // 3. 历史预 v0.5.2 条目无独立会话：自动回退打开 secretary 主对话并标明 isHome=true
+    const r3 = await ctrl.openChat({ itemId: itemSec.id, expectedFilePath: ledgerPath })
+    assert.equal(r3.ok, true, r3.message)
+    assert.equal(r3.bot, 'secretary')
+    assert.equal(r3.chatId, 'c07b0d5f-eae9-4916-9540-87f6a89e036c')
+    assert.equal(r3.isHome, true)
+
+    // 4. 失效绑定自动清理并回退到 Home 会话
+    failOpenChatId = 'aae0e01a-5510-415d-b99c-d3e282147566'
+    const r4 = await ctrl.openChat({ itemId: renamedItem.id, expectedFilePath: ledgerPath })
+    // 命中同名 chat 仍尝试 open 该 id 返回 chat not found，应清晰返回错误而非静默假成功
+    assert.equal(r4.ok, false)
+
+    // 5. 拒绝异常 flag 注入 chatId
+    failOpenChatId = ''
+    const rBad = await ctrl.openChat({
+      itemId: renamedItem.id,
+      bot: 'xiaoer',
+      chatId: '--evil-flag',
+      expectedFilePath: ledgerPath
+    })
+    assert.equal(rBad.ok, false)
+
+    ctrl.stop()
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

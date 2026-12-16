@@ -3,7 +3,14 @@ import type { TodoItem, TodoSection } from '../protocol'
 import { buildCard, buildDispatchDrawer, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
 import { el, ICONS, svgIcon } from './dom'
 import { buildEditorForm } from './editor'
-import { computeFilteredBoard, deriveBoardView, parseQuickCapture, selectFilteredSections } from './selectors'
+import {
+  computeFilteredBoard,
+  deriveBoardView,
+  isSectionCollapsedInView,
+  parseQuickCapture,
+  resolveItemChatTarget,
+  selectFilteredSections
+} from './selectors'
 import { buildSettingsDrawer, type SettingsHandlers } from './settings'
 import { PAGE_LIMIT, type AppState } from './state'
 
@@ -118,6 +125,7 @@ export interface BoardHandlers {
   onAdoptLegacy: (boundFilePath: string) => void
   onDismissLegacy: (boundFilePath: string) => void
   onJumpToDone: () => void
+  onToggleSectionCollapse: (section: TodoSection) => void
   onExitTriage: () => void
   onSkipTriage: () => void
 }
@@ -183,7 +191,9 @@ export function createBoardController(
     // 编辑态、派发抽屉、菜单或确认删除态需实时反映表单/草稿，不走静态缓存；其余所有兄弟卡片直接复用原 DOM
     const cacheable = !isEditing && !isDispatchingThis && !isMenuOpen && !isConfirmingThis
     const cacheKey = `${boundFilePath}:${item.id}`
-    const sig = `${locale}|${item.rev}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}`
+    const chatTarget = resolveItemChatTarget(item, state.board)
+    const chatSig = `${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
+    const sig = `${locale}|${item.rev}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}|${chatSig}`
 
     if (cacheable) {
       const hit = cardCache.get(cacheKey)
@@ -244,6 +254,23 @@ export function createBoardController(
     )
     agentBtn.addEventListener('click', () => handlers.card.onStartDispatch(activeItem))
     right.append(agentBtn)
+
+    const dockChatTarget = resolveItemChatTarget(activeItem, state.board)
+    if (dockChatTarget) {
+      const chatBtn = el(
+        'button',
+        {
+          class: 'dock-btn',
+          type: 'button',
+          disabled: Boolean(state.openingChatItemId),
+          title: s.openChatTip(dockChatTarget.bot, dockChatTarget.bound)
+        },
+        el('kbd', { class: 'kbd' }, 'G'),
+        s.dockHints.chat
+      )
+      chatBtn.addEventListener('click', () => handlers.card.onOpenChat(activeItem, lastBoundFilePath))
+      right.append(chatBtn)
+    }
 
     const doneBtn = el(
       'button',
@@ -498,7 +525,11 @@ export function createBoardController(
     }
 
     const sections = selectFilteredSections(view, state.tab, state.search, state.botFilter, state.semanticChip)
-    lastVisibleItems = sections.flatMap((sec) => sec.items)
+    const isCollapsibleTab = state.tab === 'open'
+    const isCollapsedSec = (key: TodoSection) =>
+      isSectionCollapsedInView(state.tab, key, state.search, state.collapsedSections, state.searchCollapsedOverrides)
+    const totalMatched = sections.reduce((sum, sec) => sum + sec.items.length, 0)
+    lastVisibleItems = sections.flatMap((sec) => (isCollapsedSec(sec.key) ? [] : sec.items))
     lastRenderedItems = []
 
     // 若当前游标已不在可见列表中，自动复位（不强行抢占视线，只清无效引用）
@@ -512,9 +543,9 @@ export function createBoardController(
     if (state.loading) {
       content.append(el('div', { class: 'empty' }, el('div', { class: 'empty-title' }, s.loading)))
     } else {
-      const totalVisible = lastVisibleItems.length
+      const totalExpandedVisible = lastVisibleItems.length
       const q = state.search.trim()
-      if (totalVisible === 0) {
+      if (totalMatched === 0) {
         const emptyBox = el(
           'div',
           { class: 'empty' },
@@ -549,29 +580,63 @@ export function createBoardController(
         const renderedPerSection = new Map<TodoSection, number>()
         let renderedCount = 0
 
+        const buildSectionHeader = (secKey: TodoSection, count: number, collapsed: boolean): HTMLElement => {
+          const titleEl = el(
+            'span',
+            { class: 'section-title' },
+            isCollapsibleTab
+              ? el('span', { class: 'section-chevron', 'aria-hidden': 'true' }, svgIcon(ICONS.chevDown, 12))
+              : null,
+            el('span', { class: `sec-dot ${secKey}` }),
+            `${sectionLabel(secKey, s)} · ${count}`
+          )
+          if (!isCollapsibleTab) {
+            return el('div', { class: 'section-header' }, titleEl)
+          }
+          const btn = el(
+            'button',
+            {
+              class: 'section-header section-toggle',
+              type: 'button',
+              'data-section': secKey,
+              'aria-expanded': collapsed ? 'false' : 'true',
+              title: collapsed ? s.expandSectionTip : s.collapseSectionTip
+            },
+            titleEl,
+            collapsed ? el('span', { class: 'section-collapsed-hint' }, s.sectionCollapsedHint) : null
+          )
+          btn.addEventListener('click', () => handlers.onToggleSectionCollapse(secKey))
+          return btn
+        }
+
         const appendUpToLimit = (limit: number) => {
+          let blockedByBudget = false
           for (const sec of sections) {
             if (sec.items.length === 0) continue
+            const collapsed = isCollapsedSec(sec.key)
+            if (collapsed) {
+              // 折叠分组不占用卡片分页预算，但需在前面未展开完的分组之后按原顺序挂载
+              if (!sectionEls.has(sec.key) && !blockedByBudget) {
+                const group = el('section', { class: 'section-group is-collapsed', 'data-section': sec.key })
+                group.append(buildSectionHeader(sec.key, sec.items.length, true))
+                sectionEls.set(sec.key, group)
+                content.append(group)
+              }
+              continue
+            }
+
             const already = renderedPerSection.get(sec.key) ?? 0
             if (already >= sec.items.length) continue
             const budget = limit - renderedCount
-            if (budget <= 0) break
+            if (budget <= 0) {
+              blockedByBudget = true
+              break
+            }
 
             let group = sectionEls.get(sec.key)
             if (!group) {
-              group = el('section', { class: 'section-group' })
-              group.append(
-                el(
-                  'div',
-                  { class: 'section-header' },
-                  el(
-                    'div',
-                    { class: 'section-title' },
-                    el('span', { class: `sec-dot ${sec.key}` }),
-                    `${sectionLabel(sec.key, s)} · ${sec.items.length}`
-                  )
-                )
-              )
+              group = el('section', { class: 'section-group', 'data-section': sec.key })
+              group.append(buildSectionHeader(sec.key, sec.items.length, false))
               const listBox = el('div', { class: 'row-list' })
               group.append(listBox)
               sectionEls.set(sec.key, group)
@@ -587,21 +652,29 @@ export function createBoardController(
               batchFrag.append(buildCardWithReuse(item, boundFilePath, view.verifiedBots, locale, s))
             }
             listBox.append(batchFrag)
-            renderedPerSection.set(sec.key, already + batch.length)
+            const nextAlready = already + batch.length
+            renderedPerSection.set(sec.key, nextAlready)
             renderedCount += batch.length
+            if (nextAlready < sec.items.length) {
+              blockedByBudget = true
+            }
           }
         }
 
         appendUpToLimit(state.visibleLimit)
 
-        if (totalVisible > renderedCount) {
-          const moreBtn = el('button', { class: 'show-more-btn', type: 'button' }, s.showMore(totalVisible - renderedCount))
+        if (totalExpandedVisible > renderedCount) {
+          const moreBtn = el(
+            'button',
+            { class: 'show-more-btn', type: 'button' },
+            s.showMore(totalExpandedVisible - renderedCount)
+          )
           moreBtn.addEventListener('click', () => {
             state.visibleLimit += PAGE_LIMIT
             moreBtn.remove()
             appendUpToLimit(state.visibleLimit)
-            if (totalVisible > renderedCount) {
-              moreBtn.textContent = s.showMore(totalVisible - renderedCount)
+            if (totalExpandedVisible > renderedCount) {
+              moreBtn.textContent = s.showMore(totalExpandedVisible - renderedCount)
               content.append(moreBtn)
             }
           })

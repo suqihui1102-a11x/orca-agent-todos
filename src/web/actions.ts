@@ -1,7 +1,8 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import type { DispatchChatMode, DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
-import { deriveBoardView, parseQuickCapture } from './selectors'
+import { deriveBoardView, parseQuickCapture, resolveItemChatTarget } from './selectors'
 import {
+  createDefaultCollapsedSections,
   createEmptyDraft,
   PAGE_LIMIT,
   type AppState,
@@ -26,6 +27,8 @@ export interface RenderCallbacks {
 }
 
 const VALID_HTTP_URL_RE = /^https?:\/\/\S+$/i
+const COLLAPSED_SECTIONS_KEY = 'ui.collapsedSections'
+const COLLAPSIBLE_SECTIONS: readonly TodoSection[] = ['urgent', 'doing', 'todo']
 
 function computePresetText(item: TodoItem, targetBot: string, intent: DispatchIntent, s: Strings): string {
   if (intent === 'check') return s.presetCheckText
@@ -43,6 +46,79 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   let resyncingShrink = false
   let activeDispatchRequests = 0
   let deferredBoardRender = false
+  let collapsedTouched = false
+
+  function persistCollapsedSections(): void {
+    const storage = orca.storage
+    if (!storage || typeof storage.set !== 'function') return
+    // 显式记录每个分组的布尔值，区分「用户主动全部展开」与「首次未配置（默认折叠进行中/普通）」
+    const payload: Record<'urgent' | 'doing' | 'todo', boolean> = {
+      urgent: Boolean(state.collapsedSections.urgent),
+      doing: Boolean(state.collapsedSections.doing),
+      todo: Boolean(state.collapsedSections.todo)
+    }
+    void storage.set(COLLAPSED_SECTIONS_KEY, payload).catch(() => undefined)
+  }
+
+  async function hydrateCollapsedSections(): Promise<void> {
+    const storage = orca.storage
+    if (!storage || typeof storage.get !== 'function') return
+    try {
+      const raw = await storage.get(COLLAPSED_SECTIONS_KEY)
+      if (collapsedTouched || !raw || typeof raw !== 'object' || Array.isArray(raw)) return
+      const rec = raw as Record<string, unknown>
+      const defaults = createDefaultCollapsedSections()
+      const next: Partial<Record<TodoSection, boolean>> = {}
+      for (const key of COLLAPSIBLE_SECTIONS) {
+        const val = typeof rec[key] === 'boolean' ? rec[key] : Boolean(defaults[key])
+        if (val) next[key] = true
+      }
+      const changed = COLLAPSIBLE_SECTIONS.some((key) => Boolean(next[key]) !== Boolean(state.collapsedSections[key]))
+      state.collapsedSections = next
+      if (changed && !state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
+        ui.renderBoard()
+      }
+    } catch {
+      // UI 折叠偏好读取失败不影响主面板可用性
+    }
+  }
+
+  function clearTransientStateInSection(section: TodoSection): void {
+    const items = state.board?.items
+    if (!items) return
+    const inSec = (id: string | null | undefined): boolean => {
+      if (!id) return false
+      const found = items.find((i) => i.id === id)
+      return Boolean(found && !found.checked && found.section === section)
+    }
+    if (inSec(state.menuOpenId)) state.menuOpenId = null
+    if (inSec(state.confirmDelete?.id)) state.confirmDelete = null
+    if (inSec(state.expandedId)) state.expandedId = null
+    if (inSec(state.activeId)) state.activeId = null
+    if (inSec(state.dispatchId)) {
+      state.dispatchGen++
+      state.dispatchId = null
+      state.dispatchRev = ''
+      state.dispatchFilePath = ''
+      state.dispatchTargetChangedNotice = false
+    }
+  }
+
+  function ensureSectionExpandedForCreate(section: TodoSection): void {
+    if (!COLLAPSIBLE_SECTIONS.includes(section)) return
+    if (state.collapsedSections[section]) {
+      collapsedTouched = true
+      const next = { ...state.collapsedSections }
+      delete next[section]
+      state.collapsedSections = next
+      persistCollapsedSections()
+    }
+    if (state.searchCollapsedOverrides[section]) {
+      const nextSearch = { ...state.searchCollapsedOverrides }
+      delete nextSearch[section]
+      state.searchCollapsedOverrides = nextSearch
+    }
+  }
 
   function defaultChatModeFor(itemId: string | null, bot: string): DispatchChatMode {
     if (!itemId || !bot) return 'new'
@@ -570,6 +646,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (applyBoardResponse(nextBoard)) {
         state.quickCaptureText = ''
         if (expectedPath) state.quickCaptureByPath[expectedPath] = ''
+        ensureSectionExpandedForCreate(section)
         if (nextBoard.lastMutatedId) {
           state.activeId = nextBoard.lastMutatedId
         }
@@ -673,6 +750,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       state.createExpanded = false
       state.editConflict = null
       state.editConflictCrossFile = false
+      ensureSectionExpandedForCreate(state.draft.section)
       if (nextBoard.lastMutatedId) state.activeId = nextBoard.lastMutatedId
       ui.syncQuickCapture()
       ui.renderBoard()
@@ -1062,6 +1140,43 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
+  async function openItemChat(
+    item: TodoItem,
+    boundFilePath: string,
+    override?: { bot?: string; chatId?: string }
+  ): Promise<void> {
+    if (state.openingChatItemId) return
+    const resolved = resolveItemChatTarget(item, state.board)
+    const targetBot = override?.bot?.trim() || resolved?.bot || undefined
+    const targetChatId = override?.chatId?.trim() || (override?.bot ? undefined : resolved?.chatId) || undefined
+
+    state.openingChatItemId = item.id
+    if (state.dispatchId === item.id) {
+      ui.updateDispatchDrawer()
+    } else {
+      ui.renderBoard()
+    }
+    try {
+      const res = await orca.plugin.request('todos.openChat', {
+        itemId: item.id,
+        ...(targetBot ? { bot: targetBot } : {}),
+        ...(targetChatId ? { chatId: targetChatId } : {}),
+        expectedFilePath: boundFilePath
+      })
+      if (res.board) acceptSnapshot(res.board)
+      showToast({ message: res.ok ? `✓ ${res.message}` : res.message }, res.ok ? 2600 : 4500)
+    } catch (e) {
+      showToast({ message: `Open chat failed: ${e instanceof Error ? e.message : String(e)}` }, 4500)
+    } finally {
+      state.openingChatItemId = null
+      if (state.dispatchId === item.id) {
+        ui.updateDispatchDrawer()
+      } else {
+        ui.renderBoard()
+      }
+    }
+  }
+
   function setTab(tab: FilterTab): void {
     state.tab = tab
     state.visibleLimit = PAGE_LIMIT
@@ -1080,11 +1195,45 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   function setSearch(q: string): void {
+    const prevActive = Boolean(state.search.trim())
+    const nextActive = Boolean(q.trim())
     state.search = q
     state.visibleLimit = PAGE_LIMIT
     state.menuOpenId = null
-    // 搜索联动顶栏 4 个 Tab 实时计数
+    // 进入或退出关键词搜索时重置本次搜索的临时折叠覆盖，保留常态持久化折叠偏好
+    if (!prevActive || !nextActive) {
+      state.searchCollapsedOverrides = {}
+    }
+    // 搜索联动顶栏 5 个 Tab 实时计数
     ui.updateTopbar()
+    ui.renderBoard()
+  }
+
+  function toggleSectionCollapse(section: TodoSection): void {
+    if (state.tab !== 'open' || !COLLAPSIBLE_SECTIONS.includes(section)) return
+    if (state.search.trim()) {
+      const nextCollapsed = !Boolean(state.searchCollapsedOverrides[section])
+      const next = { ...state.searchCollapsedOverrides }
+      if (nextCollapsed) {
+        next[section] = true
+        clearTransientStateInSection(section)
+      } else {
+        delete next[section]
+      }
+      state.searchCollapsedOverrides = next
+    } else {
+      collapsedTouched = true
+      const nextCollapsed = !Boolean(state.collapsedSections[section])
+      const next = { ...state.collapsedSections }
+      if (nextCollapsed) {
+        next[section] = true
+        clearTransientStateInSection(section)
+      } else {
+        delete next[section]
+      }
+      state.collapsedSections = next
+      persistCollapsedSections()
+    }
     ui.renderBoard()
   }
 
@@ -1206,6 +1355,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     t,
     openExternalSafe,
     loadBoard,
+    hydrateCollapsedSections,
     handleBoardBroadcast,
     openCreateComposer,
     toggleCreateDetails,
@@ -1239,10 +1389,12 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     clearPending,
     saveSettings,
     openRawFile,
+    openItemChat,
     setTab,
     setSemanticChip,
     setSearch,
     setBotFilter,
+    toggleSectionCollapse,
     toggleExpand,
     toggleMenu,
     closeMenu,

@@ -646,12 +646,44 @@ button {
   flex-direction: column;
   gap: 2px;
 }
+.section-group.is-collapsed + .section-group.is-collapsed {
+  margin-top: -6px;
+}
 
 .section-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 4px 6px 5px;
+}
+
+.section-toggle {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.section-toggle:hover {
+  background: color-mix(in srgb, var(--hover) 68%, transparent);
+}
+.section-toggle:hover .section-title {
+  color: var(--fg);
+}
+.section-toggle:focus-visible {
+  outline: none;
+  border-color: var(--ring);
+}
+.section-group.is-collapsed .section-toggle {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border-color: var(--border);
+}
+.section-group.is-collapsed .section-toggle:hover {
+  background: color-mix(in srgb, var(--hover) 72%, var(--surface-elevated));
+  border-color: var(--border-strong);
 }
 
 .section-title {
@@ -663,6 +695,31 @@ button {
   letter-spacing: 0.03em;
   color: var(--muted-fg);
   text-transform: uppercase;
+}
+
+.section-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--subtle-fg);
+  transition: transform 0.14s ease, color 0.14s ease;
+  flex: none;
+}
+.section-toggle:hover .section-chevron {
+  color: var(--muted-fg);
+}
+.section-group.is-collapsed .section-chevron {
+  transform: rotate(-90deg);
+}
+
+.section-collapsed-hint {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--subtle-fg);
+  letter-spacing: 0.01em;
+}
+.section-toggle:hover .section-collapsed-hint {
+  color: var(--muted-fg);
 }
 
 .sec-dot {
@@ -1034,6 +1091,32 @@ button {
 .ghost-btn.agent-trigger:hover, .ghost-btn.agent-trigger.active {
   background: var(--accent-bg);
   border-color: var(--accent-border);
+}
+.ghost-btn.chat-jump-btn {
+  color: var(--doing);
+  background: color-mix(in srgb, var(--doing-bg) 85%, transparent);
+}
+.ghost-btn.chat-jump-btn:hover {
+  background: var(--doing-bg);
+  border-color: var(--doing-border);
+  color: var(--doing);
+}
+.ghost-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.preset-chip.chat-open-chip {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--doing);
+  border-color: var(--doing-border);
+  background: color-mix(in srgb, var(--doing-bg) 75%, transparent);
+}
+.preset-chip.chat-open-chip:hover {
+  background: var(--doing-bg);
+  color: var(--doing);
 }
 .ghost-btn.danger:hover {
   color: var(--urgent);

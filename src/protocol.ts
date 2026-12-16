@@ -143,6 +143,22 @@ export type NotifyAgentResult = {
   board?: TodoBoard
 }
 
+export type OpenChatInput = {
+  itemId: string
+  bot?: string
+  chatId?: string
+  expectedFilePath?: string
+}
+
+export type OpenChatResult = {
+  ok: boolean
+  bot?: string
+  chatId?: string
+  isHome?: boolean
+  message: string
+  board?: TodoBoard
+}
+
 export type SaveSettingsInput = {
   todoFilePath?: string
   defaultBot?: string
@@ -159,6 +175,7 @@ declare module 'orca' {
     'todos.move': { input: TodoMoveInput; output: TodoBoard }
     'todos.delete': { input: TodoDeleteInput; output: TodoBoard }
     'todos.openFile': { output: { ok: boolean; error?: string } }
+    'todos.openChat': { input: OpenChatInput; output: OpenChatResult }
     'todos.notifyAgent': { input: NotifyAgentInput; output: NotifyAgentResult }
     'todos.clearPending': {
       input: { expectedFilePath?: string; adoptLegacy?: boolean; dismissLegacy?: boolean } | undefined

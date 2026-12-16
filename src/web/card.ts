@@ -2,7 +2,7 @@ import type { Strings } from '../i18n'
 import type { DispatchChatMode, DispatchIntent, TodoItem, TodoLink, TodoSection } from '../protocol'
 import { botColorClass, el, extractInlineUrls, ICONS, renderRichText, svgIcon } from './dom'
 import { buildEditorForm, type EditorHandlers } from './editor'
-import { splitTimestampAndStatus } from './selectors'
+import { resolveItemChatTarget, splitTimestampAndStatus } from './selectors'
 import type { AppState } from './state'
 
 export interface CardHandlers {
@@ -17,6 +17,7 @@ export interface CardHandlers {
   onStartEdit: (item: TodoItem) => void
   onMove: (item: TodoItem, target: TodoSection, boundFilePath: string) => void
   onStartDispatch: (item: TodoItem) => void
+  onOpenChat: (item: TodoItem, boundFilePath: string, override?: { bot?: string; chatId?: string }) => void
   onAskDelete: (item: TodoItem, boundFilePath: string) => void
   onConfirmDelete: () => void
   onCancelDelete: () => void
@@ -226,6 +227,25 @@ export function buildDispatchDrawer(
       mb.addEventListener('click', () => handlers.onDispatchChatModeChange(mode))
       modeRow.append(mb)
     }
+    const openingThis = state.openingChatItemId === item.id
+    const openSavedBtn = el(
+      'button',
+      {
+        class: 'preset-chip chat-open-chip',
+        type: 'button',
+        disabled: Boolean(state.openingChatItemId),
+        title: s.openChatTip(state.dispatchTarget, true)
+      },
+      svgIcon(ICONS.chat, 11),
+      openingThis ? s.openingChat : s.openSavedChatBtn
+    )
+    openSavedBtn.addEventListener('click', () =>
+      handlers.onOpenChat(item, state.dispatchFilePath || state.board?.filePath || '', {
+        bot: state.dispatchTarget,
+        chatId: savedChatId
+      })
+    )
+    modeRow.append(openSavedBtn)
     drawer.append(modeRow)
   }
 
@@ -283,6 +303,8 @@ export function buildCard(
     state.confirmDelete.id === item.id &&
     state.confirmDelete.filePath === boundFilePath
   const attachments = getVisibleAttachmentLinks(item)
+  const chatTarget = resolveItemChatTarget(item, state.board)
+  const isOpeningChat = state.openingChatItemId === item.id
   const { time, statusTag } = splitTimestampAndStatus(item.timestamp)
 
   const card = el('article', {
@@ -395,6 +417,24 @@ export function buildCard(
     }
 
     const rightSide = el('div', { class: 'row-hover-actions' })
+    if (chatTarget) {
+      const chatBtn = el(
+        'button',
+        {
+          class: 'ghost-btn chat-jump-btn',
+          type: 'button',
+          disabled: Boolean(state.openingChatItemId),
+          title: s.openChatTip(chatTarget.bot, chatTarget.bound)
+        },
+        svgIcon(ICONS.chat, 11),
+        isOpeningChat ? s.openingChat : s.openChatShort
+      )
+      chatBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        handlers.onOpenChat(item, boundFilePath)
+      })
+      rightSide.append(chatBtn)
+    }
     const agentBtn = el(
       'button',
       { class: 'ghost-btn agent-trigger', type: 'button' },
@@ -524,6 +564,25 @@ export function buildCard(
     })
     leftGroup.append(agentBtn)
 
+    if (chatTarget) {
+      const chatBtn = el(
+        'button',
+        {
+          class: 'ghost-btn chat-jump-btn',
+          type: 'button',
+          disabled: Boolean(state.openingChatItemId),
+          title: s.openChatTip(chatTarget.bot, chatTarget.bound)
+        },
+        svgIcon(ICONS.chat, 11),
+        isOpeningChat ? s.openingChat : s.openChatLabel(chatTarget.bot)
+      )
+      chatBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        handlers.onOpenChat(item, boundFilePath)
+      })
+      leftGroup.append(chatBtn)
+    }
+
     const editBtn = el('button', { class: 'ghost-btn', type: 'button' }, svgIcon(ICONS.edit, 11), s.editBtn)
     editBtn.addEventListener('click', (e) => {
       e.stopPropagation()
@@ -639,6 +698,8 @@ export function buildTriageView(
   const idx = ((state.triageIndex % openItems.length) + openItems.length) % openItems.length
   const item = openItems[idx]
   const attachments = getVisibleAttachmentLinks(item)
+  const chatTarget = resolveItemChatTarget(item, state.board)
+  const isOpeningChat = state.openingChatItemId === item.id
   const { time, statusTag } = splitTimestampAndStatus(item.timestamp)
 
   const progressBar = el(

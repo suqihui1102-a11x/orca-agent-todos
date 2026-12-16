@@ -8,8 +8,77 @@ export interface SendHandoffOptions {
   chat?: string
 }
 
+export interface BotChatSummary {
+  id: string
+  title: string
+  home: boolean
+  closed: boolean
+  lastActivityAt: number
+}
+
 const SESSION_HANDLE_RE = /orca_session_id:([0-9a-f-]{8,64})/i
 const PLAIN_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SAFE_CHAT_ARG_RE = /^(?:chat:(?:orca_session_id:)?)?[0-9a-zA-Z_-]{6,128}$/
+
+/** 从老板备注提取最近一次委派的目标 Bot（兼容中英文备注格式） */
+export function extractDelegatedBotFromNote(note: string): string {
+  const lines = (note || '').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i].trim()
+    const zh = ln.match(/已派\s+([^\s，,。;；]+)\s+跟进/)
+    if (zh?.[1]) return zh[1].trim()
+    const en = ln.match(/Dispatched to\s+([^\s,.;]+)/i)
+    if (en?.[1]) return en[1].trim()
+  }
+  return ''
+}
+
+/** 按待办标题在 Bot 历史会话中精准匹配由本插件或同名标题发起的独立会话（优先活跃且最近更新） */
+export function findMatchingBotChat(chats: BotChatSummary[], itemTitle: string): BotChatSummary | null {
+  const cleanTitle = (itemTitle || '').trim().toLowerCase()
+  if (!cleanTitle) return null
+
+  const fullTag = cleanTitle.slice(0, 40)
+  const shortTag = cleanTitle.length >= 12 ? cleanTitle.slice(0, 20) : ''
+  const zhSubject = `待办跟进：${fullTag}`
+  const enSubject = `todo follow-up: ${fullTag}`
+
+  const scoreChat = (c: BotChatSummary): number => {
+    if (c.home) return 0
+    const title = c.title.toLowerCase()
+    if (!title) return 0
+    if (title.includes(zhSubject) || title.includes(enSubject)) return 3
+    if (fullTag.length >= 6 && title.includes(fullTag)) return 2
+    if (shortTag && title.includes(shortTag)) return 1
+    return 0
+  }
+
+  let best: { chat: BotChatSummary; score: number } | null = null
+  for (const chat of chats) {
+    const score = scoreChat(chat)
+    if (score <= 0) continue
+    if (!best) {
+      best = { chat, score }
+      continue
+    }
+    if (score !== best.score) {
+      if (score > best.score) best = { chat, score }
+      continue
+    }
+    if (chat.closed !== best.chat.closed) {
+      if (!chat.closed) best = { chat, score }
+      continue
+    }
+    if (chat.lastActivityAt > best.chat.lastActivityAt) {
+      best = { chat, score }
+    }
+  }
+  return best?.chat ?? null
+}
+
+export function findHomeBotChat(chats: BotChatSummary[]): BotChatSummary | null {
+  return chats.find((c) => c.home && !c.closed) ?? chats.find((c) => c.home) ?? null
+}
 
 function extractChatIdFromValue(val: unknown): string {
   if (typeof val !== 'string') return ''
@@ -237,6 +306,68 @@ export function createBotService(runner: CliRunner) {
     return runner(args, 25_000)
   }
 
+  async function listBotChats(targetBot: string, includeClosed = true): Promise<BotChatSummary[]> {
+    const cleanBot = targetBot.trim()
+    if (!cleanBot || cleanBot.startsWith('-')) return []
+    const args = ['bot', 'chats', '--bot', cleanBot]
+    if (includeClosed) args.push('--all')
+    args.push('--json')
+    const res = await runner(args, 8_000)
+    if (!res.ok) return []
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        result?: {
+          chats?: {
+            id?: unknown
+            title?: unknown
+            home?: unknown
+            closed?: unknown
+            lastActivityAt?: unknown
+          }[]
+        }
+      }
+      const list = parsed.result?.chats ?? []
+      return list
+        .filter((c) => typeof c?.id === 'string' && c.id.trim().length > 0)
+        .map((c) => ({
+          id: (c.id as string).trim(),
+          title: typeof c.title === 'string' ? c.title.trim() : '',
+          home: c.home === true,
+          closed: c.closed === true,
+          lastActivityAt: typeof c.lastActivityAt === 'number' ? c.lastActivityAt : 0
+        }))
+    } catch {
+      return []
+    }
+  }
+
+  async function openBotChat(
+    targetBot: string,
+    chatId: string
+  ): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
+    const cleanBot = targetBot.trim()
+    const cleanChatId = chatId.trim()
+    if (!cleanBot || cleanBot.startsWith('-')) {
+      return { ok: false, error: 'Invalid bot name' }
+    }
+    if (!cleanChatId || cleanChatId.startsWith('-') || !SAFE_CHAT_ARG_RE.test(cleanChatId)) {
+      return { ok: false, error: 'Invalid chat id' }
+    }
+    const res = await runner(['bot', 'chats', 'open', cleanChatId, '--bot', cleanBot, '--focus', '--json'], 8_000)
+    if (!res.ok) {
+      return { ok: false, error: (res.stderr || res.stdout || 'Failed to open chat').trim().slice(0, 220) }
+    }
+    try {
+      const parsed = JSON.parse(res.stdout) as { ok?: boolean; result?: { focused?: boolean }; error?: { message?: string } }
+      if (parsed.ok === false) {
+        return { ok: false, error: parsed.error?.message || 'Failed to open chat' }
+      }
+      return { ok: true, focused: parsed.result?.focused }
+    } catch {
+      return { ok: true }
+    }
+  }
+
   return {
     getCached,
     discover,
@@ -244,6 +375,8 @@ export function createBotService(runner: CliRunner) {
     buildItemMessage,
     buildBatchSyncMessage,
     sendHandoff,
+    listBotChats,
+    openBotChat,
     extractChatId: extractChatIdFromSendOutput,
     isMissingChatError
   }

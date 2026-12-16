@@ -180,6 +180,56 @@ export function selectFilteredSections(
   return [{ key: 'done', items: filtered.done }]
 }
 
+/** 计算某分组在当前视图下是否处于折叠态：仅「未完成」多分组视图生效，关键词搜索时默认展开且用临时覆盖 */
+export function isSectionCollapsedInView(
+  tab: FilterTab,
+  section: TodoSection,
+  search: string,
+  collapsedSections: Partial<Record<TodoSection, boolean>>,
+  searchCollapsedOverrides: Partial<Record<TodoSection, boolean>>
+): boolean {
+  if (tab !== 'open') return false
+  return search.trim() ? Boolean(searchCollapsedOverrides[section]) : Boolean(collapsedSections[section])
+}
+
+export interface ItemChatTarget {
+  bot: string
+  chatId: string
+  /** true 表示已有持久化关联会话；false 表示「进行中」条目可按备注/建议 Bot 实时查找跳转 */
+  bound: boolean
+}
+
+function extractDelegatedBotFromNote(note: string): string {
+  const lines = (note || '').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i].trim()
+    const zh = ln.match(/已派\s+([^\s，,。;；]+)\s+跟进/)
+    if (zh?.[1]) return zh[1].trim()
+    const en = ln.match(/Dispatched to\s+([^\s,.;]+)/i)
+    if (en?.[1]) return en[1].trim()
+  }
+  return ''
+}
+
+/** 解析待办项对应的可跳转 Bot 对话目标（已绑定独立会话，或「进行中」任务关联的跟进 Bot） */
+export function resolveItemChatTarget(item: TodoItem, board: TodoBoard | null): ItemChatTarget | null {
+  const savedMap = board?.itemChats?.[item.id]
+  if (savedMap) {
+    for (const [bot, chatId] of Object.entries(savedMap)) {
+      if (bot && chatId) {
+        return { bot, chatId, bound: true }
+      }
+    }
+  }
+  if (!item.checked && item.section === 'doing') {
+    const bot = extractDelegatedBotFromNote(item.note) || item.suggestedBot.trim() || board?.effectiveDefaultBot || ''
+    if (bot) {
+      return { bot, chatId: '', bound: false }
+    }
+  }
+  return null
+}
+
 /** 解析时间戳里混入的业务状态标签（如 `12-15 18:13 / 18:50 已承诺` -> `{ time: '18:50', statusTag: '已承诺' }`），不篡改原 Markdown */
 export function splitTimestampAndStatus(raw: string): { time: string; statusTag: string } {
   const clean = (raw || '').trim()

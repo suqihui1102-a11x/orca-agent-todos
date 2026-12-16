@@ -229,3 +229,203 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     else (globalThis as Record<string, unknown>).orca = prevOrca
   }
 })
+
+test('section collapse: defaults doing/todo collapsed, persists explicit booleans via storage, guards late hydrate, clears section transient state, separates search overrides, and auto-expands on create', async () => {
+  const prevOrca = (globalThis as Record<string, unknown>).orca
+  const storageMap = new Map<string, unknown>()
+
+  ;(globalThis as Record<string, unknown>).orca = {
+    locale: 'zh-CN',
+    storage: {
+      get: async (key: string) => storageMap.get(key),
+      set: async (key: string, value: unknown) => {
+        storageMap.set(key, value)
+      }
+    },
+    plugin: {
+      request: async (method: string) => {
+        if (method === 'todos.upsert' || method === 'todos.move') {
+          return makeBoard({ snapshotVersion: 30, lastMutatedId: 'item_new' })
+        }
+        return makeBoard({ snapshotVersion: 30 })
+      }
+    }
+  }
+
+  let renderCount = 0
+  const state = createInitialState()
+  const ui = {
+    renderTopbar: () => undefined,
+    updateTopbar: () => undefined,
+    invalidateTopbarLocale: () => undefined,
+    syncQuickCapture: () => undefined,
+    renderBoard: () => {
+      renderCount++
+    },
+    updateDispatchDrawer: () => undefined,
+    updateActiveAndDock: () => undefined,
+    getVisibleItems: () => state.board?.items ?? [],
+    hasMoreVisibleItems: () => false,
+    getTriageItems: () => state.board?.items ?? [],
+    renderToast: () => undefined,
+    focusDraftTitle: () => undefined
+  }
+
+  try {
+    const actions = createPanelActions(state, ui)
+    const doingItem: TodoItem = {
+      id: 'item_doing',
+      rev: 'rev_d1',
+      section: 'doing',
+      checked: false,
+      timestamp: '12:00',
+      title: 'Doing task',
+      source: '',
+      detail: '',
+      suggestedBot: 'xiaoer',
+      links: [],
+      attachmentLinks: [],
+      note: ''
+    }
+    const todoItem: TodoItem = {
+      id: 'item_todo',
+      rev: 'rev_t1',
+      section: 'todo',
+      checked: false,
+      timestamp: '12:05',
+      title: 'Normal task',
+      source: '',
+      detail: '',
+      suggestedBot: '',
+      links: [],
+      attachmentLinks: [],
+      note: ''
+    }
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 1, items: [doingItem, todoItem] }))
+
+    // 0. 首次默认仅「紧急处理」展开，「进行中」与「普通待办」默认折叠；空 storage 不触发无谓重绘
+    assert.deepEqual(state.collapsedSections, { doing: true, todo: true })
+    const rendersBeforeEmptyHydrate = renderCount
+    await actions.hydrateCollapsedSections()
+    assert.deepEqual(state.collapsedSections, { doing: true, todo: true })
+    assert.equal(renderCount, rendersBeforeEmptyHydrate)
+
+    // 1. 从 storage 恢复显式保存的全展开偏好（忽略无效 key 与 done），且正确触发重绘
+    storageMap.set('ui.collapsedSections', { urgent: false, doing: false, todo: false, invalid: true, done: true })
+    const rendersBeforeHydrate = renderCount
+    await actions.hydrateCollapsedSections()
+    assert.deepEqual(state.collapsedSections, {})
+    assert.equal(renderCount, rendersBeforeHydrate + 1)
+
+    // 2. 折叠包含打开抽屉/菜单/游标的分组时，清理该分组内的瞬态交互态，并持久化显式布尔值
+    actions.startDispatch(doingItem)
+    state.menuOpenId = doingItem.id
+    state.activeId = doingItem.id
+    actions.toggleSectionCollapse('doing') // 折叠 doing
+    assert.deepEqual(state.collapsedSections, { doing: true })
+    assert.deepEqual(storageMap.get('ui.collapsedSections'), { urgent: false, doing: true, todo: false })
+    assert.equal(state.dispatchId, null)
+    assert.equal(state.expandedId, null)
+    assert.equal(state.menuOpenId, null)
+    assert.equal(state.activeId, null)
+
+    // 3. 关键词搜索期间折叠走临时覆盖，不污染持久化偏好；清空搜索后恢复常态
+    actions.setSearch('Doing')
+    assert.deepEqual(state.searchCollapsedOverrides, {})
+    actions.toggleSectionCollapse('doing')
+    assert.deepEqual(state.searchCollapsedOverrides, { doing: true })
+    assert.deepEqual(state.collapsedSections, { doing: true })
+    actions.toggleSectionCollapse('todo')
+    assert.deepEqual(state.searchCollapsedOverrides, { doing: true, todo: true })
+    assert.deepEqual(state.collapsedSections, { doing: true })
+    actions.setSearch('')
+    assert.deepEqual(state.searchCollapsedOverrides, {})
+    assert.deepEqual(state.collapsedSections, { doing: true })
+
+    // 4. 在单独分组 Tab 下忽略折叠点击
+    actions.setTab('doing')
+    actions.toggleSectionCollapse('doing')
+    assert.deepEqual(state.collapsedSections, { doing: true })
+    actions.setTab('open')
+
+    // 5. 移动条目到已折叠的 doing 时保持 doing 折叠；速记新建到已折叠的 todo 时自动展开 todo
+    actions.toggleSectionCollapse('todo')
+    assert.deepEqual(state.collapsedSections, { doing: true, todo: true })
+    await actions.moveItem(todoItem, 'doing', state.board!.filePath)
+    assert.equal(state.collapsedSections.doing, true)
+    actions.setQuickCaptureText('Brand new normal task')
+    await actions.quickCreate()
+    assert.equal(state.collapsedSections.todo, undefined)
+    assert.equal(state.collapsedSections.doing, true)
+    assert.deepEqual(storageMap.get('ui.collapsedSections'), { urgent: false, doing: true, todo: false })
+
+    // 6. 用户先于慢速 hydrate 点击折叠后，迟到的 storage.get 绝不覆盖用户操作
+    const freshState = createInitialState()
+    const freshActions = createPanelActions(freshState, ui)
+    let releaseSlow!: (v: unknown) => void
+    ;(globalThis as Record<string, unknown>).orca = {
+      ...(globalThis as Record<string, unknown>).orca as Record<string, unknown>,
+      storage: {
+        get: () =>
+          new Promise((resolve) => {
+            releaseSlow = resolve
+          }),
+        set: async (key: string, value: unknown) => {
+          storageMap.set(key, value)
+        }
+      }
+    }
+    const slowHydrate = freshActions.hydrateCollapsedSections()
+    freshActions.toggleSectionCollapse('urgent')
+    assert.deepEqual(freshState.collapsedSections, { urgent: true, doing: true, todo: true })
+    releaseSlow({ urgent: false, doing: false, todo: false })
+    await slowHydrate
+    assert.deepEqual(freshState.collapsedSections, { urgent: true, doing: true, todo: true })
+
+    // 7. openItemChat: 防双击并发锁、透传显式/自动目标与 expectedFilePath、回填 res.board 并释放锁
+    const openReqs: unknown[] = []
+    let releaseOpen!: (v: unknown) => void
+    ;(globalThis as Record<string, unknown>).orca = {
+      ...(globalThis as Record<string, unknown>).orca as Record<string, unknown>,
+      plugin: {
+        request: (method: string, input?: unknown) => {
+          if (method === 'todos.openChat') {
+            openReqs.push(input)
+            return new Promise((resolve) => {
+              releaseOpen = resolve
+            })
+          }
+          return Promise.resolve(makeBoard({ snapshotVersion: 40 }))
+        }
+      }
+    }
+    const doingWithNote: TodoItem = { ...doingItem, note: '17:48 已派 xiaoer 跟进' }
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 35, items: [doingWithNote] }))
+    const pOpen1 = actions.openItemChat(doingWithNote, state.board!.filePath)
+    assert.equal(state.openingChatItemId, doingWithNote.id)
+    await actions.openItemChat(doingWithNote, state.board!.filePath) // 在途期间忽略第二次点击
+    assert.equal(openReqs.length, 1)
+    assert.deepEqual(openReqs[0], {
+      itemId: doingWithNote.id,
+      bot: 'xiaoer',
+      expectedFilePath: state.board!.filePath
+    })
+    releaseOpen({
+      ok: true,
+      bot: 'xiaoer',
+      chatId: 'chat-found-1',
+      message: '已跳转到 xiaoer 对应对话',
+      board: makeBoard({
+        snapshotVersion: 36,
+        items: [doingWithNote],
+        itemChats: { [doingWithNote.id]: { xiaoer: 'chat-found-1' } }
+      })
+    })
+    await pOpen1
+    assert.equal(state.openingChatItemId, null)
+    assert.equal(state.board?.itemChats?.[doingWithNote.id]?.xiaoer, 'chat-found-1')
+  } finally {
+    if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
+    else (globalThis as Record<string, unknown>).orca = prevOrca
+  }
+})
