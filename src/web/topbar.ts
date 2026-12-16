@@ -49,13 +49,15 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       metaText.textContent = `${fileName} · ${updatedShort}`
     }
 
+    // 专注清零只计待决策的紧急 + 普通项，自动跳过已移入「进行中」等待跟进的条目
+    const triageCount = view.counts.urgent + view.counts.todo
     const triageBtn = mount.querySelector<HTMLButtonElement>('#triage-btn')
     if (triageBtn) {
       const labelEl = triageBtn.querySelector<HTMLElement>('.triage-btn-label')
       triageBtn.classList.toggle('active', state.triageMode)
-      triageBtn.disabled = !state.triageMode && view.counts.open === 0
+      triageBtn.disabled = !state.triageMode && triageCount === 0
       if (labelEl) {
-        labelEl.textContent = state.triageMode ? s.triageExit : s.triageEnter(view.counts.open)
+        labelEl.textContent = state.triageMode ? s.triageExit : s.triageEnter(triageCount)
       }
     }
 
@@ -67,13 +69,14 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       navWrap.hidden = state.triageMode
     }
 
-    // 四个 Tab 显示当前搜索与 Bot 过滤下的实时命中数（解决搜 mindai 顶栏计数错位痛点）
-    for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
+    // 五个 Tab 显示当前搜索与 Bot 过滤下的实时命中数
+    for (const id of ['open', 'urgent', 'doing', 'todo', 'done'] as const) {
       const btn = mount.querySelector<HTMLElement>(`button[data-tab="${id}"]`)
       const badge = mount.querySelector<HTMLElement>(`span[data-count="${id}"]`)
       if (btn) {
         btn.classList.toggle('active', state.tab === id)
         btn.classList.toggle('urgent-tab', id === 'urgent' && filtered.counts.urgent > 0)
+        btn.classList.toggle('doing-tab', id === 'doing' && filtered.counts.doing > 0)
       }
       if (badge) badge.textContent = String(filtered.counts[id])
     }
@@ -102,11 +105,13 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       const tabPromisedCount =
         state.tab === 'urgent'
           ? filtered.promisedCounts.urgent
-          : state.tab === 'todo'
-            ? filtered.promisedCounts.todo
-            : state.tab === 'open'
-              ? filtered.promisedCounts.open
-              : 0
+          : state.tab === 'doing'
+            ? filtered.promisedCounts.doing
+            : state.tab === 'todo'
+              ? filtered.promisedCounts.todo
+              : state.tab === 'open'
+                ? filtered.promisedCounts.open
+                : 0
       const showChips = !state.triageMode && state.tab !== 'done' && tabPromisedCount > 0
       const showTruncNotice = Boolean(!state.triageMode && state.board?.truncated && state.search.trim())
       if (!showChips && state.semanticChip !== 'all') {
@@ -123,9 +128,11 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
           const baseCount =
             state.tab === 'urgent'
               ? filtered.counts.urgent
-              : state.tab === 'todo'
-                ? filtered.counts.todo
-                : filtered.counts.open
+              : state.tab === 'doing'
+                ? filtered.counts.doing
+                : state.tab === 'todo'
+                  ? filtered.counts.todo
+                  : filtered.counts.open
           chipAll.textContent = s.chipAll(baseCount)
           chipAll.classList.toggle('active', state.semanticChip === 'all')
           chipPromised.textContent = s.chipPromised(tabPromisedCount)
@@ -195,8 +202,17 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
 
     const navWrap = el('div', { id: 'topbar-nav-wrap' })
     const tabs = el('nav', { class: 'tabs', id: 'tabs-nav', role: 'tablist' })
-    for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
-      const label = id === 'open' ? s.tabOpen : id === 'urgent' ? s.tabUrgent : id === 'todo' ? s.tabTodo : s.tabDone
+    for (const id of ['open', 'urgent', 'doing', 'todo', 'done'] as const) {
+      const label =
+        id === 'open'
+          ? s.tabOpen
+          : id === 'urgent'
+            ? s.tabUrgent
+            : id === 'doing'
+              ? s.tabDoing
+              : id === 'todo'
+                ? s.tabTodo
+                : s.tabDone
       const btn = el(
         'button',
         { class: 'tab', 'data-tab': id, type: 'button', role: 'tab' },

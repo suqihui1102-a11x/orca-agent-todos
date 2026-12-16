@@ -1,6 +1,6 @@
 import type { DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
 
-export type FilterTab = 'open' | 'urgent' | 'todo' | 'done'
+export type FilterTab = 'open' | 'urgent' | 'doing' | 'todo' | 'done'
 export type SemanticChip = 'all' | 'promised'
 
 export const PAGE_LIMIT = 60
@@ -85,6 +85,7 @@ export interface AppState {
   dispatchTarget: string
   dispatchIntent: DispatchIntent
   dispatchText: string
+  dispatchMoveToDoing: boolean
   dispatchManualEdited: boolean
   dispatchTargetChangedNotice: boolean
   dispatchGen: number
@@ -148,6 +149,7 @@ export function createInitialState(): AppState {
     dispatchTarget: '',
     dispatchIntent: 'check',
     dispatchText: '',
+    dispatchMoveToDoing: false,
     dispatchManualEdited: false,
     dispatchTargetChangedNotice: false,
     dispatchGen: 0,

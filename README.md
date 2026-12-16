@@ -25,13 +25,13 @@
 
 When Orca bots run scheduled automations or `Look around` sweeps, their findings often end up buried inside collapsed chat bubbles across individual bot conversations. **Agent Todos** gives both you and your bots a single, human-friendly shared surface:
 
-- **Global visibility across every workspace**: A live status-bar badge (`Urgent 2 · Normal 4`) follows you across every Git worktree and bot chat. Click it to toggle the sidebar panel anywhere in Orca.
-- **Calm list, Magic Expansion & Focus Triage**: Borderless task rows keep 6–8 items scannable at once with `**bold**`, `` `code` ``, and deduplicated attachment chips. Click any row to elevate it in place with full details and **inline multi-line note editing** (`Enter` to save, `Shift+Enter` for newline), or press `F` to enter **Focus Triage** and clear open tasks one card at a time.
-- **Keyboard-first speed**: Persistent top **Quick Capture** (`!urgent @bot` natural syntax), live **cross-tab search hit counts** with 1-click jump to Done matches, semantic filter chips, full shortcuts (`J/K`, `Enter`, `A`, `X`, `P`, `C`, `/`, `F`, `Esc`), and a 1-line bottom **Context Action Dock**.
-- **Bidirectional Markdown sync (0 tokens on routine edits)**: Every checkbox toggle, new task, priority shift, and owner note writes atomically to your configured Markdown file (default `~/orca/TODO.md`). When your bot updates the file on disk, the panel and status bar refresh in real time via `fs.watch`.
+- **Global visibility across every workspace**: A live status-bar badge (`Urgent 2 · Doing 1 · Normal 4`) follows you across every Git worktree and bot chat. Moving a delegated item into **In Progress** clears its urgent red pressure while keeping it tracked.
+- **Calm list, Magic Expansion & Focus Triage**: Borderless task rows keep 6–8 items scannable at once with `**bold**`, `` `code` ``, and deduplicated attachment chips. Click any row to elevate it in place with full details and **inline multi-line note editing** (`Enter` to save, `Shift+Enter` for newline), or press `F` to enter **Focus Triage** (automatically skipping `In Progress` tasks) and clear untouched items one card at a time.
+- **Keyboard-first speed**: Persistent top **Quick Capture** (`!urgent @bot` natural syntax), live **cross-tab search hit counts** across 5 tabs (`Open / Urgent / Doing / Normal / Done`) with 1-click jump to Done matches, semantic filter chips, full shortcuts (`J/K`, `Enter`, `A`, `I`, `X`, `P`, `C`, `/`, `F`, `Esc`), and a 1-line bottom **Context Action Dock**.
+- **Bidirectional Markdown sync (0 tokens on routine edits)**: Every checkbox toggle, new task, priority/In-Progress shift, and owner note writes atomically to your configured Markdown file (default `~/orca/TODO.md`). When your bot updates the file on disk, the panel and status bar refresh in real time via `fs.watch`.
 - **Two-way agent awareness with explicit intent boundaries**:
   - **Passive (0 tokens)**: Bots read your latest checked items and `📝 Note:` lines on their next scheduled run.
-  - **Active (one click)**: Click **Notify `<bot>`** on the pending-edit banner to push a concise summary of your edits, or open **Send to Agent** on any card with explicit intents (**Check status** read-only, **Handoff / Investigate**, **Draft reply**, or **Custom**), transparent recipient selection, and 1-click direct switch to the suggested bot via `orca orchestration send`.
+  - **Active (one click)**: Click **Notify `<bot>`** on the pending-edit banner to push a concise summary of your edits, or open **Send to Agent** on any card with explicit intents (**Check status** read-only, **Handoff / Investigate**, **Draft reply**, or **Custom**), transparent recipient selection, 1-click direct switch to the suggested bot, and optional **Move to In Progress & log dispatch note** (`HH:MM Dispatched to <bot>`) automatically on handoff via `orca orchestration send`.
 - **Smart urgent desktop alerts**: Optional native notification whenever an external bot appends 🔴 Urgent items (individual alerts for 1–2 items, automatically aggregated into 1 summary for batches of 3+).
 - **Native Dark & Light themes + Bilingual UI**: Automatically matches Orca's color scheme (`--orca-*` CSS variables) and UI locale (`Auto` / `English` / `简体中文`, synced between panel and status bar).
 
@@ -80,7 +80,7 @@ All paths and bots are **100% configurable** — either from **Orca Settings →
 
 ## Shared Markdown Contract (`TODO.md`)
 
-Agent Todos reads and preserves standard GitHub-flavored task lists organized into three sections (both English and Chinese headings are recognized automatically):
+Agent Todos reads and preserves standard GitHub-flavored task lists organized into up to four sections (both English and Chinese headings are recognized automatically; `## 🔵 In Progress` is created on demand only when items move into Doing):
 
 ```markdown
 # Work Todo Ledger (Agent Todos)
@@ -91,6 +91,11 @@ Agent Todos reads and preserves standard GitHub-flavored task lists organized in
 
 - [ ] `[12-15 18:30]` **Investigate p99 latency spike** (#release-ops · Alex): Request `req_8f2a9c` retry loop · assign `backend` → [Thread](https://example.com/thread/1)
   - 📝 Note: Check dedupe key fix before tomorrow standup.
+
+## 🔵 In Progress
+
+- [ ] `[12-15 14:20]` **Verify canary route fallback** (#ops · Sam): Dispatched for trace check · assign `backend`
+  - 📝 Note: 14:25 Dispatched to backend
 
 ## 🟡 Todo & Suggested Handoffs
 

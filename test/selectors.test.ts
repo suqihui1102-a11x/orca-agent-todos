@@ -74,7 +74,7 @@ test('deriveBoardView groups items in a single pass and caches view per board sn
   const v1 = deriveBoardView(board)
   const v2 = deriveBoardView(board)
   assert.equal(v1, v2)
-  assert.deepEqual(v1.counts, { open: 2, urgent: 1, todo: 1, done: 1 })
+  assert.deepEqual(v1.counts, { open: 2, urgent: 1, doing: 0, todo: 1, done: 1 })
   assert.deepEqual(v1.verifiedBots, ['secretary', 'backend'])
   assert.ok(v1.filterBots.includes('external-bot'))
 
@@ -82,6 +82,7 @@ test('deriveBoardView groups items in a single pass and caches view per board sn
   assert.equal(filtered[0].items.length, 1)
   assert.equal(filtered[0].items[0].id, '1')
   assert.equal(filtered[1].items.length, 0)
+  assert.equal(filtered[2].items.length, 0)
 
   const unassignedDone = selectFilteredSections(v1, 'done', '', 'none')
   assert.equal(unassignedDone[0].items.length, 1)
@@ -156,19 +157,20 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
   assert.deepEqual(view.verifiedBots, ['secretary', 'xiaoer'])
   assert.ok(view.filterBots.includes('ghost-unverified-bot'))
 
-  // 搜 mindai：四个 Tab 实时命中数准确联动（未完成 0 · 已结项 1）
+  // 搜 mindai：五个 Tab 实时命中数准确联动（未完成 0 · 已结项 1）
   const filtered = computeFilteredBoard(view, 'mindai', 'all')
-  assert.deepEqual(filtered.counts, { open: 0, urgent: 0, todo: 0, done: 1 })
+  assert.deepEqual(filtered.counts, { open: 0, urgent: 0, doing: 0, todo: 0, done: 1 })
 
-  // 各分区独立统计已承诺/催办数量，避免紧急/普通 Tab 计数串扰
+  // 各分区独立统计已承诺/催办数量，避免紧急/进行中/普通 Tab 计数串扰
   const allFiltered = computeFilteredBoard(view, '', 'all')
-  assert.deepEqual(allFiltered.promisedCounts, { open: 1, urgent: 1, todo: 0 })
+  assert.deepEqual(allFiltered.promisedCounts, { open: 1, urgent: 1, doing: 0, todo: 0 })
 
   // 语义切片：仅保留已承诺/催办项
   const promised = selectFilteredSections(view, 'open', '', 'all', 'promised')
   assert.equal(promised[0].items.length, 1)
   assert.equal(promised[0].items[0].id, '1')
   assert.equal(promised[1].items.length, 0)
+  assert.equal(promised[2].items.length, 0)
 
   // 时间戳与业务状态拆分
   assert.deepEqual(splitTimestampAndStatus('12-15 18:13 / 18:50 已承诺'), { time: '18:50', statusTag: '已承诺' })

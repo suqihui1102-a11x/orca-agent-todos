@@ -40,11 +40,13 @@ export interface ParsedTodoDoc {
 const DEFAULT_HEADINGS: Record<DocStyle, Record<TodoSection, string>> = {
   zh: {
     urgent: '## 🔴 需立即回复 / 拍板',
+    doing: '## 🔵 进行中 / 跟进中',
     todo: '## 🟡 待办与建议委派',
     done: '## 🟢 近期已结项 / 已忽略'
   },
   en: {
     urgent: '## 🔴 Urgent / Needs Reply',
+    doing: '## 🔵 In Progress',
     todo: '## 🟡 Todo & Suggested Handoffs',
     done: '## 🟢 Completed / Dismissed'
   }
@@ -87,6 +89,15 @@ function detectManagedSection(heading: string): TodoSection | null {
     /\b(done|completed|dismissed|finished)\b/.test(low)
   ) {
     return 'done'
+  }
+  if (
+    h.includes('🔵') ||
+    h.includes('进行中') ||
+    h.includes('跟进中') ||
+    h.includes('处理中') ||
+    /^##\s+(?:[^\w\s]+\s*)?(?:in[\s-]?progress|doing|wip|waiting(?:\s+on)?)(?:\s*[/·|｜:：-].*|\s*)$/i.test(h)
+  ) {
+    return 'doing'
   }
   if (
     h.includes('🟡') ||
@@ -750,12 +761,19 @@ export function serializeTodoMarkdownDetailed(
 
   const fallbackBuckets: Record<TodoSection, { item: TodoItem; unchanged: boolean }[]> = {
     urgent: [],
+    doing: [],
     todo: [],
     done: []
   }
 
   for (const item of items) {
-    const targetSec: TodoSection = item.checked ? 'done' : item.section === 'urgent' ? 'urgent' : 'todo'
+    const targetSec: TodoSection = item.checked
+      ? 'done'
+      : item.section === 'urgent'
+        ? 'urgent'
+        : item.section === 'doing'
+          ? 'doing'
+          : 'todo'
     const normalized: TodoItem = { ...item, section: targetSec, checked: targetSec === 'done' }
     const origIdx = existingDoc?.itemOriginBlock.get(item.id)
     const origSnap = existingDoc?.itemOriginalSnapshot.get(item.id)
@@ -840,6 +858,10 @@ export function serializeTodoMarkdownDetailed(
         const preserved = trimBlankEdges(block.lines)
         if (preserved.length > 0) out.push(...preserved, '')
       } else {
+        // 若文档尚未建立「进行中」分区但本轮有条目录入，自然插入在「已结项」之前保持阅读顺畅
+        if (block.section === 'done' && !emittedSections.has('doing') && fallbackBuckets.doing.length > 0) {
+          renderManagedBlock('doing', DEFAULT_HEADINGS[style].doing, [], [], fallbackBuckets.doing)
+        }
         renderManagedBlock(
           block.section,
           block.headingLine,
@@ -851,8 +873,15 @@ export function serializeTodoMarkdownDetailed(
     })
   }
 
-  for (const sec of ['urgent', 'todo', 'done'] as const) {
+  for (const sec of ['urgent', 'doing', 'todo', 'done'] as const) {
     if (!emittedSections.has(sec)) {
+      // 进行中分区仅在有实际条目时才按需创建，不给无进行中任务的旧三分区文档添空标题
+      if (sec === 'doing') {
+        if (fallbackBuckets.doing.length > 0) {
+          renderManagedBlock('doing', DEFAULT_HEADINGS[style].doing, [], [], fallbackBuckets.doing)
+        }
+        continue
+      }
       if (!existingDoc || existingDoc.blocks.length === 0 || fallbackBuckets[sec].length > 0 || existingDoc.hasManagedSections) {
         renderManagedBlock(sec, DEFAULT_HEADINGS[style][sec], [], [], fallbackBuckets[sec])
       }

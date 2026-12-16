@@ -195,6 +195,19 @@ export function buildDispatchDrawer(
   })
   drawer.append(ta, boundaryEl)
 
+  // 委派联动开关：默认在「转交/跟进」意图下勾选，发送成功后自动移入「进行中」并记时间戳备注
+  const autoDoingChk = el('input', { type: 'checkbox', checked: state.dispatchMoveToDoing })
+  autoDoingChk.addEventListener('change', () => {
+    state.dispatchMoveToDoing = autoDoingChk.checked
+  })
+  const autoDoingRow = el(
+    'label',
+    { class: 'check-label dispatch-auto-doing' },
+    autoDoingChk,
+    item.section === 'doing' ? s.dispatchLogNoteOnlyLabel : s.dispatchAutoDoingLabel
+  )
+  drawer.append(autoDoingRow)
+
   const truncatedMeta = Boolean(state.board?.truncatedMeta)
   const dFooter = el(
     'div',
@@ -269,7 +282,7 @@ export function buildCard(
   const chk = el(
     'button',
     {
-      class: `chk${item.checked ? ' checked' : ''}${!item.checked && item.section === 'urgent' ? ' urgent-ring' : ''}`,
+      class: `chk${item.checked ? ' checked' : ''}${!item.checked && item.section === 'urgent' ? ' urgent-ring' : ''}${!item.checked && item.section === 'doing' ? ' doing-ring' : ''}`,
       type: 'button',
       disabled: state.busy,
       'aria-label': chkLabel,
@@ -404,6 +417,16 @@ export function buildCard(
       menu.append(editOpt)
 
       if (!item.checked) {
+        const doingTarget: TodoSection = item.section === 'doing' ? 'todo' : 'doing'
+        const doingOpt = el(
+          'button',
+          { class: 'menu-item', type: 'button', role: 'menuitem', disabled: state.busy },
+          svgIcon(ICONS.clock, 12),
+          doingTarget === 'doing' ? s.markDoing : s.unmarkDoing
+        )
+        doingOpt.addEventListener('click', () => handlers.onMove(item, doingTarget, boundFilePath))
+        menu.append(doingOpt)
+
         const moveTarget: TodoSection = item.section === 'urgent' ? 'todo' : 'urgent'
         const moveOpt = el(
           'button',
@@ -488,6 +511,18 @@ export function buildCard(
     leftGroup.append(editBtn)
 
     if (!item.checked) {
+      const doingTarget: TodoSection = item.section === 'doing' ? 'todo' : 'doing'
+      const doingBtn = el(
+        'button',
+        { class: 'ghost-btn', type: 'button', disabled: state.busy },
+        doingTarget === 'doing' ? s.markDoing : s.unmarkDoing
+      )
+      doingBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        handlers.onMove(item, doingTarget, boundFilePath)
+      })
+      leftGroup.append(doingBtn)
+
       const moveTarget: TodoSection = item.section === 'urgent' ? 'todo' : 'urgent'
       const moveBtn = el(
         'button',
@@ -600,7 +635,11 @@ export function buildTriageView(
   const card = el('article', { class: `triage-card ${item.section}` })
   const eyebrow = el('div', { class: 'triage-eyebrow' })
   eyebrow.append(
-    el('span', { class: `pri-badge ${item.section}` }, item.section === 'urgent' ? s.optUrgent : s.optTodo)
+    el(
+      'span',
+      { class: `pri-badge ${item.section}` },
+      item.section === 'urgent' ? s.optUrgent : item.section === 'doing' ? s.optDoing : s.optTodo
+    )
   )
   if (statusTag) eyebrow.append(el('span', { class: 'status-tag' }, statusTag))
   if (time) eyebrow.append(el('span', { class: 'time-text', title: item.timestamp }, time))

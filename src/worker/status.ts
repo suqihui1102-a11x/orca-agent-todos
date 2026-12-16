@@ -121,6 +121,7 @@ export function createStatusService(orca: OrcaWorkerApi) {
     const locale = resolveUiLocale(config, docStyle, clientLocale)
     const t = getStrings(locale)
     const urgent = current.items.filter((i) => i.section === 'urgent' && !i.checked)
+    const doing = current.items.filter((i) => i.section === 'doing' && !i.checked)
     const normal = current.items.filter((i) => i.section === 'todo' && !i.checked)
 
     let text = t.statusClear
@@ -131,27 +132,25 @@ export function createStatusService(orca: OrcaWorkerApi) {
       text = locale === 'zh-CN' ? '待办 异常' : 'Todos Error'
       tone = 'warning'
       icon = 'warning'
-    } else if (urgent.length > 0 && normal.length > 0) {
-      text = t.statusUrgentAndTodo(urgent.length, normal.length)
-      tone = 'danger'
-      icon = 'bell'
     } else if (urgent.length > 0) {
-      text = t.statusUrgentOnly(urgent.length)
+      text = t.statusSummary(urgent.length, doing.length, normal.length)
       tone = 'danger'
       icon = 'bell'
-    } else if (normal.length > 0) {
-      text = t.statusTodoOnly(normal.length)
+    } else if (doing.length > 0 || normal.length > 0) {
+      text = t.statusSummary(0, doing.length, normal.length)
       tone = 'accent'
       icon = 'flag'
     }
 
     const tipLines =
       locale === 'zh-CN'
-        ? [`工作待办：紧急 ${urgent.length} 条 · 普通 ${normal.length} 条`]
-        : [`Agent Todos: ${urgent.length} urgent · ${normal.length} todo`]
+        ? [`工作待办：紧急 ${urgent.length} 条 · 进行中 ${doing.length} 条 · 普通 ${normal.length} 条`]
+        : [`Agent Todos: ${urgent.length} urgent · ${doing.length} doing · ${normal.length} todo`]
     for (const item of urgent.slice(0, 3)) tipLines.push(`• [!] ${item.title}`)
     if (urgent.length === 0) {
-      for (const item of normal.slice(0, 3)) tipLines.push(`• ${item.title}`)
+      for (const item of [...doing, ...normal].slice(0, 3)) {
+        tipLines.push(`• ${item.section === 'doing' ? '[~] ' : ''}${item.title}`)
+      }
     }
     tipLines.push(locale === 'zh-CN' ? '点击打开 Agent Todos 侧栏' : 'Click to open Agent Todos sidebar')
 

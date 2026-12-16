@@ -372,3 +372,49 @@ test('v0.4.0: separates attachmentLinks from inline links, protects detail arrow
   assert.equal(scanned[0].url, 'https://example.com/ok')
   assert.ok(elapsed < 80, `40k alternating brackets took ${elapsed.toFixed(1)}ms`)
 })
+
+test('v0.5.0: parses & serializes In Progress (doing) cleanly, omits empty doing on legacy 3-section files, and inserts before Done', () => {
+  const legacy3Sec = `# 工作待办
+
+## 🔴 需立即回复 / 拍板
+
+- [ ] **线上排查**：定位慢查询
+
+## 🟡 待办与建议委派
+
+- [ ] **整理文档**
+
+## 🟢 近期已结项 / 已忽略
+
+- [x] **已完结项**
+`
+  const p0 = parseTodoMarkdown(legacy3Sec, 'zh')
+  // 无 doing 条目时不污染旧 3 分区文档
+  const unchangedOut = serializeTodoMarkdown(p0.items, '2026-12-16 13:30 (+08:00)', 'zh', p0)
+  assert.ok(!unchangedOut.includes('## 🔵'))
+
+  // 将第一条移入 doing：自动生成 `## 🔵 进行中 / 跟进中` 且位于 `## 🟢` 之前
+  const moved = p0.items.map((it, idx) =>
+    idx === 0 ? { ...it, section: 'doing' as const, note: '13:30 已派 xiaoer 跟进' } : it
+  )
+  const withDoing = serializeTodoMarkdown(moved, '2026-12-16 13:31 (+08:00)', 'zh', p0)
+  const idxDoing = withDoing.indexOf('## 🔵 进行中 / 跟进中')
+  const idxDone = withDoing.indexOf('## 🟢 近期已结项 / 已忽略')
+  assert.ok(idxDoing > 0 && idxDone > idxDoing)
+
+  const reparsed = parseTodoMarkdown(withDoing, 'zh')
+  const doingItem = reparsed.items.find((i) => i.title === '线上排查')!
+  assert.equal(doingItem.section, 'doing')
+  assert.equal(doingItem.checked, false)
+  assert.equal(doingItem.note, '13:30 已派 xiaoer 跟进')
+
+  // 英文标题同样识别，且不误伤自定义普通标题（如 Things worth doing someday）
+  const enDoc = `# Ledger\n\n## 🔵 In Progress\n\n- [ ] **Active rollout**\n\n## Things worth doing someday\n\n- [x] Custom prose checklist\n`
+  const pEn = parseTodoMarkdown(enDoc, 'en')
+  assert.equal(pEn.items.length, 1)
+  assert.equal(pEn.items[0].section, 'doing')
+  assert.equal(pEn.items[0].title, 'Active rollout')
+  const roundEn = serializeTodoMarkdown(pEn.items, '2026-12-16 13:40 (+00:00)', 'en', pEn)
+  assert.ok(roundEn.includes('## Things worth doing someday'))
+  assert.ok(roundEn.includes('- [x] Custom prose checklist'))
+})

@@ -15,9 +15,11 @@ export interface Strings {
   settingsTip: string
   tabOpen: string
   tabUrgent: string
+  tabDoing: string
   tabTodo: string
   tabDone: string
   secUrgent: string
+  secDoing: string
   secTodo: string
   secDone: string
   searchPlaceholder: string
@@ -43,6 +45,7 @@ export interface Strings {
   cancel: string
   titlePlaceholder: string
   optUrgent: string
+  optDoing: string
   optTodo: string
   optDone: string
   botNone: string
@@ -62,6 +65,8 @@ export interface Strings {
   editBtn: string
   markUrgent: string
   demoteTodo: string
+  markDoing: string
+  unmarkDoing: string
   sendToAgent: string
   confirmDelete: string
   deleteBtn: string
@@ -85,6 +90,8 @@ export interface Strings {
   targetChangedHint: (bot: string) => string
   dispatchPlaceholder: string
   dispatchVia: (bot: string) => string
+  dispatchAutoDoingLabel: string
+  dispatchLogNoteOnlyLabel: string
   collapse: string
   expand: string
   sending: string
@@ -104,6 +111,7 @@ export interface Strings {
   toastSavedNotifyFailed: (msg: string) => string
   toastDeleted: string
   toastUrgent: string
+  toastDoing: string
   toastTodo: string
   toastNeedTitle: string
   toastInvalidUrl: string
@@ -132,11 +140,9 @@ export interface Strings {
   legacyPendingHint: (n: number) => string
   legacyAdoptBtn: string
   legacyDismissBtn: string
-  dockHints: { expand: string; done: string; reopen: string; priority: string; idle: string }
+  dockHints: { expand: string; done: string; reopen: string; priority: string; doing: string; idle: string }
   statusClear: string
-  statusUrgentAndTodo: (u: number, t: number) => string
-  statusUrgentOnly: (u: number) => string
-  statusTodoOnly: (t: number) => string
+  statusSummary: (u: number, d: number, t: number) => string
 }
 
 const ZH: Strings = {
@@ -148,9 +154,11 @@ const ZH: Strings = {
   settingsTip: '设置路径与默认 Bot',
   tabOpen: '未完成',
   tabUrgent: '紧急',
+  tabDoing: '进行中',
   tabTodo: '普通',
   tabDone: '已结项',
   secUrgent: '紧急处理',
+  secDoing: '进行中 / 跟进中',
   secTodo: '普通待办',
   secDone: '已结项（含已忽略）',
   searchPlaceholder: '搜标题、来源、详情、备注… (/)',
@@ -176,6 +184,7 @@ const ZH: Strings = {
   cancel: '取消',
   titlePlaceholder: '输入待办标题…（回车直接保存）',
   optUrgent: '紧急处理',
+  optDoing: '进行中',
   optTodo: '普通待办',
   optDone: '已结项',
   botNone: '建议处理人：不指定',
@@ -195,6 +204,8 @@ const ZH: Strings = {
   editBtn: '编辑',
   markUrgent: '标为紧急',
   demoteTodo: '取消紧急',
+  markDoing: '标为进行中',
+  unmarkDoing: '移回普通',
   sendToAgent: '交给 Agent',
   confirmDelete: '确认删除',
   deleteBtn: '删除',
@@ -223,6 +234,8 @@ const ZH: Strings = {
   targetChangedHint: (bot) => `已切换接收人为 ${bot}，保留了你的手写指令，发送前请确认。`,
   dispatchPlaceholder: '写给 Agent 的指令…',
   dispatchVia: (bot) => `直达 bot:${bot}`,
+  dispatchAutoDoingLabel: '发送后移入「进行中」并记备注',
+  dispatchLogNoteOnlyLabel: '发送后在备注记录本次委派',
   collapse: '收起',
   expand: '展开',
   sending: '发送中…',
@@ -242,6 +255,7 @@ const ZH: Strings = {
   toastSavedNotifyFailed: (msg) => `已保存到本地，但通知失败：${msg}`,
   toastDeleted: '已删除',
   toastUrgent: '已标为紧急',
+  toastDoing: '已移入进行中',
   toastTodo: '已移至普通待办',
   toastNeedTitle: '请先填写待办标题',
   toastInvalidUrl: '链接格式无效：须以 http:// 或 https:// 开头且不含空格',
@@ -275,12 +289,17 @@ const ZH: Strings = {
     done: '结项',
     reopen: '恢复',
     priority: '紧急',
-    idle: 'J/K 移动 · ↵ 展开 · A 交给 Agent · X 结项 · F 专注'
+    doing: '进行中',
+    idle: 'J/K 移动 · ↵ 展开 · A 委派 · I 进行中 · X 结项 · F 专注'
   },
   statusClear: '待办已清空',
-  statusUrgentAndTodo: (u, t) => `紧急 ${u} · 普通 ${t}`,
-  statusUrgentOnly: (u) => `紧急 ${u}`,
-  statusTodoOnly: (t) => `普通 ${t}`
+  statusSummary: (u, d, t) => {
+    const parts: string[] = []
+    if (u > 0) parts.push(`紧急 ${u}`)
+    if (d > 0) parts.push(`进行中 ${d}`)
+    if (t > 0) parts.push(`普通 ${t}`)
+    return parts.join(' · ') || '待办已清空'
+  }
 }
 
 const EN: Strings = {
@@ -292,9 +311,11 @@ const EN: Strings = {
   settingsTip: 'Settings',
   tabOpen: 'Open',
   tabUrgent: 'Urgent',
+  tabDoing: 'Doing',
   tabTodo: 'Normal',
   tabDone: 'Done',
   secUrgent: 'Urgent',
+  secDoing: 'In Progress',
   secTodo: 'Normal Todos',
   secDone: 'Done / Dismissed',
   searchPlaceholder: 'Search title, source, details, notes… (/)',
@@ -320,6 +341,7 @@ const EN: Strings = {
   cancel: 'Cancel',
   titlePlaceholder: 'Add a task… (Enter to save)',
   optUrgent: 'Urgent',
+  optDoing: 'In Progress',
   optTodo: 'Normal',
   optDone: 'Done',
   botNone: 'Suggested bot: None',
@@ -339,6 +361,8 @@ const EN: Strings = {
   editBtn: 'Edit',
   markUrgent: 'Mark Urgent',
   demoteTodo: 'Remove Urgent',
+  markDoing: 'In Progress',
+  unmarkDoing: 'Back to Normal',
   sendToAgent: 'Send to Agent',
   confirmDelete: 'Confirm Delete',
   deleteBtn: 'Delete',
@@ -367,6 +391,8 @@ const EN: Strings = {
   targetChangedHint: (bot) => `Switched recipient to ${bot}. Your custom instruction was preserved—please review before sending.`,
   dispatchPlaceholder: 'Write an instruction for the agent…',
   dispatchVia: (bot) => `Direct to bot:${bot}`,
+  dispatchAutoDoingLabel: 'Move to In Progress & log note after sending',
+  dispatchLogNoteOnlyLabel: 'Log dispatch timestamp in note after sending',
   collapse: 'Close',
   expand: 'Expand',
   sending: 'Sending…',
@@ -386,6 +412,7 @@ const EN: Strings = {
   toastSavedNotifyFailed: (msg) => `Saved locally, but notify failed: ${msg}`,
   toastDeleted: 'Deleted',
   toastUrgent: 'Marked Urgent',
+  toastDoing: 'Moved to In Progress',
   toastTodo: 'Moved to Normal',
   toastNeedTitle: 'Please enter a title first',
   toastInvalidUrl: 'Invalid URL: must start with http:// or https:// with no spaces',
@@ -419,12 +446,17 @@ const EN: Strings = {
     done: 'Done',
     reopen: 'Reopen',
     priority: 'Urgent',
-    idle: 'J/K move · ↵ expand · A agent · X done · F focus'
+    doing: 'Doing',
+    idle: 'J/K move · ↵ expand · A agent · I doing · X done · F focus'
   },
   statusClear: 'Todos Clear',
-  statusUrgentAndTodo: (u, t) => `Urgent ${u} · Normal ${t}`,
-  statusUrgentOnly: (u) => `Urgent ${u}`,
-  statusTodoOnly: (t) => `Normal ${t}`
+  statusSummary: (u, d, t) => {
+    const parts: string[] = []
+    if (u > 0) parts.push(`Urgent ${u}`)
+    if (d > 0) parts.push(`Doing ${d}`)
+    if (t > 0) parts.push(`Normal ${t}`)
+    return parts.join(' · ') || 'Todos Clear'
+  }
 }
 
 export function getStrings(locale: ResolvedLocale): Strings {

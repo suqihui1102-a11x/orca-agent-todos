@@ -3,6 +3,7 @@ import type { FilterTab, SemanticChip } from './state'
 
 export interface DerivedBoardView {
   urgent: TodoItem[]
+  doing: TodoItem[]
   todo: TodoItem[]
   done: TodoItem[]
   counts: Record<FilterTab, number>
@@ -20,9 +21,10 @@ let searchCacheChars = 0
 
 const EMPTY_VIEW: DerivedBoardView = {
   urgent: [],
+  doing: [],
   todo: [],
   done: [],
-  counts: { open: 0, urgent: 0, todo: 0, done: 0 },
+  counts: { open: 0, urgent: 0, doing: 0, todo: 0, done: 0 },
   verifiedBots: [],
   filterBots: []
 }
@@ -36,6 +38,7 @@ export function deriveBoardView(board: TodoBoard | null): DerivedBoardView {
   if (hit) return hit
 
   const urgent: TodoItem[] = []
+  const doing: TodoItem[] = []
   const todo: TodoItem[] = []
   const done: TodoItem[] = []
 
@@ -47,17 +50,20 @@ export function deriveBoardView(board: TodoBoard | null): DerivedBoardView {
   for (const item of board.items) {
     if (item.checked || item.section === 'done') done.push(item)
     else if (item.section === 'urgent') urgent.push(item)
+    else if (item.section === 'doing') doing.push(item)
     else todo.push(item)
     if (item.suggestedBot) filterSet.add(item.suggestedBot)
   }
 
   const view: DerivedBoardView = {
     urgent,
+    doing,
     todo,
     done,
     counts: {
-      open: urgent.length + todo.length,
+      open: urgent.length + doing.length + todo.length,
       urgent: urgent.length,
+      doing: doing.length,
       todo: todo.length,
       done: done.length
     },
@@ -97,35 +103,41 @@ export function matchesFilters(item: TodoItem, queryLower: string, botFilter: st
 
 export interface FilteredBoardSnapshot {
   urgent: TodoItem[]
+  doing: TodoItem[]
   todo: TodoItem[]
   done: TodoItem[]
   counts: Record<FilterTab, number>
   promisedCount: number
-  promisedCounts: { open: number; urgent: number; todo: number }
+  promisedCounts: { open: number; urgent: number; doing: number; todo: number }
 }
 
-/** 单次过滤同时产出各分区结果与四个 Tab 的实时命中数（解决搜 mindai 顶栏不联动痛点） */
+/** 单次过滤同时产出各分区结果与五个 Tab 的实时命中数（解决搜 mindai 顶栏不联动痛点） */
 export function computeFilteredBoard(view: DerivedBoardView, search: string, botFilter: string): FilteredBoardSnapshot {
   const q = search.trim().toLowerCase()
   const active = Boolean(q || botFilter !== 'all')
   const filter = (list: TodoItem[]) => (active ? list.filter((it) => matchesFilters(it, q, botFilter)) : list)
 
   const urgent = filter(view.urgent)
+  const doing = filter(view.doing)
   const todo = filter(view.todo)
   const done = filter(view.done)
   let promisedUrgent = 0
+  let promisedDoing = 0
   let promisedTodo = 0
   for (const it of urgent) if (isPromisedOrChased(it)) promisedUrgent++
+  for (const it of doing) if (isPromisedOrChased(it)) promisedDoing++
   for (const it of todo) if (isPromisedOrChased(it)) promisedTodo++
-  const promisedCount = promisedUrgent + promisedTodo
+  const promisedCount = promisedUrgent + promisedDoing + promisedTodo
 
   return {
     urgent,
+    doing,
     todo,
     done,
     counts: {
-      open: urgent.length + todo.length,
+      open: urgent.length + doing.length + todo.length,
       urgent: urgent.length,
+      doing: doing.length,
       todo: todo.length,
       done: done.length
     },
@@ -133,6 +145,7 @@ export function computeFilteredBoard(view: DerivedBoardView, search: string, bot
     promisedCounts: {
       open: promisedCount,
       urgent: promisedUrgent,
+      doing: promisedDoing,
       todo: promisedTodo
     }
   }
@@ -157,10 +170,12 @@ export function selectFilteredSections(
   if (tab === 'open') {
     return [
       { key: 'urgent', items: applyChip(filtered.urgent) },
+      { key: 'doing', items: applyChip(filtered.doing) },
       { key: 'todo', items: applyChip(filtered.todo) }
     ]
   }
   if (tab === 'urgent') return [{ key: 'urgent', items: applyChip(filtered.urgent) }]
+  if (tab === 'doing') return [{ key: 'doing', items: applyChip(filtered.doing) }]
   if (tab === 'todo') return [{ key: 'todo', items: applyChip(filtered.todo) }]
   return [{ key: 'done', items: filtered.done }]
 }

@@ -277,6 +277,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
           if (item && !state.dispatchManualEdited) {
             const nextIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== resolved ? 'delegate' : state.dispatchIntent
             state.dispatchIntent = nextIntent
+            state.dispatchMoveToDoing = nextIntent === 'delegate'
             state.dispatchText = computePresetText(item, resolved, nextIntent, t())
           }
         }
@@ -327,8 +328,9 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.draftFilePath = state.board?.filePath || ''
     state.draftNotifyBot = state.board?.truncatedMeta ? '' : state.board?.effectiveDefaultBot || ''
 
-    // 选项 2A：新建默认「普通待办」，仅在「紧急」Tab 下新建默认紧急
-    const defaultSection: TodoSection = state.tab === 'urgent' ? 'urgent' : 'todo'
+    // 选项 2A：新建默认「普通待办」，在「紧急/进行中」Tab 下新建自动沿用当前分区
+    const defaultSection: TodoSection =
+      state.tab === 'urgent' ? 'urgent' : state.tab === 'doing' ? 'doing' : 'todo'
     const cached = state.draftCache[draftCacheKey(state.draftFilePath, null)]
     if (cached) {
       state.draft = { ...cached.draft }
@@ -472,6 +474,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.confirmDelete = null
     state.dispatchTarget = defBot
     state.dispatchIntent = initialIntent
+    state.dispatchMoveToDoing = initialIntent === 'delegate'
     state.dispatchText = computePresetText(item, defBot, initialIntent, s)
     state.dispatchManualEdited = false
     state.dispatchTargetChangedNotice = false
@@ -498,6 +501,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const s = t()
     const item = state.board?.items.find((i) => i.id === state.dispatchId)
     state.dispatchIntent = intent
+    state.dispatchMoveToDoing = intent === 'delegate'
     state.dispatchManualEdited = false
     state.dispatchTargetChangedNotice = false
     if (item) {
@@ -538,7 +542,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       showToast({ message: s.toastNeedTitle })
       return
     }
-    const section: TodoSection = parsed.urgent || state.tab === 'urgent' ? 'urgent' : 'todo'
+    const section: TodoSection =
+      parsed.urgent || state.tab === 'urgent' ? 'urgent' : state.tab === 'doing' ? 'doing' : 'todo'
 
     state.busy = true
     ui.syncQuickCapture()
@@ -858,7 +863,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (applyBoardResponse(next)) {
         if (next.lastMutatedId) state.activeId = next.lastMutatedId
-        showToast({ message: target === 'urgent' ? s.toastUrgent : s.toastTodo })
+        showToast({ message: target === 'urgent' ? s.toastUrgent : target === 'doing' ? s.toastDoing : s.toastTodo })
       }
     } catch (e) {
       showToast({ message: `Move failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
@@ -909,6 +914,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const filePath = state.dispatchFilePath || state.board?.filePath
     const instruction = state.dispatchText.trim()
     const intent = state.dispatchIntent
+    const moveToDoing = state.dispatchMoveToDoing
 
     activeDispatchRequests++
     state.dispatching = true
@@ -920,16 +926,24 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedItemRev: rev,
         expectedFilePath: filePath,
         instruction,
-        intent
+        intent,
+        moveToDoing,
+        appendDelegationNote: moveToDoing
       })
       if (res.board) applyBoardResponse(res.board)
       if (res.ok) {
-        // 仅当抽屉未切换至新条目/新会话代次时才关闭，防止异步竞态误关新抽屉
+        // 仅当抽屉未切换至新条目/新会话代次时才关闭并更新焦点，防止异步竞态误关新抽屉或抢占新条目焦点
         if (state.dispatchGen === myGen && state.dispatchId === itemId) {
           state.dispatchId = null
           state.dispatchRev = ''
           state.dispatchFilePath = ''
           state.dispatchTargetChangedNotice = false
+          if (moveToDoing && state.expandedId === itemId) {
+            state.expandedId = null
+          }
+          if (moveToDoing && res.board?.lastMutatedId && res.board.filePath === state.board?.filePath) {
+            state.activeId = res.board.lastMutatedId
+          }
         }
         showToast({ message: `✓ ${res.message}` })
       } else {

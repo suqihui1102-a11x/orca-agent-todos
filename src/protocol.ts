@@ -1,4 +1,4 @@
-export type TodoSection = 'urgent' | 'todo' | 'done'
+export type TodoSection = 'urgent' | 'doing' | 'todo' | 'done'
 
 export type LanguageMode = 'auto' | 'en' | 'zh-CN'
 export type ResolvedLocale = 'en' | 'zh-CN'
@@ -122,6 +122,10 @@ export type NotifyAgentInput = {
   ackChangeId?: string
   /** 批量同步时绑定用户当前看到的待同步变更 ID 集合，避免静默多发 */
   expectedChangeIds?: string[]
+  /** 委派发送成功后自动移入「进行中」分区 */
+  moveToDoing?: boolean
+  /** 配合 moveToDoing，在老板备注中自动追加一条带时间戳的委派记录 */
+  appendDelegationNote?: boolean
 }
 
 export type NotifyAgentResult = {

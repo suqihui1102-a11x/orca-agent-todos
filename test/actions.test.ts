@@ -168,17 +168,24 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     assert.equal(state.dispatchTarget, 'secretary')
     assert.equal(state.dispatchText, 'My manual instruction')
 
-    // 4b. 切换接收人与派发意图必须走原位抽屉更新，绝不触发整板 renderBoard() 引起滚动条弹回顶部
+    // 4b. 切换接收人与派发意图必须走原位抽屉更新，绝不触发整板 renderBoard() 引起滚动条弹回顶部，并正确联动 dispatchMoveToDoing
     const rendersBeforeSwitch = renderBoardCount
     const drawersBeforeSwitch = updateDrawerCount
     actions.setDispatchIntent('check')
+    assert.equal(state.dispatchMoveToDoing, false)
+    actions.setDispatchIntent('delegate')
+    assert.equal(state.dispatchMoveToDoing, true)
     actions.setDispatchTarget('xiaoer')
     assert.equal(renderBoardCount, rendersBeforeSwitch)
-    assert.equal(updateDrawerCount, drawersBeforeSwitch + 2)
+    assert.equal(updateDrawerCount, drawersBeforeSwitch + 3)
 
-    // 5. 发送中途关闭抽屉后，在途请求结束必须正常释放 state.dispatching 锁
+    // 5. 发送中途关闭抽屉后，在途请求结束必须正常释放 state.dispatching 锁，且携带 moveToDoing/appendDelegationNote
     const sendPromise = actions.sendDispatch(state.board!.items[0].id)
     assert.equal(state.dispatching, true)
+    const lastNotifyReq = requests[requests.length - 1]
+    assert.equal(lastNotifyReq.method, 'todos.notifyAgent')
+    assert.equal((lastNotifyReq.input as { moveToDoing?: boolean; appendDelegationNote?: boolean }).moveToDoing, true)
+    assert.equal((lastNotifyReq.input as { moveToDoing?: boolean; appendDelegationNote?: boolean }).appendDelegationNote, true)
     actions.closeDispatch()
     deferredResolve!({ ok: true, targetBot: 'secretary', message: 'sent' })
     await sendPromise

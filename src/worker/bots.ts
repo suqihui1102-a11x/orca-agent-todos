@@ -88,7 +88,9 @@ export function createBotService(runner: CliRunner) {
     if (isZh) {
       lines.push('老板在 Orca「Agent Todos」面板中对你发起了待办处理指令：', '')
       lines.push(`- **待办标题**：${item.title}`)
-      lines.push(`- **当前分区**：${item.section === 'urgent' ? '🔴 紧急' : item.section === 'done' ? '🟢 已结项' : '🟡 普通'}`)
+      lines.push(
+        `- **当前分区**：${item.section === 'urgent' ? '🔴 紧急' : item.section === 'doing' ? '🔵 进行中' : item.section === 'done' ? '🟢 已结项' : '🟡 普通'}`
+      )
       if (item.timestamp) lines.push(`- **时间**：${item.timestamp}`)
       if (item.source) lines.push(`- **来源**：${item.source}`)
       if (item.detail) lines.push(`- **详情**：${item.detail}`)

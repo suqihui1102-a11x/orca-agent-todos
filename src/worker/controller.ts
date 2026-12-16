@@ -40,6 +40,7 @@ import { createBotService } from './bots'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import {
   applyDeleteMutation,
+  applyDispatchDoingMutation,
   applyMoveMutation,
   applyToggleMutation,
   applyUpsertMutation,
@@ -670,6 +671,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       let updatedBoard: TodoBoard | undefined
+      let finalMessage = prep.isZh ? `已发送给 ${prep.targetBot}` : `Sent to ${prep.targetBot}`
+
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
           const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds)
@@ -678,10 +681,40 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         })
       }
 
+      // 委派发送成功后，按用户勾选自动原子移入「进行中」并补记委派时间戳备注；即使写盘异常也绝不误报“发送失败”引发重复派发
+      if (input.itemId && input.moveToDoing) {
+        try {
+          const movedBoard = await mutateTodoLedger(prep.ledgerPath, (doc) =>
+            applyDispatchDoingMutation(doc, {
+              id: input.itemId!,
+              expectedRev: input.expectedItemRev,
+              targetBot: prep.targetBot,
+              isZh: prep.isZh,
+              appendDelegationNote: Boolean(input.appendDelegationNote)
+            })
+          )
+          updatedBoard = movedBoard
+          if (movedBoard.conflict || movedBoard.error) {
+            finalMessage = prep.isZh
+              ? `已发送给 ${prep.targetBot}（但台账刚被外部修改，未自动移入进行中）`
+              : `Sent to ${prep.targetBot} (file changed externally; not moved to In Progress)`
+          } else {
+            finalMessage = prep.isZh
+              ? `已发送给 ${prep.targetBot}，并移入进行中`
+              : `Sent to ${prep.targetBot} & moved to In Progress`
+          }
+        } catch (moveErr) {
+          const detail = (moveErr instanceof Error ? moveErr.message : String(moveErr)).slice(0, 140)
+          finalMessage = prep.isZh
+            ? `已发送给 ${prep.targetBot}（但自动移入进行中写盘失败：${detail}）`
+            : `Sent to ${prep.targetBot} (auto-move write failed: ${detail})`
+        }
+      }
+
       return {
         ok: true,
         targetBot: prep.targetBot,
-        message: prep.isZh ? `已发送给 ${prep.targetBot}` : `Sent to ${prep.targetBot}`,
+        message: finalMessage,
         ...(updatedBoard ? { board: updatedBoard } : {})
       }
     } finally {

@@ -120,7 +120,7 @@ export function applyMoveMutation(doc: ParsedTodoDoc, input: TodoMoveInput): Mut
   if (input.expectedRev && existing.rev !== input.expectedRev) {
     return { conflict: 'Todo item was modified externally; board refreshed.' }
   }
-  const badge: Record<TodoSection, string> = { urgent: '🔴', todo: '🟡', done: '🟢' }
+  const badge: Record<TodoSection, string> = { urgent: '🔴', doing: '🔵', todo: '🟡', done: '🟢' }
   const summary = `${badge[input.section]} ${existing.title}`
   const checked = input.section === 'done'
   const expectedAttachments = filterNonInlineAttachments(existing.title, existing.detail, existing.attachmentLinks)
@@ -149,7 +149,8 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
   const title = (input.title || '').replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim()
   if (!title) return {}
 
-  const section: TodoSection = input.section === 'urgent' || input.section === 'done' ? input.section : 'todo'
+  const section: TodoSection =
+    input.section === 'urgent' || input.section === 'doing' || input.section === 'done' ? input.section : 'todo'
   const checked = section === 'done'
   const suggestedBot = (input.suggestedBot || '').replace(/[\r\n`]/g, '').trim()
 
@@ -266,4 +267,55 @@ export function applyDeleteMutation(doc: ParsedTodoDoc, input: TodoDeleteInput):
   }
   const next = doc.items.filter((i) => i.id !== input.id)
   return { items: next, summary: `✕ ${target.title}` }
+}
+
+/** 委派发送成功后原子移入「进行中」并按需追加带时间戳的委派备注 */
+export function applyDispatchDoingMutation(
+  doc: ParsedTodoDoc,
+  input: {
+    id: string
+    expectedRev?: string
+    targetBot: string
+    isZh: boolean
+    appendDelegationNote: boolean
+  }
+): MutationOutcome {
+  const existing = doc.items.find((i) => i.id === input.id)
+  if (!existing) return { conflict: 'Todo item no longer exists; refreshed board.' }
+  if (input.expectedRev && existing.rev !== input.expectedRev) {
+    return { conflict: 'Todo item was modified externally; board refreshed.' }
+  }
+  const cleanBot = input.targetBot.replace(/[\r\n`]/g, '').trim()
+  let nextNote = existing.note
+  if (input.appendDelegationNote && cleanBot) {
+    const shortTs = formatShortTimestampLocal()
+    const hhmm = shortTs.split(' ')[1] || shortTs
+    const line = input.isZh ? `${hhmm} 已派 ${cleanBot} 跟进` : `${hhmm} Dispatched to ${cleanBot}`
+    const prevLines = existing.note ? existing.note.split('\n') : []
+    if (prevLines[prevLines.length - 1]?.trim() !== line) {
+      nextNote = existing.note ? `${existing.note}\n${line}` : line
+    }
+  }
+  const expectedAttachments = filterNonInlineAttachments(existing.title, existing.detail, existing.attachmentLinks)
+  const next = doc.items.map((item) =>
+    item.id === input.id
+      ? { ...item, section: 'doing' as const, checked: false, note: nextNote, attachmentLinks: expectedAttachments }
+      : item
+  )
+  return {
+    items: next,
+    summary: `🔵 ${existing.title} → ${cleanBot}`,
+    trackInputId: input.id,
+    mutatedExpected: {
+      title: existing.title,
+      section: 'doing',
+      checked: false,
+      note: nextNote,
+      detail: existing.detail,
+      source: existing.source,
+      suggestedBot: existing.suggestedBot,
+      attachmentLinks: expectedAttachments,
+      isNewUrgent: false
+    }
+  }
 }

@@ -1072,6 +1072,38 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     assert.ok(!lastSentCheck.includes('请同步更新'))
     assert.ok(!lastSentCheck.includes('please update'))
 
+    // 5b. v0.5.0 委派自动移入「进行中」并保留原备注追加时间戳记录，底栏不再报红色紧急
+    const urgentToDelegate = (await ctrl.handleLoad({ force: true })).items.find((i) => i.title === '初始紧急项')!
+    const notedUrgent = await ctrl.handleUpsert({
+      id: urgentToDelegate.id,
+      expectedRev: urgentToDelegate.rev,
+      expectedFilePath: fileA,
+      section: 'urgent',
+      title: urgentToDelegate.title,
+      detail: urgentToDelegate.detail,
+      attachmentLinks: urgentToDelegate.attachmentLinks,
+      note: '原备注第一行'
+    })
+    const delegatedItem = notedUrgent.items.find((i) => i.id === notedUrgent.lastMutatedId)!
+    const delegateRes = await ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: delegatedItem.id,
+      expectedItemRev: delegatedItem.rev,
+      expectedFilePath: fileA,
+      instruction: '请直接跟进排查',
+      intent: 'delegate',
+      moveToDoing: true,
+      appendDelegationNote: true
+    })
+    assert.equal(delegateRes.ok, true)
+    assert.ok(delegateRes.message.includes('进行中'))
+    const movedInDoing = delegateRes.board?.items.find((i) => i.title === '初始紧急项')!
+    assert.equal(movedInDoing.section, 'doing')
+    assert.equal(movedInDoing.checked, false)
+    assert.ok(movedInDoing.note.includes('原备注第一行\n'))
+    assert.ok(movedInDoing.note.includes('已派 xiaoer 跟进'))
+    assert.ok(statusCalls.some((s) => s.text?.includes('进行中 1') && !s.text?.includes('紧急')))
+
     // 6. 外部一次性新增 4 条紧急待办：首次弹窗失败不吞掉，恢复后聚合成 1 条汇总通知
     const statusSvc = createStatusService(fakeOrca)
     const sampleCfg = b1.config

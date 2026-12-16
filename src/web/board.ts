@@ -123,7 +123,7 @@ export interface BoardHandlers {
 }
 
 function sectionLabel(sec: TodoSection, s: Strings): string {
-  return sec === 'urgent' ? s.secUrgent : sec === 'done' ? s.secDone : s.secTodo
+  return sec === 'urgent' ? s.secUrgent : sec === 'doing' ? s.secDoing : sec === 'done' ? s.secDone : s.secTodo
 }
 
 /**
@@ -255,6 +255,16 @@ export function createBoardController(
     right.append(doneBtn)
 
     if (!activeItem.checked) {
+      const doingTarget: TodoSection = activeItem.section === 'doing' ? 'todo' : 'doing'
+      const doingBtn = el(
+        'button',
+        { class: 'dock-btn', type: 'button', disabled: state.busy },
+        el('kbd', { class: 'kbd' }, 'I'),
+        doingTarget === 'doing' ? s.dockHints.doing : s.optTodo
+      )
+      doingBtn.addEventListener('click', () => handlers.card.onMove(activeItem, doingTarget, lastBoundFilePath))
+      right.append(doingBtn)
+
       const moveTarget: TodoSection = activeItem.section === 'urgent' ? 'todo' : 'urgent'
       const priBtn = el(
         'button',

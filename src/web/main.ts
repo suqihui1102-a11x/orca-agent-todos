@@ -213,6 +213,12 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault()
       actions.startDispatch(item)
     }
+  } else if (key === 'i') {
+    const item = actions.getFocusedItem()
+    if (item && !item.checked && state.board?.filePath) {
+      e.preventDefault()
+      void actions.moveItem(item, item.section === 'doing' ? 'todo' : 'doing', state.board.filePath)
+    }
   } else if (key === 'p') {
     const item = actions.getFocusedItem()
     if (item && !item.checked && state.board?.filePath) {

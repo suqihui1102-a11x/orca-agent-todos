@@ -111,6 +111,11 @@ export function buildEditorForm(
       { class: `pri-pill${state.draft.section === 'todo' ? ' active' : ''}`, type: 'button' },
       s.optTodo
     )
+    const doingPill = el(
+      'button',
+      { class: `pri-pill doing${state.draft.section === 'doing' ? ' active' : ''}`, type: 'button' },
+      s.optDoing
+    )
     const urgentPill = el(
       'button',
       { class: `pri-pill urgent${state.draft.section === 'urgent' ? ' active' : ''}`, type: 'button' },
@@ -119,11 +124,13 @@ export function buildEditorForm(
     const setPri = (sec: TodoSection) => {
       state.draft.section = sec
       todoPill.classList.toggle('active', sec === 'todo')
+      doingPill.classList.toggle('active', sec === 'doing')
       urgentPill.classList.toggle('active', sec === 'urgent')
     }
     todoPill.addEventListener('click', () => setPri('todo'))
+    doingPill.addEventListener('click', () => setPri('doing'))
     urgentPill.addEventListener('click', () => setPri('urgent'))
-    priGroup.append(todoPill, urgentPill)
+    priGroup.append(todoPill, doingPill, urgentPill)
 
     const toggleDetailsBtn = el(
       'button',
@@ -142,6 +149,7 @@ export function buildEditorForm(
       const secSelect = el('select', { class: 'select field-half' })
       for (const [val, label] of [
         ['urgent', s.optUrgent],
+        ['doing', s.optDoing],
         ['todo', s.optTodo],
         ['done', s.optDone]
       ] as const) {

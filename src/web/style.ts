@@ -17,6 +17,10 @@ export const STYLES = `
   --urgent-bg: rgba(248, 113, 113, 0.12);
   --urgent-border: rgba(248, 113, 113, 0.30);
 
+  --doing: #38bdf8;
+  --doing-bg: rgba(56, 189, 248, 0.13);
+  --doing-border: rgba(56, 189, 248, 0.32);
+
   --todo: #fbbf24;
   --todo-bg: rgba(251, 191, 36, 0.12);
   --todo-border: rgba(251, 191, 36, 0.28);
@@ -59,6 +63,10 @@ export const STYLES = `
   --urgent: #dc2626;
   --urgent-bg: rgba(220, 38, 38, 0.08);
   --urgent-border: rgba(220, 38, 38, 0.24);
+
+  --doing: #0284c7;
+  --doing-bg: rgba(2, 132, 199, 0.09);
+  --doing-border: rgba(2, 132, 199, 0.25);
 
   --todo: #d97706;
   --todo-bg: rgba(217, 119, 6, 0.09);
@@ -283,8 +291,8 @@ button {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 3px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
   margin-top: 8px;
   padding: 2.5px;
   background: var(--muted);
@@ -326,6 +334,11 @@ button {
 .tab.urgent-tab .tab-count {
   background: var(--urgent-bg);
   color: var(--urgent);
+  font-weight: 650;
+}
+.tab.doing-tab .tab-count {
+  background: var(--doing-bg);
+  color: var(--doing);
   font-weight: 650;
 }
 
@@ -558,6 +571,10 @@ button {
   background: var(--urgent-bg);
   color: var(--urgent);
 }
+.pri-pill.doing.active {
+  background: var(--doing-bg);
+  color: var(--doing);
+}
 
 .field-label {
   font-size: 11px;
@@ -655,6 +672,7 @@ button {
   flex: none;
 }
 .sec-dot.urgent { background: var(--urgent); }
+.sec-dot.doing { background: var(--doing); }
 .sec-dot.todo { background: var(--todo); }
 .sec-dot.done { background: var(--done); }
 
@@ -702,6 +720,9 @@ button {
 .card-row.is-expanded.urgent {
   border-color: var(--urgent-border);
 }
+.card-row.is-expanded.doing {
+  border-color: var(--doing-border);
+}
 .card-row.is-expanded + .card-row::before {
   display: none;
 }
@@ -733,8 +754,14 @@ button {
   border-color: var(--urgent);
   background: color-mix(in srgb, var(--urgent-bg) 65%, transparent);
 }
+.chk.doing-ring {
+  border-color: var(--doing);
+  border-style: dashed;
+  background: color-mix(in srgb, var(--doing-bg) 65%, transparent);
+}
 .chk:hover { border-color: var(--accent); background: var(--accent-bg); }
 .chk.urgent-ring:hover { border-color: var(--urgent); background: var(--urgent-bg); }
+.chk.doing-ring:hover { border-color: var(--doing); background: var(--doing-bg); }
 .chk.checked {
   background: var(--done);
   border-color: var(--done);
@@ -1142,6 +1169,11 @@ button {
   font-size: 10.5px;
   color: var(--muted-fg);
 }
+.dispatch-auto-doing {
+  font-size: 11px;
+  color: var(--fg);
+  padding: 1px 0;
+}
 
 /* ── Superhuman Focus Triage Mode ── */
 .triage-wrap {
@@ -1188,6 +1220,7 @@ button {
   border-radius: 999px;
 }
 .pri-badge.urgent { background: var(--urgent-bg); color: var(--urgent); }
+.pri-badge.doing { background: var(--doing-bg); color: var(--doing); }
 .pri-badge.todo { background: var(--todo-bg); color: var(--todo); }
 .triage-title {
   margin: 2px 0 0;
@@ -1380,5 +1413,7 @@ button {
   .topbar { padding: 9px 10px 8px; }
   .btn, .btn-triage { padding: 0 7px; font-size: 11px; }
   .sync-meta { max-width: 124px; }
+  .tab { font-size: 11px; gap: 2.5px; padding: 0 2px; }
+  .tab-count { padding: 0 4px; font-size: 10px; }
 }
 `

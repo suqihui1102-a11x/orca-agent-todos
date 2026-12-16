@@ -1,9 +1,10 @@
 import type { Strings } from '../i18n'
+import type { TodoSection } from '../protocol'
 import { el } from './dom'
 import type { AppState } from './state'
 
 export interface ToastHandlers {
-  onUndo: (undo: { id: string; rev: string; filePath?: string; checked: boolean; restoreSection?: 'urgent' | 'todo' | 'done' }) => void
+  onUndo: (undo: { id: string; rev: string; filePath?: string; checked: boolean; restoreSection?: TodoSection }) => void
 }
 
 export function renderToastView(mount: HTMLElement, state: AppState, s: Strings, handlers: ToastHandlers): void {
