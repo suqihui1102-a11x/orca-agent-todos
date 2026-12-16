@@ -1655,3 +1655,106 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+for (const language of ['zh-CN', 'en']) {
+  test(`v0.5.1 (${language}): item and batch handoffs forbid plugin replies, needs-you stays separate from TODO completion`, async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-handoff-')))
+    const file = join(dir, 'TODO.md')
+    const zh = language === 'zh-CN'
+    const calls: string[][] = []
+    const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language, defaultBot: 'planner' } })
+    const ctrl = createTodoController(host, async (args) => {
+      if (args[0] === 'bot') return { ok: true, code: 0, stdout: '{"result":{"bots":[{"name":"reviewer"}]}}', stderr: '' }
+      calls.push(args)
+      // 构造额外的状态字段，验证发送回执不会被当作台账更新事件。
+      return { ok: true, code: 0, stdout: '{"status":"needs-you","comment":"Approve?"}', stderr: '' }
+    })
+    try {
+      const original = '## 🟡 Todo\n\n- [ ] **Review copy**: Compare headings\n  - 📝 Note: Keep links\n'
+      writeFileSync(file, original)
+      const [item] = (await ctrl.handleLoad()).items
+      const targetBot = 'reviewer'
+      const source = zh ? '`plugin:agent-todos` 是侧栏插件而非终端' : '`plugin:agent-todos` is a sidebar plugin, not a terminal'
+      const forbidden = zh ? '请勿调用 `orca orchestration reply`' : 'do NOT call `orca orchestration reply`'
+      const direct = zh ? '直接在本对话回复结论' : 'reply directly in this chat'
+      const request = { targetBot, expectedFilePath: file, itemId: item.id, expectedItemRev: item.rev, instruction: 'List changes' }
+
+      // 同一项重复核查、缺省意图和显式意图都必须携带完整的回复指引。
+      for (const intent of [undefined, 'check', 'check', 'draft', 'custom', 'delegate'] as const) {
+        const move = intent === 'delegate'
+        const res = await ctrl.notifyAgent({ ...request, intent, moveToDoing: move, appendDelegationNote: move })
+        assert.equal(res.ok, true)
+        assert.equal(calls.length, 1)
+        const args = calls.shift()!
+        const body = args[args.indexOf('--body') + 1]
+        assert.deepEqual(args, [
+          'orchestration', 'send', '--to', 'bot:reviewer', '--chat', 'new', '--type', 'handoff', '--from', 'plugin:agent-todos',
+          '--subject', zh ? '待办跟进：Review copy' : 'Todo follow-up: Review copy', '--body', body, '--full', '--json'
+        ])
+        for (const part of ['Review copy', 'Compare headings', 'Keep links', 'List changes', file, source, forbidden, direct, 'Bot Item', '`needs-you`']) {
+          assert.ok(body.includes(part), `${intent ?? 'default'}: missing ${part}`)
+        }
+        if (!move) assert.equal(readFileSync(file, 'utf8'), original)
+      }
+
+      const [doing] = (await ctrl.handleLoad({ force: true })).items
+      assert.equal(doing.section, 'doing')
+      assert.equal(doing.checked, false)
+      assert.ok((zh ? /^Keep links\n\d\d:\d\d 已派 reviewer 跟进$/ : /^Keep links\n\d\d:\d\d Dispatched to reviewer$/).test(doing.note))
+
+      const sync = await ctrl.notifyAgent({ targetBot, expectedFilePath: file, instruction: '', clearPendingChanges: true })
+      assert.equal(sync.ok, true)
+      assert.equal(calls.length, 1)
+      const [batch] = calls
+      const summary = batch[batch.indexOf('--body') + 1]
+      assert.equal(batch[batch.indexOf('--from') + 1], 'plugin:agent-todos')
+      assert.ok(summary.includes('Review copy') && summary.includes(source) && summary.includes(forbidden))
+
+      await ctrl.handleToggle({ expectedFilePath: file, id: doing.id, expectedRev: doing.rev, checked: true })
+      const [done] = parseTodoMarkdown(readFileSync(file, 'utf8')).items
+      assert.equal(done.section, 'done')
+      assert.equal(done.checked, true)
+      assert.equal(done.note, doing.note)
+    } finally {
+      ctrl.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+}
+
+test('v0.5.1: dispatch with no note preserves concurrent completion and rejects a stale resend', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-completion-')))
+  const file = join(dir, 'TODO.md')
+  const completed = '## 🟢 Completed\n\n- [x] **Review copy**\n  - 📝 Note: Approved\n'
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' } })
+  const bodies: string[] = []
+  const ctrl = createTodoController(host, async (args) => {
+    if (args[0] === 'orchestration') {
+      bodies.push(args[args.indexOf('--body') + 1])
+      // 模拟发送已开始、自动移入进行中之前，外部刚刚完成了同一项。
+      writeFileSync(file, completed)
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  })
+  try {
+    writeFileSync(file, '## 🟡 Todo\n\n- [ ] **Review copy**\n')
+    const [item] = (await ctrl.handleLoad()).items
+    const request = {
+      targetBot: 'reviewer', expectedFilePath: file, itemId: item.id, expectedItemRev: item.rev,
+      intent: 'delegate' as const, instruction: 'Check copy', moveToDoing: true, appendDelegationNote: true
+    }
+    const res = await ctrl.notifyAgent(request)
+    assert.equal(res.ok, true)
+    assert.ok(res.board?.conflict)
+    assert.equal(res.board?.items[0].section, 'done')
+    assert.equal(res.board?.items[0].note, 'Approved')
+    assert.equal(readFileSync(file, 'utf8'), completed)
+    assert.equal((await ctrl.notifyAgent(request)).ok, false)
+    assert.equal(bodies.length, 1)
+    assert.ok(!bodies[0].includes('Owner Note'))
+    assert.ok(bodies[0].includes('do NOT call `orca orchestration reply`'))
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
