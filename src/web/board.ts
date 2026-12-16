@@ -1,6 +1,6 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import type { TodoItem, TodoSection } from '../protocol'
-import { buildCard, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
+import { buildCard, buildDispatchDrawer, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
 import { el, ICONS, svgIcon } from './dom'
 import { buildEditorForm } from './editor'
 import { computeFilteredBoard, deriveBoardView, parseQuickCapture, selectFilteredSections } from './selectors'
@@ -294,7 +294,57 @@ export function createBoardController(
     renderDock(s)
   }
 
+  /** 原位替换当前打开的派发抽屉（切换接收人/意图/发送状态零整板重建，彻底杜绝滚动条弹回顶部） */
+  function updateDispatchDrawer(s: Strings): void {
+    if (!state.dispatchId || !state.board) {
+      render(s)
+      return
+    }
+    const item = state.board.items.find((i) => i.id === state.dispatchId)
+    const hostCard = state.triageMode
+      ? mount.querySelector<HTMLElement>('.triage-card')
+      : Array.from(mount.querySelectorAll<HTMLElement>('.card-row[data-item-id]')).find(
+          (node) => node.dataset.itemId === state.dispatchId
+        )
+    const existingDrawer = hostCard?.querySelector<HTMLElement>('.drawer')
+    if (!item || !existingDrawer) {
+      render(s)
+      return
+    }
+    const view = deriveBoardView(state.board)
+    const nextDrawer = buildDispatchDrawer(item, state, view.verifiedBots, s, handlers.card)
+    existingDrawer.replaceWith(nextDrawer)
+  }
+
   function render(s: Strings): void {
+    // 捕获重绘前的滚动位置并临时锁定容器最小高度：防止复用卡片从 live DOM 挪入 DocumentFragment 瞬间导致文档高度塌缩、视口被浏览器强行弹回顶部
+    const savedScrolls: { el: Element; top: number }[] = []
+    if (typeof document !== 'undefined') {
+      const rootScroll = document.scrollingElement || document.documentElement
+      if (rootScroll && rootScroll.scrollTop > 0) {
+        savedScrolls.push({ el: rootScroll, top: rootScroll.scrollTop })
+      }
+      let parent = mount.parentElement
+      while (parent && parent !== rootScroll) {
+        if (parent.scrollTop > 0) savedScrolls.push({ el: parent, top: parent.scrollTop })
+        parent = parent.parentElement
+      }
+    }
+    const prevMountHeight = mount.offsetHeight
+    if (prevMountHeight > 0) {
+      mount.style.minHeight = `${prevMountHeight}px`
+    }
+
+    const commitMount = (nodes: DocumentFragment) => {
+      mount.replaceChildren(nodes)
+      mount.style.minHeight = ''
+      for (const entry of savedScrolls) {
+        if (entry.el.scrollTop !== entry.top) {
+          entry.el.scrollTop = entry.top
+        }
+      }
+    }
+
     const frag = document.createDocumentFragment()
     const board = state.board
     const boundFilePath = board?.filePath || ''
@@ -310,6 +360,7 @@ export function createBoardController(
     const defBot = board?.effectiveDefaultBot || ''
     lastTriageItems = [...view.urgent, ...view.todo]
 
+    try {
     if (board?.error) {
       frag.append(el('div', { class: 'error-banner' }, board.error))
     }
@@ -344,7 +395,7 @@ export function createBoardController(
       lastVisibleItems = []
       lastRenderedItems = []
       frag.append(buildSettingsDrawer(state, view.verifiedBots, s, handlers.settings))
-      mount.replaceChildren(frag)
+      commitMount(frag)
       renderDock(s)
       return
     }
@@ -360,7 +411,7 @@ export function createBoardController(
           onSkipTriage: handlers.onSkipTriage
         })
       )
-      mount.replaceChildren(frag)
+      commitMount(frag)
       renderDock(s)
       return
     }
@@ -562,9 +613,21 @@ export function createBoardController(
     }
 
     frag.append(content)
-    mount.replaceChildren(frag)
+    commitMount(frag)
     renderDock(s)
+    } finally {
+      mount.style.minHeight = ''
+    }
   }
 
-  return { render, updateActiveAndDock, getVisibleItems, getRenderedItems, hasMoreItems, getTriageItems, clearCache }
+  return {
+    render,
+    updateActiveAndDock,
+    updateDispatchDrawer,
+    getVisibleItems,
+    getRenderedItems,
+    hasMoreItems,
+    getTriageItems,
+    clearCache
+  }
 }

@@ -86,6 +86,7 @@ export const STYLES = `
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 html, body {
   margin: 0;

@@ -49,6 +49,7 @@ const actions = createPanelActions(state, {
   },
   syncQuickCapture: () => quickCapture.sync(),
   renderBoard,
+  updateDispatchDrawer: () => boardCtrl.updateDispatchDrawer(actions.t()),
   updateActiveAndDock: (scrollIntoView) => boardCtrl.updateActiveAndDock(actions.t(), scrollIntoView),
   getVisibleItems: () => boardCtrl.getRenderedItems(),
   hasMoreVisibleItems: () => boardCtrl.hasMoreItems(),

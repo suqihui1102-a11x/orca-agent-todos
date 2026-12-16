@@ -77,6 +77,8 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
   }
 
   let syncQuickCount = 0
+  let renderBoardCount = 0
+  let updateDrawerCount = 0
   const state = createInitialState()
   const ui = {
     renderTopbar: () => undefined,
@@ -85,7 +87,12 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     syncQuickCapture: () => {
       syncQuickCount++
     },
-    renderBoard: () => undefined,
+    renderBoard: () => {
+      renderBoardCount++
+    },
+    updateDispatchDrawer: () => {
+      updateDrawerCount++
+    },
     updateActiveAndDock: () => undefined,
     getVisibleItems: () => state.board?.items ?? [],
     hasMoreVisibleItems: () => false,
@@ -160,6 +167,14 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     )
     assert.equal(state.dispatchTarget, 'secretary')
     assert.equal(state.dispatchText, 'My manual instruction')
+
+    // 4b. 切换接收人与派发意图必须走原位抽屉更新，绝不触发整板 renderBoard() 引起滚动条弹回顶部
+    const rendersBeforeSwitch = renderBoardCount
+    const drawersBeforeSwitch = updateDrawerCount
+    actions.setDispatchIntent('check')
+    actions.setDispatchTarget('xiaoer')
+    assert.equal(renderBoardCount, rendersBeforeSwitch)
+    assert.equal(updateDrawerCount, drawersBeforeSwitch + 2)
 
     // 5. 发送中途关闭抽屉后，在途请求结束必须正常释放 state.dispatching 锁
     const sendPromise = actions.sendDispatch(state.board!.items[0].id)

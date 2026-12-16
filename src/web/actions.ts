@@ -16,6 +16,7 @@ export interface RenderCallbacks {
   invalidateTopbarLocale: () => void
   syncQuickCapture: () => void
   renderBoard: () => void
+  updateDispatchDrawer: () => void
   updateActiveAndDock: (scrollIntoView?: boolean) => void
   getVisibleItems: () => TodoItem[]
   hasMoreVisibleItems: () => boolean
@@ -279,7 +280,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
             state.dispatchText = computePresetText(item, resolved, nextIntent, t())
           }
         }
-        ui.renderBoard()
+        ui.updateDispatchDrawer()
         return
       }
     }
@@ -490,7 +491,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       // 手工修改过则保留原文并显式提醒用户复核
       state.dispatchTargetChangedNotice = true
     }
-    ui.renderBoard()
+    ui.updateDispatchDrawer()
   }
 
   function setDispatchIntent(intent: DispatchIntent): void {
@@ -502,7 +503,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (item) {
       state.dispatchText = computePresetText(item, state.dispatchTarget, intent, s)
     }
-    ui.renderBoard()
+    ui.updateDispatchDrawer()
   }
 
   function setDispatchCustomInput(text: string): void {
@@ -911,7 +912,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
     activeDispatchRequests++
     state.dispatching = true
-    ui.renderBoard()
+    ui.updateDispatchDrawer()
     try {
       const res = await orca.plugin.request('todos.notifyAgent', {
         targetBot,
