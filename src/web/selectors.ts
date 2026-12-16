@@ -1,18 +1,22 @@
 import type { TodoBoard, TodoItem, TodoSection } from '../protocol'
-import type { FilterTab } from './state'
+import type { FilterTab, SemanticChip } from './state'
 
 export interface DerivedBoardView {
   urgent: TodoItem[]
   todo: TodoItem[]
   done: TodoItem[]
   counts: Record<FilterTab, number>
+  /** 仅包含真正从本地 Orca 发现到的已验证 Bot */
   verifiedBots: string[]
+  /** 筛选下拉可选 Bot（含任务中出现过的建议 Bot 与默认配置值） */
   filterBots: string[]
 }
 
 const boardViewCache = new WeakMap<TodoBoard, DerivedBoardView>()
 const searchTextCache = new Map<string, string>()
-const MAX_SEARCH_CACHE = 4_000
+const MAX_SEARCH_CACHE_ENTRIES = 2_500
+const MAX_SEARCH_CACHE_CHARS = 1_500_000
+let searchCacheChars = 0
 
 const EMPTY_VIEW: DerivedBoardView = {
   urgent: [],
@@ -22,6 +26,8 @@ const EMPTY_VIEW: DerivedBoardView = {
   verifiedBots: [],
   filterBots: []
 }
+
+const PROMISED_RE = /(已承诺|承诺|催排期|催办|早会前|今晚|晚间|待兑现|promised|follow[\s-]?up|deadline)/i
 
 /** 单趟扫描对当前 Board 快照完成分区归类、计数与 Bot 名单提取，并按引用缓存 */
 export function deriveBoardView(board: TodoBoard | null): DerivedBoardView {
@@ -33,11 +39,10 @@ export function deriveBoardView(board: TodoBoard | null): DerivedBoardView {
   const todo: TodoItem[] = []
   const done: TodoItem[] = []
 
+  // verifiedBots 严格只含实际在 Orca 发现到的本地 Bot，不把未验证的手工配置值伪装为已验证
   const verifiedBots = [...board.availableBots]
-  if (board.config.defaultBot && !verifiedBots.includes(board.config.defaultBot)) {
-    verifiedBots.unshift(board.config.defaultBot)
-  }
   const filterSet = new Set<string>(verifiedBots)
+  if (board.config.defaultBot) filterSet.add(board.config.defaultBot)
 
   for (const item of board.items) {
     if (item.checked || item.section === 'done') done.push(item)
@@ -63,18 +68,24 @@ export function deriveBoardView(board: TodoBoard | null): DerivedBoardView {
   return view
 }
 
-/** 按 `id:rev` 缓存小写检索文本，避免高频搜索输入反复拼接字符串 */
+/** 按 `id:rev` 缓存小写检索文本（按条目数与字符总量双重有界），避免高频搜索拼接与内存膨胀 */
 export function getSearchHaystack(item: TodoItem): string {
   const key = `${item.id}:${item.rev}`
   const cached = searchTextCache.get(key)
   if (cached !== undefined) return cached
 
-  if (searchTextCache.size >= MAX_SEARCH_CACHE) {
+  const value = `${item.title} ${item.source} ${item.detail} ${item.note} ${item.suggestedBot} ${item.timestamp}`.toLowerCase()
+  if (searchTextCache.size >= MAX_SEARCH_CACHE_ENTRIES || searchCacheChars + value.length > MAX_SEARCH_CACHE_CHARS) {
     searchTextCache.clear()
+    searchCacheChars = 0
   }
-  const value = `${item.title} ${item.source} ${item.detail} ${item.note} ${item.suggestedBot}`.toLowerCase()
   searchTextCache.set(key, value)
+  searchCacheChars += value.length
   return value
+}
+
+export function isPromisedOrChased(item: TodoItem): boolean {
+  return PROMISED_RE.test(`${item.timestamp} ${item.title} ${item.detail}`)
 }
 
 export function matchesFilters(item: TodoItem, queryLower: string, botFilter: string): boolean {
@@ -82,6 +93,49 @@ export function matchesFilters(item: TodoItem, queryLower: string, botFilter: st
   if (botFilter !== 'all' && botFilter !== 'none' && item.suggestedBot !== botFilter) return false
   if (!queryLower) return true
   return getSearchHaystack(item).includes(queryLower)
+}
+
+export interface FilteredBoardSnapshot {
+  urgent: TodoItem[]
+  todo: TodoItem[]
+  done: TodoItem[]
+  counts: Record<FilterTab, number>
+  promisedCount: number
+  promisedCounts: { open: number; urgent: number; todo: number }
+}
+
+/** 单次过滤同时产出各分区结果与四个 Tab 的实时命中数（解决搜 mindai 顶栏不联动痛点） */
+export function computeFilteredBoard(view: DerivedBoardView, search: string, botFilter: string): FilteredBoardSnapshot {
+  const q = search.trim().toLowerCase()
+  const active = Boolean(q || botFilter !== 'all')
+  const filter = (list: TodoItem[]) => (active ? list.filter((it) => matchesFilters(it, q, botFilter)) : list)
+
+  const urgent = filter(view.urgent)
+  const todo = filter(view.todo)
+  const done = filter(view.done)
+  let promisedUrgent = 0
+  let promisedTodo = 0
+  for (const it of urgent) if (isPromisedOrChased(it)) promisedUrgent++
+  for (const it of todo) if (isPromisedOrChased(it)) promisedTodo++
+  const promisedCount = promisedUrgent + promisedTodo
+
+  return {
+    urgent,
+    todo,
+    done,
+    counts: {
+      open: urgent.length + todo.length,
+      urgent: urgent.length,
+      todo: todo.length,
+      done: done.length
+    },
+    promisedCount,
+    promisedCounts: {
+      open: promisedCount,
+      urgent: promisedUrgent,
+      todo: promisedTodo
+    }
+  }
 }
 
 export interface VisibleSectionSlice {
@@ -93,18 +147,72 @@ export function selectFilteredSections(
   view: DerivedBoardView,
   tab: FilterTab,
   search: string,
-  botFilter: string
+  botFilter: string,
+  semanticChip: SemanticChip = 'all'
 ): VisibleSectionSlice[] {
-  const q = search.trim().toLowerCase()
-  const filter = (list: TodoItem[]) => (q || botFilter !== 'all' ? list.filter((it) => matchesFilters(it, q, botFilter)) : list)
+  const filtered = computeFilteredBoard(view, search, botFilter)
+  const applyChip = (list: TodoItem[]) =>
+    semanticChip === 'promised' && tab !== 'done' ? list.filter(isPromisedOrChased) : list
 
   if (tab === 'open') {
     return [
-      { key: 'urgent', items: filter(view.urgent) },
-      { key: 'todo', items: filter(view.todo) }
+      { key: 'urgent', items: applyChip(filtered.urgent) },
+      { key: 'todo', items: applyChip(filtered.todo) }
     ]
   }
-  if (tab === 'urgent') return [{ key: 'urgent', items: filter(view.urgent) }]
-  if (tab === 'todo') return [{ key: 'todo', items: filter(view.todo) }]
-  return [{ key: 'done', items: filter(view.done) }]
+  if (tab === 'urgent') return [{ key: 'urgent', items: applyChip(filtered.urgent) }]
+  if (tab === 'todo') return [{ key: 'todo', items: applyChip(filtered.todo) }]
+  return [{ key: 'done', items: filtered.done }]
+}
+
+/** 解析时间戳里混入的业务状态标签（如 `12-15 18:13 / 18:50 已承诺` -> `{ time: '18:50', statusTag: '已承诺' }`），不篡改原 Markdown */
+export function splitTimestampAndStatus(raw: string): { time: string; statusTag: string } {
+  const clean = (raw || '').trim()
+  if (!clean) return { time: '', statusTag: '' }
+  const statusMatch = clean.match(/\s+(已承诺|催排期|追加|已开完|会议|待确认|阻塞|逾期|P0|P1|MR)$/i)
+  let statusTag = ''
+  let rest = clean
+  if (statusMatch && statusMatch.index !== undefined) {
+    statusTag = statusMatch[1].trim()
+    rest = clean.slice(0, statusMatch.index).trim()
+  }
+  // 多个时间点取最新一个展示更紧凑（完整时间保留在 title tooltip）
+  const segments = rest.split(/\s*\/\s*/).filter(Boolean)
+  const latest = segments[segments.length - 1] ?? rest
+  const shortTime = latest.replace(/^\d{2}-\d{2}\s+/, '')
+  return { time: shortTime || latest, statusTag }
+}
+
+/** Linear / Todoist 自然语法速记解析：支持 `!紧急` / 开头 `!` 与 `@botName` */
+export function parseQuickCapture(raw: string, knownBots: string[]): { title: string; urgent: boolean; suggestedBot: string } {
+  let text = (raw || '').trim()
+  let urgent = false
+  let suggestedBot = ''
+
+  if (/^[!！]/.test(text) || /(?:^|\s)[!！](?:紧急|urgent)?(?=\s|$)/i.test(text)) {
+    urgent = true
+    text = text
+      .replace(/(?:^|\s)[!！](?:紧急|urgent)(?=\s|$)/gi, ' ')
+      .replace(/^[!！]\s*/, '')
+      .replace(/(?:^|\s)[!！](?=\s|$)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  if (knownBots.length > 0) {
+    const lowerMap = new Map(knownBots.map((b) => [b.toLowerCase(), b]))
+    text = text
+      .replace(/(?:^|\s)@([a-zA-Z0-9._\u4e00-\u9fff-]+)/g, (full, name: string) => {
+        const hit = lowerMap.get(name.toLowerCase())
+        if (hit && !suggestedBot) {
+          suggestedBot = hit
+          return ' '
+        }
+        return full
+      })
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  return { title: text, urgent, suggestedBot }
 }

@@ -23,6 +23,15 @@ export type LegacyPendingRecord = {
 export function createPendingStore(orca: OrcaWorkerApi) {
   // 按台账追踪正在 CLI 发送中的变更 ID，防止多面板/并发请求重复派发同一批编辑
   const inFlightByLedger = new Map<string, Set<string>>()
+  // 内存缓存：空闲 5s 轮询无需反复调用 storage.get()，由写入或 storage.onDidChange 精确失效
+  const pendingCache = new Map<string, PendingChange[]>()
+  let legacyCache: LegacyPendingRecord[] | null = null
+
+  function invalidateCache(ledgerPath?: string): void {
+    if (ledgerPath) pendingCache.delete(pendingStorageKey(ledgerPath))
+    else pendingCache.clear()
+    legacyCache = null
+  }
 
   function getInFlightSet(ledgerPath: string): Set<string> {
     let set = inFlightByLedger.get(ledgerPath)
@@ -51,13 +60,21 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     return items.filter((c) => !set.has(c.id))
   }
 
-  async function read(ledgerPath: string): Promise<{ ok: boolean; items: PendingChange[]; error?: string }> {
+  async function read(
+    ledgerPath: string,
+    options: { useCache?: boolean } = {}
+  ): Promise<{ ok: boolean; items: PendingChange[]; error?: string }> {
     const key = pendingStorageKey(ledgerPath)
+    if (options.useCache && pendingCache.has(key)) {
+      return { ok: true, items: pendingCache.get(key)!.map((c) => ({ ...c })) }
+    }
     try {
       const raw = await orca.storage.get(key)
-      if (raw == null || !Array.isArray(raw)) return { ok: true, items: [] }
-      return { ok: true, items: raw.filter(isPendingChangeRecord) }
+      const items = raw == null || !Array.isArray(raw) ? [] : raw.filter(isPendingChangeRecord)
+      pendingCache.set(key, items.map((c) => ({ ...c })))
+      return { ok: true, items }
     } catch (e) {
+      pendingCache.delete(key)
       return { ok: false, items: [], error: e instanceof Error ? e.message : String(e) }
     }
   }
@@ -67,13 +84,18 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     try {
       const payload = changes.slice(-MAX_PENDING_CHANGES).map((c) => ({ id: c.id, at: c.at, summary: c.summary }))
       await orca.storage.set(key, payload)
+      pendingCache.set(key, payload.map((c) => ({ ...c })))
       return { ok: true }
     } catch (e) {
+      pendingCache.delete(key)
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
   }
 
-  async function append(ledgerPath: string, summary: string): Promise<{ items: PendingChange[]; storageError?: string }> {
+  async function append(
+    ledgerPath: string,
+    summary: string
+  ): Promise<{ items: PendingChange[]; addedId?: string; storageError?: string }> {
     const prev = await read(ledgerPath)
     if (!prev.ok) {
       // 读取失败绝不用空数组覆盖已有存储
@@ -89,7 +111,7 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     if (!saved.ok) {
       return { items: prev.items, storageError: `Pending queue write failed: ${saved.error}` }
     }
-    return { items: next }
+    return { items: next, addedId: nextItem.id }
   }
 
   async function ackSentIds(ledgerPath: string, sentIds: string[]): Promise<{ storageError?: string }> {
@@ -107,10 +129,16 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     return {}
   }
 
-  async function readLegacy(): Promise<LegacyPendingRecord[]> {
+  async function readLegacy(options: { useCache?: boolean } = {}): Promise<LegacyPendingRecord[]> {
+    if (options.useCache && legacyCache !== null) {
+      return legacyCache.map((x) => ({ ...x }))
+    }
     try {
       const raw = await orca.storage.get('pendingChanges')
-      if (!Array.isArray(raw)) return []
+      if (!Array.isArray(raw)) {
+        legacyCache = []
+        return []
+      }
       const out: LegacyPendingRecord[] = []
       for (const x of raw) {
         if (!x || typeof x !== 'object' || Array.isArray(x)) continue
@@ -119,20 +147,22 @@ export function createPendingStore(orca: OrcaWorkerApi) {
           out.push({ at: r.at, summary: r.summary })
         }
       }
+      legacyCache = out.map((x) => ({ ...x }))
       return out
     } catch {
+      legacyCache = null
       return []
     }
   }
 
   async function writeLegacy(items: LegacyPendingRecord[]): Promise<{ ok: boolean; error?: string }> {
     try {
-      await orca.storage.set(
-        'pendingChanges',
-        items.map((x) => ({ at: x.at, summary: x.summary }))
-      )
+      const clean = items.map((x) => ({ at: x.at, summary: x.summary }))
+      await orca.storage.set('pendingChanges', clean)
+      legacyCache = clean.map((x) => ({ ...x }))
       return { ok: true }
     } catch (e) {
+      legacyCache = null
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
   }
@@ -193,6 +223,7 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     adoptLegacy,
     markInFlight,
     releaseInFlight,
-    filterNotInFlight
+    filterNotInFlight,
+    invalidateCache
   }
 }

@@ -314,3 +314,61 @@ test('preserves unmodified raw lines & custom sub-bullets, round-trips special c
   assert.equal(pLong.items[0].detail.split('\n').length, 2001)
   assert.ok(tLong < 80, `2,000-line detail quadratic regression: ${tLong.toFixed(1)}ms`)
 })
+
+test('v0.4.0: separates attachmentLinks from inline links, protects detail arrows, and stays linear on 40k alternating brackets', () => {
+  const doc = `# Ledger
+
+## 🟡 Todo
+
+- [ ] **Review PRs**: Check [#675](https://code.example.com/mr/675) and [#141](https://code.example.com/mr/141) → [Board](https://board.example.com/1)
+- [ ] **Inline only**: See [Doc A](https://doc.example.com/a)
+`
+  const parsed = parseTodoMarkdown(doc, 'en')
+  assert.equal(parsed.items[0].attachmentLinks?.length, 1)
+  assert.equal(parsed.items[0].attachmentLinks?.[0].url, 'https://board.example.com/1')
+  assert.equal(parsed.items[0].links.length, 3)
+
+  // 正文内联链接不进入 attachmentLinks；编辑正文把 Doc A 换成 Doc B 时，绝不残留旧 Doc A 尾链
+  assert.deepEqual(parsed.items[1].attachmentLinks, [])
+  assert.equal(parsed.items[1].links.length, 1)
+  const edited = parsed.items.map((it, idx) =>
+    idx === 1 ? { ...it, detail: 'See [Doc B](https://doc.example.com/b)' } : it
+  )
+  const written = serializeTodoMarkdown(edited, '2026-12-16 10:00 (+08:00)', 'en', parsed)
+  assert.ok(!written.includes('https://doc.example.com/a'))
+  assert.ok(written.includes('https://doc.example.com/b'))
+
+  // 正文末尾本身包含 `→ [link](url)` 且无独立附件时，往返解析必须保持 detail 完整
+  const arrowDetailDoc = serializeTodoMarkdown(
+    [
+      {
+        id: 'arrow_1',
+        rev: '',
+        section: 'todo',
+        checked: false,
+        timestamp: '',
+        title: 'Arrow task',
+        source: '',
+        detail: 'Route A → [Hop](https://hop.example.com/1)',
+        suggestedBot: '',
+        links: [],
+        attachmentLinks: [],
+        note: ''
+      }
+    ],
+    '2026-12-16 10:00 (+08:00)',
+    'en'
+  )
+  const reparsedArrow = parseTodoMarkdown(arrowDetailDoc, 'en')
+  assert.equal(reparsedArrow.items[0].detail, 'Route A → [Hop](https://hop.example.com/1)')
+  assert.deepEqual(reparsedArrow.items[0].attachmentLinks, [])
+
+  // 40,000 个 `[x` 交替输入（曾触发前瞻 O(n^2)）必须严格单趟线性完成
+  const alternating = '[x'.repeat(40_000) + ' [ok](https://example.com/ok)'
+  const t0 = performance.now()
+  const scanned = scanMarkdownLinks(alternating)
+  const elapsed = performance.now() - t0
+  assert.equal(scanned.length, 1)
+  assert.equal(scanned[0].url, 'https://example.com/ok')
+  assert.ok(elapsed < 80, `40k alternating brackets took ${elapsed.toFixed(1)}ms`)
+})

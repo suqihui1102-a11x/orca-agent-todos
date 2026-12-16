@@ -1,4 +1,4 @@
-import type { LanguageMode, ResolvedLocale } from './protocol'
+import type { DispatchIntent, LanguageMode, ResolvedLocale } from './protocol'
 
 export function resolveLocale(setting: unknown, hostLocale?: string): ResolvedLocale {
   if (setting === 'en' || setting === 'zh-CN') return setting
@@ -23,6 +23,16 @@ export interface Strings {
   searchPlaceholder: string
   allBots: string
   unassignedBot: string
+  chipAll: (n: number) => string
+  chipUrgent: (n: number) => string
+  chipPromised: (n: number) => string
+  triageEnter: (n: number) => string
+  triageExit: string
+  triageSkip: string
+  triageInboxZeroTitle: string
+  triageInboxZeroSub: string
+  quickCapturePlaceholder: string
+  quickUrgentTag: string
   pendingTitle: (n: number) => string
   pendingLatest: (s: string) => string
   notifyBot: (bot: string) => string
@@ -40,8 +50,11 @@ export interface Strings {
   sourcePlaceholder: string
   detailPlaceholder: string
   notePlaceholder: string
+  inlineNotePlaceholder: string
   linkLabelPlaceholder: string
   linkUrlPlaceholder: string
+  addDetailsToggle: string
+  hideDetailsToggle: string
   notifyAfterCreate: (bot: string) => string
   shortcutHint: string
   addSubmit: string
@@ -51,18 +64,29 @@ export interface Strings {
   demoteTodo: string
   sendToAgent: string
   confirmDelete: string
+  deleteBtn: string
   deleteTip: string
+  moreActionsTip: string
   notePrefix: string
+  hasNoteTag: string
+  suggestBadge: (bot: string) => string
   sendTargetLabel: string
+  quickPickBot: (bot: string) => string
+  suggestedBotLabel: string
   presetCheck: string
   presetCheckText: string
   presetDelegate: (bot: string) => string
+  presetDirectFollowup: string
   presetDelegateText: (bot: string) => string
+  presetDirectFollowupText: string
   presetDraft: string
   presetDraftText: string
+  intentBoundary: (intent: DispatchIntent) => string
+  targetChangedHint: (bot: string) => string
   dispatchPlaceholder: string
   dispatchVia: (bot: string) => string
   collapse: string
+  expand: string
   sending: string
   sendBtn: (bot: string) => string
   emptyFilterTitle: string
@@ -70,14 +94,19 @@ export interface Strings {
   emptyDoneTitle: string
   emptyAllClearTitle: string
   emptyAllClearSub: string
+  jumpToDoneMatches: (n: number) => string
+  searchTruncatedScope: (shown: number, total: number) => string
   undo: string
   toastCompleted: (t: string) => string
   toastReopened: (t: string) => string
   toastSaved: string
+  toastNoteSaved: string
+  toastSavedNotifyFailed: (msg: string) => string
   toastDeleted: string
   toastUrgent: string
   toastTodo: string
   toastNeedTitle: string
+  toastInvalidUrl: string
   toastSynced: (bot: string) => string
   toastSettingsSaved: string
   settingsTitle: string
@@ -94,6 +123,7 @@ export interface Strings {
   moreBotsPlaceholder: string
   showMore: (rem: number) => string
   truncatedHint: (shown: number, total: number) => string
+  truncatedMetaHint: string
   conflictHint: string
   crossLedgerConflictHint: string
   openExternalBlocked: string
@@ -102,6 +132,7 @@ export interface Strings {
   legacyPendingHint: (n: number) => string
   legacyAdoptBtn: string
   legacyDismissBtn: string
+  dockHints: { expand: string; done: string; reopen: string; priority: string; idle: string }
   statusClear: string
   statusUrgentAndTodo: (u: number, t: number) => string
   statusUrgentOnly: (u: number) => string
@@ -110,194 +141,271 @@ export interface Strings {
 
 const ZH: Strings = {
   appTitle: '工作待办',
-  loading: '正在加载待办台账…',
+  loading: '正在加载待办…',
   newBtn: '新建',
-  refreshTip: '重新读取 TODO 文件',
-  openFileTip: '在编辑器中打开 Markdown 原文',
-  settingsTip: '配置 TODO 路径与默认 Bot',
-  tabOpen: '全部未结',
+  refreshTip: '刷新列表',
+  openFileTip: '打开 Markdown 源文件',
+  settingsTip: '设置路径与默认 Bot',
+  tabOpen: '未完成',
   tabUrgent: '紧急',
-  tabTodo: '待办',
+  tabTodo: '普通',
   tabDone: '已结项',
-  secUrgent: '需立即回复 / 拍板',
-  secTodo: '待办与建议委派',
-  secDone: '近期已结项 / 已忽略',
-  searchPlaceholder: '搜标题、来源、详情、备注…',
+  secUrgent: '紧急处理',
+  secTodo: '普通待办',
+  secDone: '已结项（含已忽略）',
+  searchPlaceholder: '搜标题、来源、详情、备注… (/)',
   allBots: '全部 Bot',
-  unassignedBot: '未指派',
-  pendingTitle: (n) => `你有 ${n} 条编辑已落盘 TODO.md`,
+  unassignedBot: '未指定',
+  chipAll: (n) => `全部 ${n}`,
+  chipUrgent: (n) => `仅紧急 ${n}`,
+  chipPromised: (n) => `已承诺 / 催办 ${n}`,
+  triageEnter: (n) => `专注清零 (${n})`,
+  triageExit: '退出专注',
+  triageSkip: '暂不动，下一条 →',
+  triageInboxZeroTitle: 'Inbox Zero · 全部清零',
+  triageInboxZeroSub: '当前所有未完成事项均已处理完毕，安心继续工作。',
+  quickCapturePlaceholder: '快速记一条… 支持 !紧急 和 @bot，回车保存',
+  quickUrgentTag: '紧急',
+  pendingTitle: (n) => `已保存 ${n} 项更改 · 尚未通知秘书`,
   pendingLatest: (s) => `最新：${s}`,
   notifyBot: (bot) => `通知 ${bot}`,
   syncing: '同步中…',
-  dismissPendingTip: '仅保留文件同步，暂不主动唤醒 Bot',
+  dismissPendingTip: '仅保持本地保存，暂不唤醒 Bot',
   createHeading: '新建待办',
-  editHeading: '编辑待办与备注',
+  editHeading: '编辑待办',
   cancel: '取消',
-  titlePlaceholder: '待办标题（必填）',
-  optUrgent: '🔴 需立即回复 / 拍板',
-  optTodo: '🟡 待办与建议委派',
-  optDone: '🟢 近期已结项',
-  botNone: '建议 Bot：不指定',
-  botSuggestPrefix: '建议交 ',
+  titlePlaceholder: '输入待办标题…（回车直接保存）',
+  optUrgent: '紧急处理',
+  optTodo: '普通待办',
+  optDone: '已结项',
+  botNone: '建议处理人：不指定',
+  botSuggestPrefix: '建议 ',
   sourcePlaceholder: '来源群 / 发起人（可选）',
-  detailPlaceholder: '详细说明 / 关键上下文（可选）',
-  notePlaceholder: '📝 备注（写入 Markdown，Agent 下轮巡视必读）',
+  detailPlaceholder: '关键上下文或说明（支持 **粗体** 和 `代码`）',
+  notePlaceholder: '我的备注（写入 TODO.md 供 Agent 参考）',
+  inlineNotePlaceholder: '原位写一句备注，回车保存给 Agent 看…',
   linkLabelPlaceholder: '链接名',
-  linkUrlPlaceholder: 'https://...（可选原消息或文档链接）',
-  notifyAfterCreate: (bot) => `保存后立即通知 ${bot}`,
-  shortcutHint: '⌘+Enter 快速保存',
-  addSubmit: '添加待办',
+  linkUrlPlaceholder: 'https://...（独立附件链接，非空时保存前校验）',
+  addDetailsToggle: '+ 添加详情',
+  hideDetailsToggle: '收起详情',
+  notifyAfterCreate: (bot) => `保存后通知 ${bot}`,
+  shortcutHint: '⌘+Enter 保存',
+  addSubmit: '保存',
   saveSubmit: '保存修改',
-  editBtn: '编辑/备注',
-  markUrgent: '↑ 标紧急',
-  demoteTodo: '↓ 降待办',
-  sendToAgent: '发给 Agent',
+  editBtn: '编辑',
+  markUrgent: '标为紧急',
+  demoteTodo: '取消紧急',
+  sendToAgent: '交给 Agent',
   confirmDelete: '确认删除',
+  deleteBtn: '删除',
   deleteTip: '删除这条待办',
-  notePrefix: '📝 备注：',
-  sendTargetLabel: '发送给：',
+  moreActionsTip: '更多操作',
+  notePrefix: '备注：',
+  hasNoteTag: '有备注',
+  suggestBadge: (bot) => `建议 ${bot}`,
+  sendTargetLabel: '接收人',
+  quickPickBot: (bot) => `直发 ${bot}`,
+  suggestedBotLabel: '建议处理人',
   presetCheck: '核查进展',
   presetCheckText: '请只读核查这条待办的最新进展，告诉我目前是否已解决以及还缺什么。',
   presetDelegate: (bot) => `转交 ${bot}`,
+  presetDirectFollowup: '跟进处理',
   presetDelegateText: (bot) => `请把这条待办整理好上下文转交给 ${bot} 跟进排查并给出结论。`,
+  presetDirectFollowupText: '请直接跟进排查这条待办，完成后给我核心结论和下一步建议。',
   presetDraft: '起草回复',
-  presetDraftText: '请结合这条待办和原消息上下文，帮我起草一句简洁回复（先给我看，不要外发）。',
-  dispatchPlaceholder: '输入要给 Agent 的指令…',
-  dispatchVia: (bot) => `通过 orca orchestration 直达 bot:${bot}`,
+  presetDraftText: '请结合这条待办和原消息上下文，帮我起草一句简洁回复供我确认，不要直接外发。',
+  intentBoundary: (intent) => {
+    if (intent === 'check') return '只读核查 · 不修改待办、不外发消息'
+    if (intent === 'draft') return '仅起草回复 · 不外发、不修改待办'
+    if (intent === 'delegate') return '明确授权跟进 · 按目标 Bot 职责推进'
+    return '自定义指令 · 不隐式附加回写要求'
+  },
+  targetChangedHint: (bot) => `已切换接收人为 ${bot}，保留了你的手写指令，发送前请确认。`,
+  dispatchPlaceholder: '写给 Agent 的指令…',
+  dispatchVia: (bot) => `直达 bot:${bot}`,
   collapse: '收起',
+  expand: '展开',
   sending: '发送中…',
   sendBtn: (bot) => `发给 ${bot}`,
-  emptyFilterTitle: '没有匹配的待办项',
-  emptyFilterSub: '试试清空搜索词或切换 Bot 筛选',
+  emptyFilterTitle: '当前分区没有匹配项',
+  emptyFilterSub: '试试清空搜索词或切换筛选',
   emptyDoneTitle: '暂无已结项记录',
-  emptyAllClearTitle: '当前无未处理待办 🎉',
-  emptyAllClearSub: '点右上角「新建」添加待办，或等待你的 Orca Bot 自动写入 TODO 文件',
+  emptyAllClearTitle: '当前全部清零',
+  emptyAllClearSub: '在上方快速录入，或等待你的 Orca Bot 自动同步待办',
+  jumpToDoneMatches: (n) => `查看已结项中的 ${n} 条结果 →`,
+  searchTruncatedScope: (shown, total) => `搜索范围仅限已加载的前 ${shown}/${total} 条`,
   undo: '撤销',
-  toastCompleted: (t) => `已完成「${t}」`,
-  toastReopened: (t) => `已重新打开「${t}」`,
-  toastSaved: '已保存到 TODO.md',
-  toastDeleted: '已删除并更新 TODO.md',
-  toastUrgent: '已移至🔴紧急',
-  toastTodo: '已移至🟡待办',
+  toastCompleted: (t) => `已结项「${t}」`,
+  toastReopened: (t) => `已恢复「${t}」`,
+  toastSaved: '已保存',
+  toastNoteSaved: '备注已保存',
+  toastSavedNotifyFailed: (msg) => `已保存到本地，但通知失败：${msg}`,
+  toastDeleted: '已删除',
+  toastUrgent: '已标为紧急',
+  toastTodo: '已移至普通待办',
   toastNeedTitle: '请先填写待办标题',
-  toastSynced: (bot) => `✓ 已同步通知 ${bot}`,
-  toastSettingsSaved: '✓ 配置已保存并重载台账',
-  settingsTitle: '插件配置',
+  toastInvalidUrl: '链接格式无效：须以 http:// 或 https:// 开头且不含空格',
+  toastSynced: (bot) => `✓ 已通知 ${bot}`,
+  toastSettingsSaved: '✓ 设置已保存',
+  settingsTitle: '设置',
   settingsPathLabel: 'TODO Markdown 路径（支持 ~）',
-  settingsPathHint: '留空默认 ~/orca/TODO.md；文件不存在时新增待办会自动创建。',
+  settingsPathHint: '默认 ~/orca/TODO.md；文件不存在时新增待办会自动创建。',
   settingsBotLabel: '默认协作 Bot',
   settingsBotAuto: '自动检测（优先 secretary 或首个 Bot）',
   settingsLangLabel: '界面语言',
-  settingsPollLabel: '兜底轮询间隔（秒）',
+  settingsPollLabel: '后台检查间隔（秒）',
   settingsNotifyLabel: '外部新增紧急待办时弹窗提醒',
-  settingsSave: '保存配置',
+  settingsSave: '保存设置',
   noBotsHint: '未检测到本机 Orca Bot，请先在 Orca 中创建 Bot。',
-  unverifiedBotTag: '未在 Orca 中找到该建议 Bot',
+  unverifiedBotTag: '未在 Orca 中找到该 Bot',
   moreBotsPlaceholder: '更多 Bot…',
-  showMore: (rem) => `展开其余 ${rem} 条`,
-  truncatedHint: (shown, total) => `台账共 ${total} 条，当前已加载前 ${shown} 条（超出 IPC 传输预算部分已折叠）`,
+  showMore: (rem) => `加载其余 ${rem} 条`,
+  truncatedHint: (shown, total) => `已显示前 ${shown} 条，共 ${total} 条 · 可点右上角打开源文件查看全部`,
+  truncatedMetaHint: '当前台账元数据超出传输上限，已暂停直接派发与同步，请刷新或打开源文件。',
   conflictHint: '该条目已被外部更新或删除，面板已刷新最新内容，请确认后再操作。',
-  crossLedgerConflictHint: '当前台账已切换，原草稿/操作来自旧台账，已阻止跨文件写入。',
+  crossLedgerConflictHint: '当前台账已切换，原草稿/操作来自旧文件，已阻止跨文件写入。',
   openExternalBlocked: '外部链接未打开（已取消或宿主不可用）',
   conflictReloadLatest: '加载最新版本',
-  conflictOverwriteAnyway: '保留草稿并强行覆盖',
-  legacyPendingHint: (n) => `检测到升级前遗留的 ${n} 条未同步编辑（未自动归属当前台账）。`,
+  conflictOverwriteAnyway: '保留草稿并覆盖',
+  legacyPendingHint: (n) => `检测到旧版遗留的 ${n} 条未同步编辑（未自动归属当前台账）。`,
   legacyAdoptBtn: '归入当前台账',
-  legacyDismissBtn: '忽略清理',
-  statusClear: '待办 清零',
-  statusUrgentAndTodo: (u, t) => `待办 ${u}急·${t}`,
-  statusUrgentOnly: (u) => `待办 ${u}急`,
-  statusTodoOnly: (t) => `待办 ${t}`
+  legacyDismissBtn: '忽略',
+  dockHints: {
+    expand: '展开',
+    done: '结项',
+    reopen: '恢复',
+    priority: '紧急',
+    idle: 'J/K 移动 · ↵ 展开 · A 交给 Agent · X 结项 · F 专注'
+  },
+  statusClear: '待办已清空',
+  statusUrgentAndTodo: (u, t) => `紧急 ${u} · 普通 ${t}`,
+  statusUrgentOnly: (u) => `紧急 ${u}`,
+  statusTodoOnly: (t) => `普通 ${t}`
 }
 
 const EN: Strings = {
   appTitle: 'Agent Todos',
-  loading: 'Loading TODO board…',
+  loading: 'Loading todos…',
   newBtn: 'New',
   refreshTip: 'Reload TODO file',
-  openFileTip: 'Open Markdown file in editor',
-  settingsTip: 'Configure TODO path & default bot',
+  openFileTip: 'Open Markdown source file',
+  settingsTip: 'Settings',
   tabOpen: 'Open',
   tabUrgent: 'Urgent',
-  tabTodo: 'Todo',
+  tabTodo: 'Normal',
   tabDone: 'Done',
-  secUrgent: 'Urgent / Needs Reply',
-  secTodo: 'Todo & Suggested Handoffs',
-  secDone: 'Completed / Dismissed',
-  searchPlaceholder: 'Search title, source, details, notes…',
+  secUrgent: 'Urgent',
+  secTodo: 'Normal Todos',
+  secDone: 'Done / Dismissed',
+  searchPlaceholder: 'Search title, source, details, notes… (/)',
   allBots: 'All bots',
   unassignedBot: 'Unassigned',
-  pendingTitle: (n) => `${n} edit${n > 1 ? 's' : ''} saved to TODO.md`,
+  chipAll: (n) => `All ${n}`,
+  chipUrgent: (n) => `Urgent ${n}`,
+  chipPromised: (n) => `Promised ${n}`,
+  triageEnter: (n) => `Focus (${n})`,
+  triageExit: 'Exit Focus',
+  triageSkip: 'Skip for now →',
+  triageInboxZeroTitle: 'Inbox Zero · All Clear',
+  triageInboxZeroSub: 'Every open task has been triaged. Enjoy your deep work.',
+  quickCapturePlaceholder: 'Quick add… use !urgent or @bot, press Enter',
+  quickUrgentTag: 'Urgent',
+  pendingTitle: (n) => `${n} local edit${n > 1 ? 's' : ''} saved · not synced yet`,
   pendingLatest: (s) => `Latest: ${s}`,
   notifyBot: (bot) => `Notify ${bot}`,
   syncing: 'Syncing…',
-  dismissPendingTip: 'Keep file sync only without waking the bot',
+  dismissPendingTip: 'Keep local changes only without waking the bot',
   createHeading: 'New Todo',
-  editHeading: 'Edit Todo & Note',
+  editHeading: 'Edit Todo',
   cancel: 'Cancel',
-  titlePlaceholder: 'Task title (required)',
-  optUrgent: '🔴 Urgent / Needs Reply',
-  optTodo: '🟡 Todo / Handoff',
-  optDone: '🟢 Done',
+  titlePlaceholder: 'Add a task… (Enter to save)',
+  optUrgent: 'Urgent',
+  optTodo: 'Normal',
+  optDone: 'Done',
   botNone: 'Suggested bot: None',
   botSuggestPrefix: 'Suggest ',
   sourcePlaceholder: 'Source channel / sender (optional)',
-  detailPlaceholder: 'Details & context (optional)',
-  notePlaceholder: '📝 Owner note (saved in Markdown for your bot to read)',
+  detailPlaceholder: 'Details & context (supports **bold** and `code`)',
+  notePlaceholder: 'Your note (saved in TODO.md for agents)',
+  inlineNotePlaceholder: 'Add a quick note inline, press Enter to save…',
   linkLabelPlaceholder: 'Link label',
-  linkUrlPlaceholder: 'https://... (optional source link)',
-  notifyAfterCreate: (bot) => `Notify ${bot} immediately`,
+  linkUrlPlaceholder: 'https://... (attachment link, validated before save)',
+  addDetailsToggle: '+ Add details',
+  hideDetailsToggle: 'Hide details',
+  notifyAfterCreate: (bot) => `Notify ${bot} after saving`,
   shortcutHint: '⌘+Enter to save',
-  addSubmit: 'Add Todo',
+  addSubmit: 'Save',
   saveSubmit: 'Save',
-  editBtn: 'Edit / Note',
-  markUrgent: '↑ Urgent',
-  demoteTodo: '↓ Todo',
-  sendToAgent: 'Send to Bot',
+  editBtn: 'Edit',
+  markUrgent: 'Mark Urgent',
+  demoteTodo: 'Remove Urgent',
+  sendToAgent: 'Send to Agent',
   confirmDelete: 'Confirm Delete',
+  deleteBtn: 'Delete',
   deleteTip: 'Delete this item',
-  notePrefix: '📝 Note: ',
-  sendTargetLabel: 'Send to:',
+  moreActionsTip: 'More actions',
+  notePrefix: 'Note: ',
+  hasNoteTag: 'Note',
+  suggestBadge: (bot) => `Suggest ${bot}`,
+  sendTargetLabel: 'Recipient',
+  quickPickBot: (bot) => `Direct to ${bot}`,
+  suggestedBotLabel: 'Suggested',
   presetCheck: 'Check status',
   presetCheckText: 'Please check the latest status of this item (read-only) and summarize what is still pending.',
   presetDelegate: (bot) => `Handoff to ${bot}`,
+  presetDirectFollowup: 'Investigate',
   presetDelegateText: (bot) => `Please gather context for this item and hand it off to ${bot} for investigation.`,
+  presetDirectFollowupText: 'Please investigate and follow up on this task directly, then share key findings and next steps.',
   presetDraft: 'Draft reply',
   presetDraftText: 'Based on this item and its source context, draft a concise reply for me to review (do not send externally).',
-  dispatchPlaceholder: 'Write an instruction for the bot…',
-  dispatchVia: (bot) => `Delivered via orca orchestration to bot:${bot}`,
+  intentBoundary: (intent) => {
+    if (intent === 'check') return 'Read-only check · no file edits or external messages'
+    if (intent === 'draft') return 'Draft only · no external send or file edits'
+    if (intent === 'delegate') return 'Authorized follow-up within instruction scope'
+    return 'Custom instruction · no implicit write-back appended'
+  },
+  targetChangedHint: (bot) => `Switched recipient to ${bot}. Your custom instruction was preserved—please review before sending.`,
+  dispatchPlaceholder: 'Write an instruction for the agent…',
+  dispatchVia: (bot) => `Direct to bot:${bot}`,
   collapse: 'Close',
+  expand: 'Expand',
   sending: 'Sending…',
   sendBtn: (bot) => `Send to ${bot}`,
-  emptyFilterTitle: 'No matching todos',
-  emptyFilterSub: 'Try clearing the search query or bot filter',
+  emptyFilterTitle: 'No matches in this tab',
+  emptyFilterSub: 'Try clearing the search query or switching tabs',
   emptyDoneTitle: 'No completed items yet',
-  emptyAllClearTitle: 'All clear 🎉',
-  emptyAllClearSub: 'Click "New" above to add a task, or let your Orca bot update your TODO file.',
+  emptyAllClearTitle: 'All clear',
+  emptyAllClearSub: 'Use Quick Add above, or let your Orca bot sync tasks automatically.',
+  jumpToDoneMatches: (n) => `View ${n} match${n > 1 ? 'es' : ''} in Done →`,
+  searchTruncatedScope: (shown, total) => `Searching first ${shown}/${total} loaded items only`,
   undo: 'Undo',
   toastCompleted: (t) => `Completed "${t}"`,
   toastReopened: (t) => `Reopened "${t}"`,
-  toastSaved: 'Saved to TODO.md',
-  toastDeleted: 'Deleted and updated TODO.md',
-  toastUrgent: 'Moved to 🔴 Urgent',
-  toastTodo: 'Moved to 🟡 Todo',
+  toastSaved: 'Saved',
+  toastNoteSaved: 'Note saved',
+  toastSavedNotifyFailed: (msg) => `Saved locally, but notify failed: ${msg}`,
+  toastDeleted: 'Deleted',
+  toastUrgent: 'Marked Urgent',
+  toastTodo: 'Moved to Normal',
   toastNeedTitle: 'Please enter a title first',
-  toastSynced: (bot) => `✓ Synced edits to ${bot}`,
-  toastSettingsSaved: '✓ Settings saved & reloaded',
-  settingsTitle: 'Plugin Settings',
+  toastInvalidUrl: 'Invalid URL: must start with http:// or https:// with no spaces',
+  toastSynced: (bot) => `✓ Notified ${bot}`,
+  toastSettingsSaved: '✓ Settings saved',
+  settingsTitle: 'Settings',
   settingsPathLabel: 'TODO Markdown Path (~ supported)',
   settingsPathHint: 'Defaults to ~/orca/TODO.md. Created automatically when you add a todo.',
   settingsBotLabel: 'Default Bot',
   settingsBotAuto: 'Auto-detect (secretary or first bot)',
   settingsLangLabel: 'Language',
-  settingsPollLabel: 'Backup Poll (sec)',
+  settingsPollLabel: 'Background Check (sec)',
   settingsNotifyLabel: 'Desktop notification on new Urgent todos',
   settingsSave: 'Save Settings',
   noBotsHint: 'No local Orca bots found. Create a bot in Orca first.',
-  unverifiedBotTag: 'Suggested bot not found in Orca',
+  unverifiedBotTag: 'Bot not found locally in Orca',
   moreBotsPlaceholder: 'More bots…',
-  showMore: (rem) => `Show ${rem} more items`,
-  truncatedHint: (shown, total) => `Showing first ${shown} of ${total} items (capped to fit Orca IPC limit)`,
+  showMore: (rem) => `Load ${rem} more`,
+  truncatedHint: (shown, total) => `Showing ${shown} of ${total} items · open source file to view all`,
+  truncatedMetaHint: 'Ledger metadata exceeded IPC budget; direct dispatch and sync are paused. Reload or open source file.',
   conflictHint: 'This item was modified or deleted externally. The board has been refreshed—please review and retry.',
   crossLedgerConflictHint: 'Active TODO ledger switched; blocked action from previous ledger.',
   openExternalBlocked: 'External link was not opened (cancelled or unavailable)',
@@ -306,10 +414,17 @@ const EN: Strings = {
   legacyPendingHint: (n) => `Found ${n} unsynced v0.1 edit(s) from before upgrade (not auto-assigned).`,
   legacyAdoptBtn: 'Attach to this ledger',
   legacyDismissBtn: 'Dismiss',
+  dockHints: {
+    expand: 'Expand',
+    done: 'Done',
+    reopen: 'Reopen',
+    priority: 'Urgent',
+    idle: 'J/K move · ↵ expand · A agent · X done · F focus'
+  },
   statusClear: 'Todos Clear',
-  statusUrgentAndTodo: (u, t) => `Todos ${u}! · ${t}`,
-  statusUrgentOnly: (u) => `Todos ${u}!`,
-  statusTodoOnly: (t) => `Todos ${t}`
+  statusUrgentAndTodo: (u, t) => `Urgent ${u} · Normal ${t}`,
+  statusUrgentOnly: (u) => `Urgent ${u}`,
+  statusTodoOnly: (t) => `Normal ${t}`
 }
 
 export function getStrings(locale: ResolvedLocale): Strings {

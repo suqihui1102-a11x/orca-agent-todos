@@ -5,11 +5,14 @@ import type { AppState } from './state'
 
 export interface EditorHandlers {
   onCancel: () => void
+  onToggleCreateDetails: () => void
   onSubmitCreate: () => void
   onSubmitEdit: (item: TodoItem) => void
   onReloadLatest: (latest: TodoItem) => void
   onForceOverwrite: (latest: TodoItem) => void
 }
+
+const VALID_HTTP_URL_RE = /^https?:\/\/\S+$/i
 
 export function buildEditorForm(
   mode: 'create' | 'edit',
@@ -34,12 +37,12 @@ export function buildEditorForm(
 
   // 冲突提示栏：同文件冲突允许“加载最新版本”或“明确强行覆盖”；跨台账冲突禁止跨文件强行覆盖
   if (state.editConflict) {
-    const latest = mode === 'edit' && item && !state.editConflictCrossFile
-      ? state.board?.items.find((i) => i.id === item.id)
-      : undefined
+    const latest =
+      mode === 'edit' && item && !state.editConflictCrossFile
+        ? state.board?.items.find((i) => i.id === item.id)
+        : undefined
     const conflictBox = el('div', {
-      class: 'sync-banner',
-      style: 'background:var(--note-bg);border-color:var(--note-border);margin:0;flex-direction:column;align-items:stretch;gap:6px;'
+      class: 'sync-banner conflict-box'
     })
     conflictBox.append(el('div', { class: 'sync-banner-text', style: 'font-weight:600;' }, state.editConflict))
     if (latest) {
@@ -61,18 +64,22 @@ export function buildEditorForm(
     form.append(conflictBox)
   }
 
+  const triggerSubmit = () => {
+    if (state.editConflictCrossFile) return
+    if (mode === 'create') handlers.onSubmitCreate()
+    else if (item) handlers.onSubmitEdit(item)
+  }
+
   const submitShortcut = (e: KeyboardEvent) => {
     if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault()
-      if (state.editConflictCrossFile) return
-      if (mode === 'create') handlers.onSubmitCreate()
-      else if (item) handlers.onSubmitEdit(item)
+      triggerSubmit()
     }
   }
 
   const titleInput = el('input', {
     id: 'draft-title',
-    class: 'input',
+    class: 'input composer-title-input',
     type: 'text',
     placeholder: s.titlePlaceholder,
     value: state.draft.title
@@ -80,95 +87,158 @@ export function buildEditorForm(
   titleInput.addEventListener('input', () => {
     state.draft.title = titleInput.value
   })
-  titleInput.addEventListener('keydown', submitShortcut)
+  titleInput.addEventListener('keydown', (e) => {
+    if (e.isComposing) return
+    if (e.key === 'Enter' && (mode === 'create' || e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      triggerSubmit()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      handlers.onCancel()
+    }
+  })
   form.append(titleInput)
 
-  const row1 = el('div', { class: 'field-row' })
-  const secSelect = el('select', { class: 'select field-half' })
-  for (const [val, label] of [
-    ['urgent', s.optUrgent],
-    ['todo', s.optTodo],
-    ['done', s.optDone]
-  ] as const) {
-    secSelect.append(el('option', { value: val, selected: state.draft.section === val }, label))
+  const showFullFields = mode === 'edit' || state.createExpanded
+
+  // 极简新建模式：标题下仅露优先级切换 + “+ 添加详情”折叠开关，其余高级字段按需展开
+  if (mode === 'create') {
+    const compactBar = el('div', { class: 'composer-compact-row' })
+    const priGroup = el('div', { class: 'pri-toggle-group', role: 'group' })
+
+    const todoPill = el(
+      'button',
+      { class: `pri-pill${state.draft.section === 'todo' ? ' active' : ''}`, type: 'button' },
+      s.optTodo
+    )
+    const urgentPill = el(
+      'button',
+      { class: `pri-pill urgent${state.draft.section === 'urgent' ? ' active' : ''}`, type: 'button' },
+      s.optUrgent
+    )
+    const setPri = (sec: TodoSection) => {
+      state.draft.section = sec
+      todoPill.classList.toggle('active', sec === 'todo')
+      urgentPill.classList.toggle('active', sec === 'urgent')
+    }
+    todoPill.addEventListener('click', () => setPri('todo'))
+    urgentPill.addEventListener('click', () => setPri('urgent'))
+    priGroup.append(todoPill, urgentPill)
+
+    const toggleDetailsBtn = el(
+      'button',
+      { class: 'ghost-btn', type: 'button' },
+      state.createExpanded ? s.hideDetailsToggle : s.addDetailsToggle
+    )
+    toggleDetailsBtn.addEventListener('click', handlers.onToggleCreateDetails)
+
+    compactBar.append(priGroup, toggleDetailsBtn)
+    form.append(compactBar)
   }
-  secSelect.addEventListener('change', () => {
-    state.draft.section = secSelect.value as TodoSection
-  })
 
-  const botSelect = el('select', { class: 'select field-half' })
-  botSelect.append(el('option', { value: '', selected: state.draft.suggestedBot === '' }, s.botNone))
-  const botNames = [...verifiedBots]
-  if (state.draft.suggestedBot && !botNames.includes(state.draft.suggestedBot)) {
-    botNames.unshift(state.draft.suggestedBot)
+  if (showFullFields) {
+    const row1 = el('div', { class: 'field-row' })
+    if (mode === 'edit') {
+      const secSelect = el('select', { class: 'select field-half' })
+      for (const [val, label] of [
+        ['urgent', s.optUrgent],
+        ['todo', s.optTodo],
+        ['done', s.optDone]
+      ] as const) {
+        secSelect.append(el('option', { value: val, selected: state.draft.section === val }, label))
+      }
+      secSelect.addEventListener('change', () => {
+        state.draft.section = secSelect.value as TodoSection
+      })
+      row1.append(secSelect)
+    }
+
+    const botSelect = el('select', { class: mode === 'edit' ? 'select field-half' : 'select' })
+    botSelect.append(el('option', { value: '', selected: state.draft.suggestedBot === '' }, s.botNone))
+    const botNames = [...verifiedBots]
+    if (state.draft.suggestedBot && !botNames.includes(state.draft.suggestedBot)) {
+      botNames.unshift(state.draft.suggestedBot)
+    }
+    for (const b of botNames) {
+      botSelect.append(el('option', { value: b, selected: state.draft.suggestedBot === b }, `${s.botSuggestPrefix}${b}`))
+    }
+    botSelect.addEventListener('change', () => {
+      state.draft.suggestedBot = botSelect.value
+    })
+    row1.append(botSelect)
+    form.append(row1)
+
+    const sourceInput = el('input', {
+      class: 'input',
+      type: 'text',
+      placeholder: s.sourcePlaceholder,
+      value: state.draft.source
+    })
+    sourceInput.addEventListener('input', () => {
+      state.draft.source = sourceInput.value
+    })
+    sourceInput.addEventListener('keydown', submitShortcut)
+    form.append(sourceInput)
+
+    const detailInput = el('textarea', { class: 'textarea', placeholder: s.detailPlaceholder })
+    detailInput.value = state.draft.detail
+    detailInput.addEventListener('input', () => {
+      state.draft.detail = detailInput.value
+    })
+    detailInput.addEventListener('keydown', submitShortcut)
+    form.append(detailInput)
+
+    const noteInput = el('input', {
+      class: 'input',
+      type: 'text',
+      placeholder: s.notePlaceholder,
+      value: state.draft.note
+    })
+    noteInput.addEventListener('input', () => {
+      state.draft.note = noteInput.value
+    })
+    noteInput.addEventListener('keydown', submitShortcut)
+    form.append(noteInput)
+
+    const linkRow = el('div', { class: 'field-row' })
+    const linkLabel = el('input', {
+      class: 'input',
+      style: 'width: 100px; flex: none;',
+      type: 'text',
+      placeholder: s.linkLabelPlaceholder,
+      value: state.draft.linkLabel
+    })
+    linkLabel.addEventListener('input', () => {
+      state.draft.linkLabel = linkLabel.value
+    })
+    const urlErrEl = el('div', { class: 'field-error', hidden: true }, s.toastInvalidUrl)
+    const linkUrl = el('input', {
+      class: 'input',
+      style: 'flex: 1; min-width: 140px;',
+      type: 'url',
+      placeholder: s.linkUrlPlaceholder,
+      value: state.draft.linkUrl
+    })
+    const syncUrlValidation = () => {
+      const trimmed = linkUrl.value.trim()
+      const invalid = Boolean(trimmed) && !VALID_HTTP_URL_RE.test(trimmed)
+      linkUrl.classList.toggle('is-invalid', invalid)
+      urlErrEl.hidden = !invalid
+    }
+    linkUrl.addEventListener('input', () => {
+      state.draft.linkUrl = linkUrl.value
+      syncUrlValidation()
+    })
+    linkUrl.addEventListener('keydown', submitShortcut)
+    syncUrlValidation()
+    linkRow.append(linkLabel, linkUrl)
+    form.append(linkRow, urlErrEl)
   }
-  for (const b of botNames) {
-    botSelect.append(el('option', { value: b, selected: state.draft.suggestedBot === b }, `${s.botSuggestPrefix}${b}`))
-  }
-  botSelect.addEventListener('change', () => {
-    state.draft.suggestedBot = botSelect.value
-  })
-  row1.append(secSelect, botSelect)
-  form.append(row1)
-
-  const sourceInput = el('input', {
-    class: 'input',
-    type: 'text',
-    placeholder: s.sourcePlaceholder,
-    value: state.draft.source
-  })
-  sourceInput.addEventListener('input', () => {
-    state.draft.source = sourceInput.value
-  })
-  form.append(sourceInput)
-
-  const detailInput = el('textarea', { class: 'textarea', placeholder: s.detailPlaceholder })
-  detailInput.value = state.draft.detail
-  detailInput.addEventListener('input', () => {
-    state.draft.detail = detailInput.value
-  })
-  detailInput.addEventListener('keydown', submitShortcut)
-  form.append(detailInput)
-
-  const noteInput = el('input', {
-    class: 'input',
-    type: 'text',
-    placeholder: s.notePlaceholder,
-    value: state.draft.note
-  })
-  noteInput.addEventListener('input', () => {
-    state.draft.note = noteInput.value
-  })
-  noteInput.addEventListener('keydown', submitShortcut)
-  form.append(noteInput)
-
-  const linkRow = el('div', { class: 'field-row' })
-  const linkLabel = el('input', {
-    class: 'input',
-    style: 'width: 100px; flex: none;',
-    type: 'text',
-    placeholder: s.linkLabelPlaceholder,
-    value: state.draft.linkLabel
-  })
-  linkLabel.addEventListener('input', () => {
-    state.draft.linkLabel = linkLabel.value
-  })
-  const linkUrl = el('input', {
-    class: 'input',
-    style: 'flex: 1; min-width: 140px;',
-    type: 'url',
-    placeholder: s.linkUrlPlaceholder,
-    value: state.draft.linkUrl
-  })
-  linkUrl.addEventListener('input', () => {
-    state.draft.linkUrl = linkUrl.value
-  })
-  linkRow.append(linkLabel, linkUrl)
-  form.append(linkRow)
 
   const footer = el('div', { class: 'composer-footer' })
-  const defBot = mode === 'create' ? state.draftNotifyBot : state.board?.effectiveDefaultBot || ''
-  if (mode === 'create' && defBot) {
+  const metaTruncated = Boolean(state.board?.truncatedMeta)
+  const defBot = mode === 'create' ? (metaTruncated ? '' : state.draftNotifyBot) : state.board?.effectiveDefaultBot || ''
+  if (mode === 'create' && defBot && !metaTruncated) {
     const chk = el('input', { type: 'checkbox', checked: state.draft.notifyDefaultBot })
     chk.addEventListener('change', () => {
       state.draft.notifyDefaultBot = chk.checked
@@ -183,11 +253,7 @@ export function buildEditorForm(
     { class: 'btn btn-primary btn-xs', type: 'button', disabled: state.busy || state.editConflictCrossFile },
     mode === 'create' ? s.addSubmit : s.saveSubmit
   )
-  saveBtn.addEventListener('click', () => {
-    if (state.editConflictCrossFile) return
-    if (mode === 'create') handlers.onSubmitCreate()
-    else if (item) handlers.onSubmitEdit(item)
-  })
+  saveBtn.addEventListener('click', triggerSubmit)
   footer.append(saveBtn)
   form.append(footer)
 

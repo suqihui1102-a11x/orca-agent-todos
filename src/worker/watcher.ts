@@ -21,9 +21,10 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
   let tickRunning = false
   let tickPending = false
   let stopped = false
+  let disposed = false
 
   function scheduleBackgroundTick(): void {
-    if (stopped) return
+    if (stopped || disposed) return
     if (tickRunning) {
       tickPending = true
       return
@@ -57,7 +58,7 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
   }
 
   function ensureWatcher(): void {
-    if (stopped) return
+    if (stopped || disposed) return
     const targetPath = hooks.getTargetPath()
     const dir = dirname(targetPath)
     if (watcher && watcherDir === dir) return
@@ -65,6 +66,7 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
     if (!existsSync(dir)) return
     try {
       watcher = watch(dir, (_eventType, filename) => {
+        if (stopped || disposed) return
         if (filename) {
           const expectedName = basename(hooks.getTargetPath())
           if (String(filename) !== expectedName) return
@@ -76,7 +78,8 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
         }, 220)
       })
       watcher.on('error', () => {
-        // 轮询兜底
+        // 清空失效句柄，使下一次保底轮询可自动重建监听而不是永久退化
+        closeWatcher()
       })
       watcherDir = dir
     } catch {
@@ -85,6 +88,7 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
   }
 
   function restart(): void {
+    if (disposed) return
     stopped = false
     closeWatcher()
     if (pollTimer) {
@@ -93,12 +97,14 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
     }
     ensureWatcher()
     pollTimer = setInterval(() => {
+      if (stopped || disposed) return
       ensureWatcher()
       scheduleBackgroundTick()
     }, hooks.getPollIntervalSec() * 1_000)
   }
 
   function stop(): void {
+    disposed = true
     stopped = true
     tickPending = false
     if (pollTimer) clearInterval(pollTimer)

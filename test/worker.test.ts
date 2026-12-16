@@ -20,6 +20,8 @@ import type { CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
+import { createPendingStore } from '../src/worker/pending'
+import { createStatusService } from '../src/worker/status'
 
 function makeFakeOrca(opts: {
   settingsMap: Record<string, unknown>
@@ -685,9 +687,8 @@ test('CONCURRENCY & CONFLICTS: blocks stale rev edits/dispatches, selective pend
     } finally {
       dupCtrl.stop()
     }
-
-    ctrl.stop()
   } finally {
+    ctrl.stop()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -891,6 +892,238 @@ test('STRESS: 500 items + 60 concurrent writes + 2,000-item IPC cap + truncated 
     hugeCtrl?.stop()
     advCtrl?.stop()
     if (worker) await worker.deactivate()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent safety, exact ackChangeId, URL rejection, batch urgent notify, and async bot discovery', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-v040-')))
+  const fileA = join(dir, 'TODO.md')
+  writeFileSync(
+    fileA,
+    '# 工作待办\n\n## 🔴 需立即回复\n\n- [ ] **初始紧急项**：核查 [PR #10](https://example.com/pr/10) → [附件](https://example.com/att/1)\n\n## 🟡 待办\n\n- [ ] **普通项**\n',
+    'utf8'
+  )
+
+  const settingsMap: Record<string, unknown> = {
+    todoFilePath: fileA,
+    defaultBot: '',
+    language: 'auto',
+    notifyOnUrgent: true,
+    pollIntervalSec: 60
+  }
+  const storageMap = new Map<string, unknown>()
+  let storageGetCalls = 0
+  let notifyShouldFail = true
+  const notifyCalls: { title?: string; body?: string }[] = []
+  const statusCalls: { text?: string }[] = []
+  const sentBodies: string[] = []
+  let botListDelayMs = 80
+  let botListCount = 0
+
+  const fakeOrca = {
+    settings: {
+      get: async (k: string) => settingsMap[k],
+      set: async (k: string, v: unknown) => {
+        settingsMap[k] = v
+      }
+    },
+    storage: {
+      get: async (k: string) => {
+        storageGetCalls++
+        return storageMap.has(k) ? storageMap.get(k) : null
+      },
+      set: async (k: string, v: unknown) => {
+        storageMap.set(k, v)
+      }
+    },
+    host: {
+      call: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'notifications.show') {
+          if (notifyShouldFail) throw new Error('notification service busy')
+          notifyCalls.push({ title: String(params.title ?? ''), body: String(params.body ?? '') })
+          return { ok: true }
+        }
+        if (method === 'statusBar.update') {
+          statusCalls.push({ text: String(params.text ?? '') })
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: {
+      post: () => undefined
+    },
+    log: () => undefined
+  } as unknown as Parameters<typeof createTodoController>[0]
+
+  const fakeRunner: CliRunner = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      botListCount++
+      await new Promise((r) => setTimeout(r, botListDelayMs))
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      const idx = args.indexOf('--body')
+      if (idx >= 0) sentBodies.push(args[idx + 1])
+      return { ok: true, code: 0, stdout: '{}', stderr: '' }
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  }
+
+  let ctrl: ReturnType<typeof createTodoController> | null = null
+  try {
+    ctrl = createTodoController(fakeOrca, fakeRunner)
+    // 1. start() 绝不阻塞等待慢速 orca bot list CLI
+    const tStart = performance.now()
+    await ctrl.start()
+    const startMs = performance.now() - tStart
+    assert.ok(startMs < 60, `start() blocked on bot discovery: ${startMs.toFixed(1)}ms`)
+
+    // 等待异步 Bot 发现完成，校验 snapshotVersion 单调递增与 clientLocale 驱动中文底栏
+    const b1 = await ctrl.handleLoad({ force: true, clientLocale: 'zh-CN' })
+    assert.deepEqual(b1.availableBots, ['secretary', 'xiaoer'])
+    assert.ok((b1.snapshotVersion ?? 0) >= 1)
+    assert.ok(statusCalls.some((s) => s.text?.includes('紧急 1 · 普通 1')))
+
+    // 2. pending 内存缓存：空闲轮询启用 useCache 时零次 storage.get()，写后失效自动回源
+    const pendingStore = createPendingStore(fakeOrca)
+    const getsBeforeCache = storageGetCalls
+    await pendingStore.read(fileA, { useCache: true })
+    assert.equal(storageGetCalls, getsBeforeCache + 1)
+    await pendingStore.read(fileA, { useCache: true })
+    await pendingStore.read(fileA, { useCache: true })
+    assert.equal(storageGetCalls, getsBeforeCache + 1)
+    pendingStore.invalidateCache(fileA)
+    await pendingStore.read(fileA, { useCache: true })
+    assert.equal(storageGetCalls, getsBeforeCache + 2)
+
+    // 3. 严格 URL 校验：非空非法链接直接报错拒绝，绝不静默丢弃
+    const badUrlRes = await ctrl.handleUpsert({
+      expectedFilePath: fileA,
+      section: 'todo',
+      title: 'Invalid URL test',
+      attachmentLinks: [{ label: 'Bad', url: 'not-a-valid-url' }]
+    })
+    assert.ok(badUrlRes.error?.includes('Invalid link URL'))
+    assert.equal(badUrlRes.items.length, 2)
+
+    // 3b. 正文内联链接与尾链同 URL 时，勾选与移动必须正常通过往返校验
+    const dupUrlRaw = readFileSync(fileA, 'utf8')
+    writeFileSync(
+      fileA,
+      dupUrlRaw + '\n- [ ] **Dup URL Task**: See [page](https://dup.example.com/x) → [A](https://dup.example.com/x)\n',
+      'utf8'
+    )
+    const withDup = await ctrl.handleLoad({ force: true })
+    const dupItem = withDup.items.find((i) => i.title === 'Dup URL Task')!
+    assert.ok(dupItem)
+    const movedDup = await ctrl.handleMove({
+      id: dupItem.id,
+      expectedRev: dupItem.rev,
+      section: 'urgent',
+      expectedFilePath: fileA
+    })
+    assert.ok(!movedDup.conflict, `Unexpected move conflict on duplicate inline/tail URL: ${movedDup.conflict}`)
+    const toggledDup = await ctrl.handleToggle({
+      id: movedDup.lastMutatedId!,
+      expectedRev: movedDup.lastMutatedRev!,
+      checked: true,
+      expectedFilePath: fileA
+    })
+    assert.ok(!toggledDup.conflict, `Unexpected toggle conflict on duplicate inline/tail URL: ${toggledDup.conflict}`)
+
+    // 4. 精确 ackChangeId：新建 A 与 B 后仅对 B 发送即时通知，A 必须留在 pendingChanges 中
+    await ctrl.handleClearPending({ expectedFilePath: fileA })
+    const createdA = await ctrl.handleUpsert({
+      expectedFilePath: fileA,
+      section: 'todo',
+      title: 'Concurrent edit A'
+    })
+    const createdB = await ctrl.handleUpsert({
+      expectedFilePath: fileA,
+      section: 'todo',
+      title: 'Instant notify B'
+    })
+    assert.ok(createdA.lastMutatedChangeId && createdB.lastMutatedChangeId)
+    assert.equal(createdB.pendingChanges.length, 2)
+
+    const ackRes = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      itemId: createdB.lastMutatedId!,
+      expectedItemRev: createdB.lastMutatedRev!,
+      expectedFilePath: fileA,
+      instruction: '请只读核查进展',
+      intent: 'check',
+      ackChangeId: createdB.lastMutatedChangeId
+    })
+    assert.equal(ackRes.ok, true)
+    assert.equal(ackRes.board?.pendingChanges.length, 1)
+    assert.equal(ackRes.board?.pendingChanges[0].id, createdA.lastMutatedChangeId)
+
+    // 5. 只读/起草/自定义意图绝不隐式附加“请更新 TODO.md”回写指令
+    const lastSentCheck = sentBodies[sentBodies.length - 1]
+    assert.ok(lastSentCheck.includes('只读'))
+    assert.ok(!lastSentCheck.includes('请同步更新'))
+    assert.ok(!lastSentCheck.includes('please update'))
+
+    // 6. 外部一次性新增 4 条紧急待办：首次弹窗失败不吞掉，恢复后聚合成 1 条汇总通知
+    const statusSvc = createStatusService(fakeOrca)
+    const sampleCfg = b1.config
+    const makeUrgent = (id: string, title: string): TodoItem => ({
+      id,
+      rev: 'r1',
+      section: 'urgent',
+      checked: false,
+      timestamp: '',
+      title,
+      source: '',
+      detail: '',
+      suggestedBot: '',
+      links: [],
+      note: ''
+    })
+    await statusSvc.handleUrgentNotifications(fileA, [makeUrgent('u0', '已有')], sampleCfg, 'zh', { initBaseline: true })
+    const batchFour = [
+      makeUrgent('u0', '已有'),
+      makeUrgent('u1', '批量急项 1'),
+      makeUrgent('u2', '批量急项 2'),
+      makeUrgent('u3', '批量急项 3'),
+      makeUrgent('u4', '批量急项 4')
+    ]
+    await statusSvc.handleUrgentNotifications(fileA, batchFour, sampleCfg, 'zh', {
+      checkNewUrgent: true,
+      clientLocale: 'zh-CN'
+    })
+    assert.equal(notifyCalls.length, 0)
+    notifyShouldFail = false
+    await statusSvc.handleUrgentNotifications(fileA, batchFour, sampleCfg, 'zh', {
+      checkNewUrgent: true,
+      clientLocale: 'zh-CN'
+    })
+    assert.equal(notifyCalls.length, 1)
+    assert.ok(notifyCalls[0].title?.includes('4'))
+    // 再次刷新不再重复弹窗
+    await statusSvc.handleUrgentNotifications(fileA, batchFour, sampleCfg, 'zh', {
+      checkNewUrgent: true,
+      clientLocale: 'zh-CN'
+    })
+    assert.equal(notifyCalls.length, 1)
+
+    // 7. stop() 终态守卫：停止后外部设置回调绝不复活后台定时轮询
+    ctrl.stop()
+    await ctrl.onSettingsChangedExternal()
+    const bCountAfterStop = botListCount
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(botListCount, bCountAfterStop)
+    ctrl = null
+  } finally {
+    ctrl?.stop()
     rmSync(dir, { recursive: true, force: true })
   }
 })

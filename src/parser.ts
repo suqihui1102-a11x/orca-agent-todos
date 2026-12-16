@@ -100,50 +100,55 @@ function detectManagedSection(heading: string): TodoSection | null {
   return null
 }
 
-/** 线性扫描 Markdown `[label](https://...)` 链接，支持 URL 内平衡括号且防 ReDoS */
+const MAX_LINK_URL_SCAN = 4_096
+
+/** 严格单趟 O(n) 扫描 Markdown `[label](https://...)` 链接，支持 URL 内平衡括号且免疫连续 `[` 二次退化 */
 export function scanMarkdownLinks(text: string): { label: string; url: string; start: number; end: number }[] {
   const out: { label: string; url: string; start: number; end: number }[] = []
   const len = text.length
+  let lastOpen = -1
   let i = 0
   while (i < len) {
-    const openBracket = text.indexOf('[', i)
-    if (openBracket < 0) break
-    const closeBracket = text.indexOf(']', openBracket + 1)
-    if (closeBracket < 0) break
-    // 若中间嵌套了另一个 `[`，从内部 `[` 重新尝试，保持 O(n)
-    const nested = text.indexOf('[', openBracket + 1)
-    if (nested >= 0 && nested < closeBracket) {
-      i = nested
+    const ch = text[i]
+    if (ch === '[') {
+      lastOpen = i
+      i++
       continue
     }
-    if (closeBracket + 1 >= len || text[closeBracket + 1] !== '(') {
-      i = closeBracket + 1
+    if (ch === ']' && lastOpen >= 0 && i + 1 < len && text[i + 1] === '(') {
+      const urlStart = i + 2
+      const scanCap = Math.min(len, urlStart + MAX_LINK_URL_SCAN)
+      let j = urlStart
+      let depth = 1
+      let hasSpace = false
+      while (j < scanCap && depth > 0) {
+        const c = text[j]
+        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+          hasSpace = true
+          break
+        }
+        if (c === '(') depth++
+        else if (c === ')') depth--
+        j++
+      }
+      if (!hasSpace && depth === 0) {
+        const label = text.slice(lastOpen + 1, i).trim()
+        const url = text.slice(urlStart, j - 1).trim()
+        if (label && /^https?:\/\//i.test(url)) {
+          out.push({ label, url, start: lastOpen, end: j })
+          lastOpen = -1
+          i = j
+          continue
+        }
+      }
+      lastOpen = -1
+      i++
       continue
     }
-    const urlStart = closeBracket + 2
-    let j = urlStart
-    let depth = 1
-    let hasSpace = false
-    while (j < len && depth > 0) {
-      const ch = text[j]
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-        hasSpace = true
-        break
-      }
-      if (ch === '(') depth++
-      else if (ch === ')') depth--
-      j++
+    if (ch === ']') {
+      lastOpen = -1
     }
-    if (!hasSpace && depth === 0) {
-      const label = text.slice(openBracket + 1, closeBracket).trim()
-      const url = text.slice(urlStart, j - 1).trim()
-      if (label && /^https?:\/\//i.test(url)) {
-        out.push({ label, url, start: openBracket, end: j })
-        i = j
-        continue
-      }
-    }
-    i = closeBracket + 1
+    i++
   }
   return out
 }
@@ -236,6 +241,7 @@ export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>, originHeading
     item.detail,
     item.suggestedBot,
     item.links,
+    item.attachmentLinks ?? [],
     item.note
   ])
   return createHash('sha1').update(payload).digest('hex').slice(0, 12)
@@ -385,7 +391,8 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
     }
     const detail = d.detailLines.join('\n')
     const note = d.noteLines.join('\n')
-    const allLinks = collectAllLinks(d.title, detail, d.tailLinks)
+    const attachmentLinks = d.tailLinks.map((l) => ({ label: l.label, url: l.url }))
+    const allLinks = collectAllLinks(d.title, detail, attachmentLinks)
     const base: Omit<TodoItem, 'id' | 'rev'> = {
       section: d.section,
       checked: d.checked,
@@ -395,6 +402,7 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
       detail,
       suggestedBot: d.suggestedBot,
       links: allLinks,
+      attachmentLinks,
       note
     }
     // rev 绑定来源分区标题（如 ## Todo: Team A vs Team B），杜绝同内容跨分区误删
@@ -407,7 +415,11 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
     itemOriginHeading.set(d.id, d.originHeading)
     itemOriginalRev.set(d.id, rev)
     // 保存字段独立快照，避免调用方原地修改 item 属性绕过变更检测，同时序列化比对零 SHA-1 开销
-    itemOriginalSnapshot.set(d.id, { ...item, links: allLinks.map((l) => ({ ...l })) })
+    itemOriginalSnapshot.set(d.id, {
+      ...item,
+      links: allLinks.map((l) => ({ ...l })),
+      attachmentLinks: attachmentLinks.map((l) => ({ ...l }))
+    })
     itemRawLines.set(d.id, d.rawLines)
     if (d.extraSubLines.length > 0) {
       itemExtraSubLines.set(d.id, d.extraSubLines)
@@ -618,8 +630,13 @@ function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]
   let detailFirst = detailLines[0].trim()
   let detailRest = detailLines.slice(1)
 
-  // 若首行详情含行内备注分隔语法（如 `review | Note: literally`）或易触发尾部箭头误拆，安全下沉为可逆 `  > ` 续行
-  if (detailFirst && (INLINE_NOTE_RE.test(` ${detailFirst}`) || extractSuggestedBot(` ${detailFirst}`).bot !== '')) {
+  // 若首行详情含行内备注分隔语法、建议 Bot 语法或尾部 `→ [link](url)` 易触发误拆，安全下沉为可逆 `  > ` 续行
+  if (
+    detailFirst &&
+    (INLINE_NOTE_RE.test(` ${detailFirst}`) ||
+      extractSuggestedBot(` ${detailFirst}`).bot !== '' ||
+      extractLinksFromTail(detailFirst).links.length > 0)
+  ) {
     detailRest = [detailFirst, ...detailRest]
     detailFirst = ''
   }
@@ -638,12 +655,13 @@ function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]
   }
   parts.push(mainText)
 
-  // 基于实际已解析出的内联链接 URL 集合精确去重（避免子串误判）
+  // 优先基于独立附件 attachmentLinks 序列化，并精确排除正文已有的内联 URL（避免旧内联链接被残留在末尾）
   const inlineUrls = new Set([
     ...scanMarkdownLinks(item.title).map((l) => l.url),
     ...scanMarkdownLinks(item.detail || '').map((l) => l.url)
   ])
-  const extraLinks = item.links.filter((l) => /^https?:\/\//i.test(l.url.trim()) && !inlineUrls.has(l.url.trim()))
+  const candidateAttachments = item.attachmentLinks !== undefined ? item.attachmentLinks : item.links
+  const extraLinks = candidateAttachments.filter((l) => /^https?:\/\//i.test(l.url.trim()) && !inlineUrls.has(l.url.trim()))
   if (extraLinks.length > 0) {
     const linkText = extraLinks
       .map((l) => `[${sanitizeSingleLine(l.label || (style === 'zh' ? '链接' : 'Link')).replace(/[\[\]]/g, '')}](${l.url.trim()})`)
@@ -742,6 +760,8 @@ export function serializeTodoMarkdownDetailed(
     const origIdx = existingDoc?.itemOriginBlock.get(item.id)
     const origSnap = existingDoc?.itemOriginalSnapshot.get(item.id)
     // 零哈希字段级比对：既免疫原地修改对象，又避免 5,000 条场景计算无谓 SHA-1
+    const origAtt = origSnap?.attachmentLinks ?? []
+    const normAtt = normalized.attachmentLinks ?? normalized.links
     const unchanged =
       origSnap !== undefined &&
       existingDoc?.itemRawLines.has(item.id) === true &&
@@ -753,6 +773,8 @@ export function serializeTodoMarkdownDetailed(
       origSnap.detail === normalized.detail &&
       origSnap.suggestedBot === normalized.suggestedBot &&
       origSnap.note === normalized.note &&
+      origAtt.length === normAtt.length &&
+      origAtt.every((l, idx) => l.label === normAtt[idx]?.label && l.url === normAtt[idx]?.url) &&
       origSnap.links.length === normalized.links.length &&
       origSnap.links.every((l, idx) => l.label === normalized.links[idx]?.label && l.url === normalized.links[idx]?.url)
 

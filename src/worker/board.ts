@@ -6,8 +6,10 @@ export const POST_MAX_BYTES = 200 * 1024 // 安全低于 Orca 256 KiB panels.pos
 export const RESPONSE_MAX_BYTES = 750 * 1024 // 安全低于 Orca 1 MiB request 响应上限
 
 export interface BoardExtras {
+  snapshotVersion?: number
   lastMutatedId?: string
   lastMutatedRev?: string
+  lastMutatedChangeId?: string
   legacyPendingCount?: number
   conflict?: string
   configWarning?: string
@@ -30,6 +32,7 @@ export function buildBoardObject(
     docHash: snap.docHash,
     updatedAt: parsed.updatedAt || formatNowLocal(),
     loadedAt: Date.now(),
+    ...(extra.snapshotVersion !== undefined ? { snapshotVersion: extra.snapshotVersion } : {}),
     items: parsed.items,
     totalItems: parsed.items.length,
     truncated: false,
@@ -40,6 +43,7 @@ export function buildBoardObject(
     config: { ...config },
     ...(extra.lastMutatedId ? { lastMutatedId: extra.lastMutatedId } : {}),
     ...(extra.lastMutatedRev ? { lastMutatedRev: extra.lastMutatedRev } : {}),
+    ...(extra.lastMutatedChangeId ? { lastMutatedChangeId: extra.lastMutatedChangeId } : {}),
     ...(extra.conflict ? { conflict: extra.conflict } : {}),
     ...(extra.configWarning ? { configWarning: extra.configWarning } : {}),
     ...(extra.storageError ? { storageError: extra.storageError } : {}),
@@ -79,7 +83,7 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     return candidate
   }
 
-  // 元数据有界裁剪（防止超长 updatedAt / pendingChanges / defaultBot 撑破 IPC 上限）
+  // 元数据有界裁剪（标记 truncatedMeta=true，防止前端把截断后的 Bot 名或队列误用于真实投递）
   const trimmedMeta: TodoBoard = {
     ...candidate,
     updatedAt: candidate.updatedAt.slice(0, 128),
@@ -96,7 +100,8 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     ...(candidate.storageError ? { storageError: candidate.storageError.slice(0, 512) } : {}),
     ...(candidate.conflict ? { conflict: candidate.conflict.slice(0, 512) } : {}),
     items: [],
-    truncated: candidate.totalItems > 0
+    truncated: candidate.totalItems > 0,
+    truncatedMeta: true
   }
   if (Buffer.byteLength(JSON.stringify(trimmedMeta), 'utf8') <= maxBytes) {
     return trimmedMeta
@@ -109,9 +114,11 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     docHash: candidate.docHash.slice(0, 64),
     updatedAt: '',
     loadedAt: candidate.loadedAt,
+    ...(candidate.snapshotVersion !== undefined ? { snapshotVersion: candidate.snapshotVersion } : {}),
     items: [],
     totalItems: candidate.totalItems,
     truncated: true,
+    truncatedMeta: true,
     pendingChanges: [],
     availableBots: [],
     effectiveDefaultBot: candidate.effectiveDefaultBot.slice(0, 64),

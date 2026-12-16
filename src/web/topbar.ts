@@ -1,14 +1,16 @@
 import { getEffectiveLocale, getStrings } from '../i18n'
 import { el, ICONS, svgIcon } from './dom'
-import { deriveBoardView } from './selectors'
-import type { AppState, FilterTab } from './state'
+import { computeFilteredBoard, deriveBoardView } from './selectors'
+import type { AppState, FilterTab, SemanticChip } from './state'
 
 export interface TopbarHandlers {
   onNew: () => void
   onRefresh: () => void
   onOpenFile: () => void
   onToggleSettings: () => void
+  onToggleTriage: () => void
   onTabChange: (tab: FilterTab) => void
+  onChipChange: (chip: SemanticChip) => void
   onSearchChange: (q: string) => void
   onBotFilterChange: (bot: string) => void
 }
@@ -23,11 +25,18 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
     built = false
   }
 
+  function focusSearch(): void {
+    if (!searchInputEl) return
+    searchInputEl.focus()
+    searchInputEl.select()
+  }
+
   function updateMetaAndCounts(): void {
     if (!built) return
     const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
     const s = getStrings(locale)
     const view = deriveBoardView(state.board)
+    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
 
     const metaWrap = mount.querySelector<HTMLElement>('#sync-meta-wrap')
     const metaText = mount.querySelector<HTMLElement>('#sync-meta-text')
@@ -40,17 +49,37 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       metaText.textContent = `${fileName} · ${updatedShort}`
     }
 
+    const triageBtn = mount.querySelector<HTMLButtonElement>('#triage-btn')
+    if (triageBtn) {
+      const labelEl = triageBtn.querySelector<HTMLElement>('.triage-btn-label')
+      triageBtn.classList.toggle('active', state.triageMode)
+      triageBtn.disabled = !state.triageMode && view.counts.open === 0
+      if (labelEl) {
+        labelEl.textContent = state.triageMode ? s.triageExit : s.triageEnter(view.counts.open)
+      }
+    }
+
     const settingsBtn = mount.querySelector<HTMLElement>('#settings-btn')
     settingsBtn?.classList.toggle('active', state.settingsOpen)
 
+    const navWrap = mount.querySelector<HTMLElement>('#topbar-nav-wrap')
+    if (navWrap) {
+      navWrap.hidden = state.triageMode
+    }
+
+    // 四个 Tab 显示当前搜索与 Bot 过滤下的实时命中数（解决搜 mindai 顶栏计数错位痛点）
     for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
       const btn = mount.querySelector<HTMLElement>(`button[data-tab="${id}"]`)
       const badge = mount.querySelector<HTMLElement>(`span[data-count="${id}"]`)
       if (btn) {
         btn.classList.toggle('active', state.tab === id)
-        btn.classList.toggle('urgent-tab', id === 'urgent' && view.counts.urgent > 0)
+        btn.classList.toggle('urgent-tab', id === 'urgent' && filtered.counts.urgent > 0)
       }
-      if (badge) badge.textContent = String(view.counts[id])
+      if (badge) badge.textContent = String(filtered.counts[id])
+    }
+
+    if (searchInputEl && searchInputEl.value !== state.search && document.activeElement !== searchInputEl) {
+      searchInputEl.value = state.search
     }
 
     const botFilter = mount.querySelector<HTMLSelectElement>('#bot-filter-select')
@@ -65,6 +94,50 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       }
       if (!desiredValues.includes(state.botFilter)) state.botFilter = 'all'
       botFilter.value = state.botFilter
+    }
+
+    // 语义切片条：严格按当前 Tab 计算「已承诺/催办」命中数，避免在紧急 Tab 误显示普通区的计数
+    const chipBar = mount.querySelector<HTMLElement>('#semantic-bar')
+    if (chipBar) {
+      const tabPromisedCount =
+        state.tab === 'urgent'
+          ? filtered.promisedCounts.urgent
+          : state.tab === 'todo'
+            ? filtered.promisedCounts.todo
+            : state.tab === 'open'
+              ? filtered.promisedCounts.open
+              : 0
+      const showChips = !state.triageMode && state.tab !== 'done' && tabPromisedCount > 0
+      const showTruncNotice = Boolean(!state.triageMode && state.board?.truncated && state.search.trim())
+      if (!showChips && state.semanticChip !== 'all') {
+        state.semanticChip = 'all'
+      }
+      chipBar.hidden = !showChips && !showTruncNotice
+      const chipAll = chipBar.querySelector<HTMLButtonElement>('button[data-chip="all"]')
+      const chipPromised = chipBar.querySelector<HTMLButtonElement>('button[data-chip="promised"]')
+      const truncHint = chipBar.querySelector<HTMLElement>('#search-trunc-hint')
+      if (chipAll && chipPromised) {
+        chipAll.hidden = !showChips
+        chipPromised.hidden = !showChips
+        if (showChips) {
+          const baseCount =
+            state.tab === 'urgent'
+              ? filtered.counts.urgent
+              : state.tab === 'todo'
+                ? filtered.counts.todo
+                : filtered.counts.open
+          chipAll.textContent = s.chipAll(baseCount)
+          chipAll.classList.toggle('active', state.semanticChip === 'all')
+          chipPromised.textContent = s.chipPromised(tabPromisedCount)
+          chipPromised.classList.toggle('active', state.semanticChip === 'promised')
+        }
+      }
+      if (truncHint) {
+        truncHint.hidden = !showTruncNotice
+        if (showTruncNotice && state.board) {
+          truncHint.textContent = s.searchTruncatedScope(state.board.items.length, state.board.totalItems)
+        }
+      }
     }
   }
 
@@ -87,40 +160,53 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       el('div', { class: 'brand-icon' }, svgIcon(ICONS.flag, 14)),
       el(
         'div',
-        undefined,
+        { class: 'brand-text' },
         el('h1', { class: 'brand-title' }, s.appTitle),
         el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, el('span', { class: 'sync-dot' }), el('span', { id: 'sync-meta-text' }, '…'))
       )
     )
 
-    const addBtn = el('button', { class: 'btn btn-primary', type: 'button' }, svgIcon(ICONS.plus, 13), s.newBtn)
+    const triageBtn = el(
+      'button',
+      { id: 'triage-btn', class: 'btn btn-triage', type: 'button', title: 'Focus Triage (F)' },
+      svgIcon(ICONS.spark, 12),
+      el('span', { class: 'triage-btn-label' }, s.triageEnter(0))
+    )
+    triageBtn.addEventListener('click', handlers.onToggleTriage)
+
+    const addBtn = el('button', { id: 'new-btn', class: 'btn btn-primary', type: 'button', title: `${s.newBtn} (C)` }, svgIcon(ICONS.plus, 13), s.newBtn)
     addBtn.addEventListener('click', handlers.onNew)
 
-    const refreshBtn = el('button', { class: 'btn-icon', type: 'button', title: s.refreshTip }, svgIcon(ICONS.refresh, 14))
+    const refreshBtn = el('button', { class: 'btn-icon', type: 'button', title: s.refreshTip, 'aria-label': s.refreshTip }, svgIcon(ICONS.refresh, 14))
     refreshBtn.addEventListener('click', handlers.onRefresh)
 
-    const openFileBtn = el('button', { class: 'btn-icon', type: 'button', title: s.openFileTip }, svgIcon(ICONS.file, 14))
+    const openFileBtn = el('button', { class: 'btn-icon', type: 'button', title: s.openFileTip, 'aria-label': s.openFileTip }, svgIcon(ICONS.file, 14))
     openFileBtn.addEventListener('click', handlers.onOpenFile)
 
-    const settingsBtn = el('button', { id: 'settings-btn', class: 'btn-icon', type: 'button', title: s.settingsTip }, svgIcon(ICONS.settings, 14))
+    const settingsBtn = el(
+      'button',
+      { id: 'settings-btn', class: 'btn-icon', type: 'button', title: s.settingsTip, 'aria-label': s.settingsTip },
+      svgIcon(ICONS.settings, 14)
+    )
     settingsBtn.addEventListener('click', handlers.onToggleSettings)
 
-    topRow.append(brand, el('div', { class: 'topbar-actions' }, addBtn, refreshBtn, openFileBtn, settingsBtn))
+    topRow.append(brand, el('div', { class: 'topbar-actions' }, triageBtn, addBtn, refreshBtn, openFileBtn, settingsBtn))
     topbar.append(topRow)
 
-    const tabs = el('nav', { class: 'tabs', id: 'tabs-nav' })
+    const navWrap = el('div', { id: 'topbar-nav-wrap' })
+    const tabs = el('nav', { class: 'tabs', id: 'tabs-nav', role: 'tablist' })
     for (const id of ['open', 'urgent', 'todo', 'done'] as const) {
       const label = id === 'open' ? s.tabOpen : id === 'urgent' ? s.tabUrgent : id === 'todo' ? s.tabTodo : s.tabDone
       const btn = el(
         'button',
-        { class: 'tab', 'data-tab': id, type: 'button' },
+        { class: 'tab', 'data-tab': id, type: 'button', role: 'tab' },
         el('span', undefined, label),
         el('span', { class: 'tab-count', 'data-count': id }, '0')
       )
       btn.addEventListener('click', () => handlers.onTabChange(id))
       tabs.append(btn)
     }
-    topbar.append(tabs)
+    navWrap.append(tabs)
 
     const toolbar = el('div', { class: 'toolbar' })
     const searchWrap = el('div', { class: 'search-wrap' }, el('span', { class: 'search-icon' }, svgIcon(ICONS.search, 13)))
@@ -144,14 +230,25 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
     })
     searchWrap.append(searchInputEl)
 
-    const botFilter = el('select', { class: 'bot-select', id: 'bot-filter-select' })
+    const botFilter = el('select', { class: 'bot-select', id: 'bot-filter-select', 'aria-label': s.allBots })
     botFilter.addEventListener('change', () => handlers.onBotFilterChange(botFilter.value))
 
     toolbar.append(searchWrap, botFilter)
-    topbar.append(toolbar)
+    navWrap.append(toolbar)
+
+    const chipBar = el('div', { class: 'semantic-bar', id: 'semantic-bar', hidden: true })
+    const chipAll = el('button', { class: 'sem-chip active', 'data-chip': 'all', type: 'button' }, s.chipAll(0))
+    chipAll.addEventListener('click', () => handlers.onChipChange('all'))
+    const chipPromised = el('button', { class: 'sem-chip', 'data-chip': 'promised', type: 'button' }, s.chipPromised(0))
+    chipPromised.addEventListener('click', () => handlers.onChipChange('promised'))
+    const truncHint = el('span', { class: 'search-trunc-hint', id: 'search-trunc-hint', hidden: true })
+    chipBar.append(chipAll, chipPromised, truncHint)
+    navWrap.append(chipBar)
+
+    topbar.append(navWrap)
     mount.replaceChildren(topbar)
     updateMetaAndCounts()
   }
 
-  return { ensure, updateMetaAndCounts, invalidateLocale }
+  return { ensure, updateMetaAndCounts, invalidateLocale, focusSearch }
 }

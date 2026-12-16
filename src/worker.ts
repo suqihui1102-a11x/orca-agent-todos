@@ -21,16 +21,34 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('todos.clearPending', async (input) => ctrl.handleClearPending(input))
   orca.panels.handle('todos.saveSettings', async (input) => ctrl.handleSaveSettings(input))
 
-  orca.settings.onDidChange(() => {
+  let stopped = false
+  const settingsSub = orca.settings.onDidChange(() => {
+    if (stopped) return
     void ctrl.onSettingsChangedExternal().catch((e) => {
       orca.log(`settings reload error: ${String(e)}`)
     })
-  })
+  }) as unknown
 
   void ctrl.start().catch((e) => {
     orca.log(`startup error: ${String(e)}`)
   })
-  activeCleanup = () => ctrl.stop()
+  activeCleanup = () => {
+    stopped = true
+    if (typeof settingsSub === 'function') {
+      try {
+        ;(settingsSub as () => void)()
+      } catch {
+        // ignore
+      }
+    } else if (settingsSub && typeof (settingsSub as { dispose?: unknown }).dispose === 'function') {
+      try {
+        ;(settingsSub as { dispose: () => void }).dispose()
+      } catch {
+        // ignore
+      }
+    }
+    ctrl.stop()
+  }
 }
 
 export function deactivate(): void {

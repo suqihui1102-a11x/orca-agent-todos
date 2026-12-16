@@ -1,5 +1,5 @@
 import { createPanelActions } from './actions'
-import { renderBoardView } from './board'
+import { createBoardController, createQuickCaptureController } from './board'
 import { createInitialState } from './state'
 import { STYLES } from './style'
 import { renderToastView } from './toast'
@@ -9,13 +9,15 @@ const styleEl = document.createElement('style')
 styleEl.textContent = STYLES
 document.head.append(styleEl)
 
-// 分离持久顶栏、动态内容区和独立 Toast 容器，避免重绘打断搜索框中文 IME 与正在编辑的表单
+// 持久容器分离：顶栏、自然语法速记栏、列表内容区、Raycast 底部动作坞与 Toast 独立挂载，绝不打断输入法与滚动
 const appRoot = document.createElement('div')
 appRoot.className = 'app'
 const topbarMount = document.createElement('div')
+const quickMount = document.createElement('div')
 const boardMount = document.createElement('div')
+const dockMount = document.createElement('div')
 const toastMount = document.createElement('div')
-appRoot.append(topbarMount, boardMount, toastMount)
+appRoot.append(topbarMount, quickMount, boardMount, dockMount, toastMount)
 document.body.append(appRoot)
 
 orca.on('theme', ({ colorScheme }) => {
@@ -25,43 +27,11 @@ orca.on('theme', ({ colorScheme }) => {
 const state = createInitialState()
 
 let topbar!: ReturnType<typeof createTopbarController>
+let quickCapture!: ReturnType<typeof createQuickCaptureController>
+let boardCtrl!: ReturnType<typeof createBoardController>
 
 const renderBoard = () => {
-  renderBoardView(boardMount, state, actions.t(), {
-    card: {
-      editor: {
-        onCancel: actions.cancelEditor,
-        onSubmitCreate: () => void actions.submitCreate(),
-        onSubmitEdit: (item) => void actions.submitEdit(item),
-        onReloadLatest: actions.startEdit,
-        onForceOverwrite: actions.forceOverwriteLatest
-      },
-      onOpenExternal: (url) => void actions.openExternalSafe(url),
-      onToggle: (item, boundPath) => void actions.toggleItem(item, boundPath),
-      onStartEdit: actions.startEdit,
-      onMove: (item, target, boundPath) => void actions.moveItem(item, target, boundPath),
-      onStartDispatch: actions.startDispatch,
-      onAskDelete: actions.askDelete,
-      onConfirmDelete: () => void actions.confirmDelete(),
-      onCancelDelete: actions.cancelDelete,
-      onDispatchTargetChange: actions.setDispatchTarget,
-      onDispatchPreset: actions.setDispatchPreset,
-      onDispatchClose: actions.closeDispatch,
-      onDispatchSend: (itemId) => void actions.sendDispatch(itemId)
-    },
-    settings: {
-      onClose: () => {
-        state.settingsOpen = false
-        topbar.updateMetaAndCounts()
-        renderBoard()
-      },
-      onSave: () => void actions.saveSettings()
-    },
-    onSyncPending: (boundPath, boundBot) => void actions.syncPending(boundPath, boundBot),
-    onClearPending: (boundPath) => void actions.clearPending(boundPath),
-    onAdoptLegacy: (boundPath) => void actions.clearPending(boundPath, { adoptLegacy: true }),
-    onDismissLegacy: (boundPath) => void actions.clearPending(boundPath, { dismissLegacy: true })
-  })
+  boardCtrl.render(actions.t())
 }
 
 const renderToast = () => {
@@ -73,10 +43,71 @@ const renderToast = () => {
 const actions = createPanelActions(state, {
   renderTopbar: () => topbar.ensure(),
   updateTopbar: () => topbar.updateMetaAndCounts(),
-  invalidateTopbarLocale: () => topbar.invalidateLocale(),
+  invalidateTopbarLocale: () => {
+    topbar.invalidateLocale()
+    boardCtrl.clearCache()
+  },
+  syncQuickCapture: () => quickCapture.sync(),
   renderBoard,
+  updateActiveAndDock: (scrollIntoView) => boardCtrl.updateActiveAndDock(actions.t(), scrollIntoView),
+  getVisibleItems: () => boardCtrl.getRenderedItems(),
+  hasMoreVisibleItems: () => boardCtrl.hasMoreItems(),
+  getTriageItems: () => boardCtrl.getTriageItems(),
   renderToast,
   focusDraftTitle: () => boardMount.querySelector<HTMLInputElement>('#draft-title')?.focus()
+})
+
+boardCtrl = createBoardController(boardMount, dockMount, state, {
+  card: {
+    editor: {
+      onCancel: actions.cancelEditor,
+      onToggleCreateDetails: actions.toggleCreateDetails,
+      onSubmitCreate: () => void actions.submitCreate(),
+      onSubmitEdit: (item) => void actions.submitEdit(item),
+      onReloadLatest: (latest) => actions.startEdit(latest, true),
+      onForceOverwrite: actions.forceOverwriteLatest
+    },
+    onOpenExternal: (url) => void actions.openExternalSafe(url),
+    onToggle: (item, boundPath) => void actions.toggleItem(item, boundPath),
+    onToggleExpand: actions.toggleExpand,
+    onToggleMenu: actions.toggleMenu,
+    onSelectActive: actions.selectActive,
+    onSaveInlineNote: (item, note, boundPath) => void actions.saveInlineNote(item, note, boundPath),
+    onInlineNoteBlur: actions.flushDeferredBoardRender,
+    onStartEdit: (item) => actions.startEdit(item),
+    onMove: (item, target, boundPath) => void actions.moveItem(item, target, boundPath),
+    onStartDispatch: actions.startDispatch,
+    onAskDelete: actions.askDelete,
+    onConfirmDelete: () => void actions.confirmDelete(),
+    onCancelDelete: actions.cancelDelete,
+    onDispatchTargetChange: actions.setDispatchTarget,
+    onDispatchIntentChange: actions.setDispatchIntent,
+    onDispatchCustomInput: actions.setDispatchCustomInput,
+    onDispatchClose: actions.closeDispatch,
+    onDispatchSend: (itemId) => void actions.sendDispatch(itemId)
+  },
+  settings: {
+    onClose: () => {
+      state.settingsOpen = false
+      topbar.updateMetaAndCounts()
+      quickCapture.sync()
+      renderBoard()
+    },
+    onSave: () => void actions.saveSettings()
+  },
+  onSyncPending: (boundPath, boundBot, expectedChangeIds) =>
+    void actions.syncPending(boundPath, boundBot, expectedChangeIds),
+  onClearPending: (boundPath) => void actions.clearPending(boundPath),
+  onAdoptLegacy: (boundPath) => void actions.clearPending(boundPath, { adoptLegacy: true }),
+  onDismissLegacy: (boundPath) => void actions.clearPending(boundPath, { dismissLegacy: true }),
+  onJumpToDone: () => actions.setTab('done'),
+  onExitTriage: actions.exitTriage,
+  onSkipTriage: actions.skipTriage
+})
+
+quickCapture = createQuickCaptureController(quickMount, state, {
+  onInput: actions.setQuickCaptureText,
+  onSubmit: () => void actions.quickCreate()
 })
 
 topbar = createTopbarController(topbarMount, state, {
@@ -84,9 +115,113 @@ topbar = createTopbarController(topbarMount, state, {
   onRefresh: () => void actions.loadBoard(true),
   onOpenFile: () => void actions.openRawFile(),
   onToggleSettings: actions.toggleSettings,
+  onToggleTriage: actions.toggleTriage,
   onTabChange: actions.setTab,
+  onChipChange: actions.setSemanticChip,
   onSearchChange: actions.setSearch,
   onBotFilterChange: actions.setBotFilter
+})
+
+// 点击空白处收起 `⋯` 更多菜单
+document.addEventListener('click', (e) => {
+  if (!state.menuOpenId) return
+  const target = e.target as HTMLElement | null
+  if (!target?.closest('.row-menu, .menu-trigger')) {
+    actions.closeMenu()
+  }
+})
+
+// Linear × Superhuman 全键盘快捷键（自动避让输入框与 IME 组合态）
+document.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+  const target = e.target as HTMLElement | null
+  const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable="true"]'))
+
+  if (e.key === 'Escape') {
+    if (inEditable) {
+      target?.blur()
+      return
+    }
+    if (state.menuOpenId) {
+      e.preventDefault()
+      actions.closeMenu()
+      return
+    }
+    if (state.dispatchId) {
+      e.preventDefault()
+      actions.closeDispatch()
+      return
+    }
+    if (state.creating || state.editingId) {
+      e.preventDefault()
+      actions.cancelEditor()
+      return
+    }
+    if (state.settingsOpen) {
+      e.preventDefault()
+      actions.toggleSettings()
+      return
+    }
+    if (state.triageMode) {
+      e.preventDefault()
+      actions.exitTriage()
+      return
+    }
+    if (state.expandedId) {
+      e.preventDefault()
+      state.expandedId = null
+      renderBoard()
+    }
+    return
+  }
+
+  if (inEditable || state.settingsOpen || state.creating || state.editingId) return
+
+  const key = e.key.toLowerCase()
+  const inInteractive = Boolean(target?.closest('button, a, summary, [role="button"], [role="menuitem"]'))
+  if (key === '/' && !state.triageMode) {
+    e.preventDefault()
+    topbar.focusSearch()
+  } else if (key === 'c' && !state.triageMode) {
+    e.preventDefault()
+    actions.openCreateComposer()
+  } else if (key === 'f') {
+    e.preventDefault()
+    actions.toggleTriage()
+  } else if (key === 'j' || e.key === 'ArrowDown') {
+    e.preventDefault()
+    actions.moveCursor(1)
+  } else if (key === 'k' || e.key === 'ArrowUp') {
+    e.preventDefault()
+    actions.moveCursor(-1)
+  } else if (e.key === 'Enter' && !state.triageMode && !inInteractive) {
+    const item = actions.getFocusedItem()
+    if (item) {
+      e.preventDefault()
+      actions.toggleExpand(item.id)
+    }
+  } else if (key === 'x') {
+    const item = actions.getFocusedItem()
+    if (item && state.board?.filePath) {
+      e.preventDefault()
+      void actions.toggleItem(item, state.board.filePath)
+    }
+  } else if (key === 'a') {
+    const item = actions.getFocusedItem()
+    if (item) {
+      e.preventDefault()
+      actions.startDispatch(item)
+    }
+  } else if (key === 'p') {
+    const item = actions.getFocusedItem()
+    if (item && !item.checked && state.board?.filePath) {
+      e.preventDefault()
+      void actions.moveItem(item, item.section === 'urgent' ? 'todo' : 'urgent', state.board.filePath)
+    }
+  } else if (key === 's' && state.triageMode) {
+    e.preventDefault()
+    actions.skipTriage()
+  }
 })
 
 orca.plugin.on('todos.changed', actions.handleBoardBroadcast)

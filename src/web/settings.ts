@@ -45,6 +45,15 @@ export function buildSettingsDrawer(
   botCol.append(el('label', { class: 'field-label', style: 'margin-bottom:0;' }, s.settingsBotLabel))
   const botSelect = el('select', { class: 'select' })
   botSelect.append(el('option', { value: '', selected: state.settingsDraft.defaultBot === '' }, s.settingsBotAuto))
+  if (state.settingsDraft.defaultBot && !verifiedBots.includes(state.settingsDraft.defaultBot)) {
+    botSelect.append(
+      el(
+        'option',
+        { value: state.settingsDraft.defaultBot, selected: true },
+        `${state.settingsDraft.defaultBot} (${s.unverifiedBotTag})`
+      )
+    )
+  }
   for (const b of verifiedBots) {
     botSelect.append(el('option', { value: b, selected: state.settingsDraft.defaultBot === b }, b))
   }

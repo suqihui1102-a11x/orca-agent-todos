@@ -19,6 +19,7 @@ import type {
   NotifyAgentInput,
   NotifyAgentResult,
   PluginConfig,
+  ResolvedLocale,
   SaveSettingsInput,
   TodoBoard,
   TodoDeleteInput,
@@ -76,12 +77,29 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   const statusService = createStatusService(orca)
 
   let docStyle: DocStyle = 'en'
+  let clientLocale: ResolvedLocale | undefined
   let cachedDocHash = ''
   let cachedDocPath = ''
   let cachedFileExists = false
   let cachedParsed: ParsedTodoDoc | null = null
   let lastBroadcastFp = ''
   let configWarning: string | undefined
+  let snapshotVersion = 0
+  let disposed = false
+  const externalDisposables: (() => void)[] = []
+
+  // 若宿主 SDK 支持 storage.onDidChange，监听外部存储变动以精确失效 pending 缓存
+  const maybeStorage = orca.storage as unknown as { onDidChange?: (cb: () => void) => unknown }
+  if (typeof maybeStorage?.onDidChange === 'function') {
+    const sub = maybeStorage.onDidChange(() => {
+      if (!disposed) pendingStore.invalidateCache()
+    })
+    if (typeof sub === 'function') {
+      externalDisposables.push(sub as () => void)
+    } else if (sub && typeof (sub as { dispose?: unknown }).dispose === 'function') {
+      externalDisposables.push(() => (sub as { dispose: () => void }).dispose())
+    }
+  }
 
   // 全局唯一串行事务队列：保护配置切换、读写校验、pending 更新与 openRawFile 强一致
   let txChain: Promise<unknown> = Promise.resolve()
@@ -110,6 +128,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     getPollIntervalSec: () => config.pollIntervalSec,
     onExternalTick: () =>
       withTxLock(async () => {
+        if (disposed) return
         await refreshInternal({ broadcastOnly: true, checkNewUrgent: true, useStatCache: true })
       }),
     onLog: (msg) => orca.log(msg)
@@ -186,7 +205,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   }
 
   async function publishBroadcastIfNeeded(fullBoard: TodoBoard, preCappedPost?: TodoBoard, forceBroadcast = false): Promise<void> {
-    await statusService.updateStatusBar(fullBoard, config, docStyle)
+    if (disposed) return
+    await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
     const fp = observableFingerprint(fullBoard)
     if (forceBroadcast || fp !== lastBroadcastFp) {
       lastBroadcastFp = fp
@@ -206,10 +226,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   } = {}): Promise<{ fullBoard: TodoBoard; responseBoard: TodoBoard }> {
     const snap = disk.readSync(config.resolvedFilePath, { useStatCache: options.useStatCache })
     const ledgerPath = snap.targetPath
+    // 空闲后台 5s 轮询使用内存缓存（0 storage.get）；显式 load / 写入始终直读最新存储
+    const usePendingCache = Boolean(options.broadcastOnly)
 
     const [pendingRes, legacyPending, bots] = await Promise.all([
-      pendingStore.read(ledgerPath),
-      pendingStore.readLegacy(),
+      pendingStore.read(ledgerPath, { useCache: usePendingCache }),
+      pendingStore.readLegacy({ useCache: usePendingCache }),
       options.refreshBots ? botsService.discover(true) : Promise.resolve(botsService.getCached())
     ])
 
@@ -219,9 +241,11 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     await statusService.handleUrgentNotifications(ledgerPath, currentUrgent, config, docStyle, {
       initBaseline: options.initUrgentBaseline,
       checkNewUrgent: options.checkNewUrgent,
-      hasError: Boolean(snap.error)
+      hasError: Boolean(snap.error),
+      clientLocale
     })
 
+    const nextVer = ++snapshotVersion
     const fullBoard = buildBoardObject(
       ledgerPath,
       snap,
@@ -231,6 +255,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       botsService.resolveDefaultBot(config.defaultBot, bots),
       config,
       {
+        snapshotVersion: nextVer,
         legacyPendingCount: legacyPending.length,
         configWarning,
         storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
@@ -252,11 +277,11 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         await publishBroadcastIfNeeded(fullBoard, postBoard, true)
         return { fullBoard, responseBoard }
       }
-      await statusService.updateStatusBar(fullBoard, config, docStyle)
+      await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
       return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
     }
 
-    await statusService.updateStatusBar(fullBoard, config, docStyle)
+    await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
     return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
   }
 
@@ -293,9 +318,13 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       const outcome = mutator(parsed, snap)
-      if (outcome.conflict || !outcome.items) {
+      if (outcome.error || outcome.conflict || !outcome.items) {
         const { responseBoard } = await refreshInternal({ broadcast: true })
-        return { ...responseBoard, ...(outcome.conflict ? { conflict: outcome.conflict } : {}) }
+        return {
+          ...responseBoard,
+          ...(outcome.error ? { error: outcome.error } : {}),
+          ...(outcome.conflict ? { conflict: outcome.conflict } : {})
+        }
       }
 
       const updatedAt = formatNowLocal()
@@ -323,12 +352,22 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         const emittedPos = emittedIds.indexOf(outcome.trackInputId)
         if (emittedPos >= 0 && emittedPos < reparsed.items.length) {
           const roundItem = reparsed.items[emittedPos]
+          const exp = outcome.mutatedExpected
+          const roundAtt = roundItem.attachmentLinks ?? []
+          const expAtt = exp?.attachmentLinks ?? []
+          const attMatch =
+            roundAtt.length === expAtt.length &&
+            roundAtt.every((l, idx) => l.url === expAtt[idx]?.url)
           if (
-            outcome.mutatedExpected &&
-            (roundItem.title !== outcome.mutatedExpected.title ||
-              roundItem.checked !== outcome.mutatedExpected.checked ||
-              roundItem.section !== outcome.mutatedExpected.section ||
-              roundItem.note !== outcome.mutatedExpected.note)
+            exp &&
+            (roundItem.title !== exp.title ||
+              roundItem.checked !== exp.checked ||
+              roundItem.section !== exp.section ||
+              roundItem.note !== exp.note ||
+              roundItem.detail !== exp.detail ||
+              roundItem.source !== exp.source ||
+              roundItem.suggestedBot !== exp.suggestedBot ||
+              !attMatch)
           ) {
             const { responseBoard } = await refreshInternal({ broadcast: true })
             return {
@@ -384,11 +423,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       const [pendingResult, legacyPending] = await Promise.all([
         outcome.summary
           ? pendingStore.append(ledgerPath, outcome.summary)
-          : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, storageError: r.ok ? undefined : r.error })),
-        pendingStore.readLegacy()
+          : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, addedId: undefined, storageError: r.ok ? undefined : r.error })),
+        pendingStore.readLegacy({ useCache: true })
       ])
 
       const bots = botsService.getCached()
+      const nextVer = ++snapshotVersion
       const fullBoard = buildBoardObject(
         ledgerPath,
         nextSnap,
@@ -398,8 +438,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         botsService.resolveDefaultBot(config.defaultBot, bots),
         config,
         {
+          snapshotVersion: nextVer,
           lastMutatedId,
           lastMutatedRev,
+          lastMutatedChangeId: pendingResult.addedId,
           legacyPendingCount: legacyPending.length,
           configWarning,
           storageError: pendingResult.storageError
@@ -542,7 +584,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
       const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
       const ledgerPath = snap.targetPath
-      const isZh = getEffectiveLocale(config.language, docStyle === 'zh' ? 'zh-CN' : 'en') === 'zh-CN'
+      const isZh = getEffectiveLocale(config.language, clientLocale ?? (docStyle === 'zh' ? 'zh-CN' : 'en')) === 'zh-CN'
 
       if (input.expectedFilePath && input.expectedFilePath !== ledgerPath) {
         return {
@@ -577,18 +619,22 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             error: isZh ? '该待办内容已被外部更新，面板已刷新，请重新确认后再发送。' : 'This item was updated externally. Please review the latest text before sending.'
           }
         }
-        const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh)
-        return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds: [], isZh }
+        const ackIds = input.ackChangeId ? [input.ackChangeId] : []
+        if (ackIds.length > 0) pendingStore.markInFlight(ledgerPath, ackIds)
+        const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh, input.intent)
+        return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds: ackIds, isZh }
       }
 
       const pendingRes = await pendingStore.read(ledgerPath)
       if (!pendingRes.ok) {
         return { ok: false, error: `Pending queue read failed: ${pendingRes.error}` }
       }
-      // 跨面板/跨请求并发防重：排除另一路正在发送中的变更 ID
-      const eligible = pendingStore.filterNotInFlight(ledgerPath, pendingRes.items)
+      // 跨面板/跨请求并发防重：排除另一路正在发送中的变更 ID，并支持绑定面板可见变更范围
+      const expectedSet = input.expectedChangeIds && input.expectedChangeIds.length > 0 ? new Set(input.expectedChangeIds) : null
+      const scoped = expectedSet ? pendingRes.items.filter((c) => expectedSet.has(c.id)) : pendingRes.items
+      const eligible = pendingStore.filterNotInFlight(ledgerPath, scoped)
       if (eligible.length === 0 && !instruction) {
-        const alreadySending = pendingRes.items.length > 0
+        const alreadySending = scoped.length > 0
         return {
           ok: false,
           error: alreadySending
@@ -624,7 +670,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       let updatedBoard: TodoBoard | undefined
-      if (input.clearPendingChanges && prep.sentChangeIds.length > 0) {
+      if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
           const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds)
           const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
@@ -667,7 +713,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
   async function handleSaveSettings(input: SaveSettingsInput): Promise<TodoBoard> {
     await ensureInitialized()
-    return withTxLock(async () => {
+    const prevResolved = config.resolvedFilePath
+    const prevPoll = config.pollIntervalSec
+    const res = await withTxLock(async () => {
       if (input.todoFilePath !== undefined) {
         await orca.settings.set('todoFilePath', input.todoFilePath.trim() || DEFAULT_TODO_PATH)
       }
@@ -684,13 +732,30 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         await orca.settings.set('pollIntervalSec', clampPollSec(input.pollIntervalSec))
       }
       await loadSettingsPreserveOnFailure()
-      ledgerWatcher.restart()
-      const { responseBoard } = await refreshInternal({ broadcast: true, refreshBots: true, initUrgentBaseline: true })
+      if (!disposed && (config.resolvedFilePath !== prevResolved || config.pollIntervalSec !== prevPoll)) {
+        ledgerWatcher.restart()
+      }
+      const { responseBoard } = await refreshInternal({
+        broadcast: true,
+        refreshBots: false,
+        initUrgentBaseline: config.resolvedFilePath !== prevResolved
+      })
       return responseBoard
     })
+    // 后台刷新 Bot 列表（不阻塞设置保存响应）
+    if (!disposed) {
+      void botsService.discover(true).then(async () => {
+        if (disposed) return
+        await withTxLock(() => refreshInternal({ broadcastOnly: true, useStatCache: true }))
+      })
+    }
+    return res
   }
 
   async function handleLoad(input?: TodoLoadInput): Promise<TodoBoard> {
+    if (input?.clientLocale === 'en' || input?.clientLocale === 'zh-CN') {
+      clientLocale = input.clientLocale
+    }
     await ensureInitialized()
     if (input?.force) await botsService.discover(true)
     const { responseBoard } = await withTxLock(() =>
@@ -749,23 +814,46 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   }
 
   async function start(): Promise<void> {
-    await botsService.discover(true)
+    if (disposed) return
+    // 并行启动异步 Bot 发现，绝不让最多 6 秒的外部 CLI 卡住首屏本地 TODO.md 加载
+    const bgBots = botsService.discover(true)
     await withTxLock(async () => {
+      if (disposed) return
       await loadSettingsPreserveOnFailure()
+      if (disposed) return
       await refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, initUrgentBaseline: true })
+      if (disposed) return
       ledgerWatcher.restart()
+    })
+    void bgBots.then(async () => {
+      if (disposed) return
+      await withTxLock(async () => {
+        if (disposed) return
+        await refreshInternal({ broadcastOnly: true, useStatCache: true })
+      })
     })
   }
 
   function stop(): void {
+    disposed = true
     ledgerWatcher.stop()
+    while (externalDisposables.length > 0) {
+      const fn = externalDisposables.pop()
+      try {
+        fn?.()
+      } catch {
+        // ignore
+      }
+    }
   }
 
   return {
     start: ensureInitialized,
     stop,
     loadSettings: loadSettingsPreserveOnFailure,
-    restartWatcherAndTimer: () => ledgerWatcher.restart(),
+    restartWatcherAndTimer: () => {
+      if (!disposed) ledgerWatcher.restart()
+    },
     handleLoad,
     handleRefreshCommand,
     handleToggle,
@@ -778,11 +866,29 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     openRawFile,
     notifyAgent,
     onSettingsChangedExternal: async () => {
-      await botsService.discover(true)
+      if (disposed) return
+      const prevResolved = config.resolvedFilePath
+      const prevPoll = config.pollIntervalSec
       await withTxLock(async () => {
+        if (disposed) return
         await loadSettingsPreserveOnFailure()
-        ledgerWatcher.restart()
-        await refreshInternal({ broadcast: true, refreshBots: false, initUrgentBaseline: true })
+        if (disposed) return
+        if (config.resolvedFilePath !== prevResolved || config.pollIntervalSec !== prevPoll) {
+          ledgerWatcher.restart()
+        }
+        await refreshInternal({
+          broadcast: true,
+          refreshBots: false,
+          initUrgentBaseline: config.resolvedFilePath !== prevResolved
+        })
+      })
+      if (disposed) return
+      void botsService.discover(true).then(async () => {
+        if (disposed) return
+        await withTxLock(async () => {
+          if (disposed) return
+          await refreshInternal({ broadcastOnly: true, useStatCache: true })
+        })
       })
     }
   }

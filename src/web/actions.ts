@@ -1,24 +1,81 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import type { LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
-import { deriveBoardView } from './selectors'
-import { PAGE_LIMIT, type AppState, type FilterTab, type ToastState } from './state'
+import type { DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
+import { deriveBoardView, parseQuickCapture } from './selectors'
+import {
+  createEmptyDraft,
+  PAGE_LIMIT,
+  type AppState,
+  type FilterTab,
+  type SemanticChip,
+  type ToastState
+} from './state'
 
 export interface RenderCallbacks {
   renderTopbar: () => void
   updateTopbar: () => void
   invalidateTopbarLocale: () => void
+  syncQuickCapture: () => void
   renderBoard: () => void
+  updateActiveAndDock: (scrollIntoView?: boolean) => void
+  getVisibleItems: () => TodoItem[]
+  hasMoreVisibleItems: () => boolean
+  getTriageItems: () => TodoItem[]
   renderToast: () => void
   focusDraftTitle: () => void
+}
+
+const VALID_HTTP_URL_RE = /^https?:\/\/\S+$/i
+
+function computePresetText(item: TodoItem, targetBot: string, intent: DispatchIntent, s: Strings): string {
+  if (intent === 'check') return s.presetCheckText
+  if (intent === 'draft') return s.presetDraftText
+  if (intent === 'delegate') {
+    return item.suggestedBot && item.suggestedBot !== targetBot
+      ? s.presetDelegateText(item.suggestedBot)
+      : s.presetDirectFollowupText
+  }
+  return ''
 }
 
 export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let resyncingShrink = false
+  let activeDispatchRequests = 0
+  let deferredBoardRender = false
+
+  function finishBusy(): void {
+    state.busy = false
+    ui.syncQuickCapture()
+    ui.renderBoard()
+  }
+
+  /** 切台账时同步切换按路径隔离的顶部速记草稿，防止把台账 A 的输入误写入台账 B */
+  function syncQuickCaptureForPath(nextPath: string): void {
+    if (!nextPath) return
+    if (state.quickCaptureFilePath && state.quickCaptureFilePath !== nextPath) {
+      state.quickCaptureByPath[state.quickCaptureFilePath] = state.quickCaptureText
+      state.quickCaptureText = state.quickCaptureByPath[nextPath] ?? ''
+    }
+    state.quickCaptureFilePath = nextPath
+  }
+
+  function setQuickCaptureText(text: string): void {
+    const activePath = state.board?.filePath || ''
+    state.quickCaptureText = text
+    state.quickCaptureFilePath = activePath
+    if (activePath) {
+      state.quickCaptureByPath[activePath] = text
+    }
+  }
 
   function t(): Strings {
     const mode: LanguageMode = state.board?.config.language ?? 'auto'
     return getStrings(getEffectiveLocale(mode, orca.locale))
+  }
+
+  function currentClientLocale() {
+    const mode: LanguageMode = state.board?.config.language ?? 'auto'
+    return getEffectiveLocale(mode, orca.locale)
   }
 
   function showToast(toast: ToastState, ms = 3800): void {
@@ -29,6 +86,30 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       ui.renderToast()
     }, ms)
     ui.renderToast()
+  }
+
+  function draftCacheKey(filePath: string, itemId: string | null): string {
+    return `${filePath || '__default__'}::${itemId || 'create'}`
+  }
+
+  /** 切到设置/委派/专注模式时保留未提交草稿及原 rev，返回编辑时严格校验版本防静默覆盖外部更新 */
+  function stashCurrentDraft(): void {
+    if (!state.creating && !state.editingId) return
+    const key = draftCacheKey(state.draftFilePath || state.board?.filePath || '', state.editingId)
+    const hasContent = Boolean(
+      state.draft.title.trim() ||
+        state.draft.detail.trim() ||
+        state.draft.note.trim() ||
+        state.draft.source.trim() ||
+        state.draft.linkUrl.trim()
+    )
+    if (hasContent) {
+      state.draftCache[key] = { draft: { ...state.draft }, rev: state.editingRev }
+    }
+  }
+
+  function clearCachedDraft(filePath: string, itemId: string | null): void {
+    delete state.draftCache[draftCacheKey(filePath, itemId)]
   }
 
   async function openExternalSafe(url: string): Promise<void> {
@@ -48,9 +129,25 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
-  function applyBoardResponse(next: TodoBoard): boolean {
+  /** 统一快照写入门禁：严格校验单调 snapshotVersion 与请求序号，彻底阻止旧文件迟到响应覆盖当前面板 */
+  function acceptSnapshot(next: TodoBoard, reqSeq?: number): boolean {
+    if (reqSeq !== undefined && reqSeq < state.loadReqSeq) return false
+    const nextVer = next.snapshotVersion ?? 0
+    if (nextVer > 0 && state.lastAppliedVersion > 0 && nextVer < state.lastAppliedVersion) {
+      return false
+    }
+    if (nextVer > state.lastAppliedVersion) {
+      state.lastAppliedVersion = nextVer
+    }
     state.board = next
+    syncQuickCaptureForPath(next.filePath)
     ui.updateTopbar()
+    ui.syncQuickCapture()
+    return true
+  }
+
+  function applyBoardResponse(next: TodoBoard): boolean {
+    acceptSnapshot(next)
     if (next.conflict) {
       showToast({ message: next.conflict }, 4500)
       return false
@@ -66,24 +163,36 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   async function loadBoard(force = false): Promise<void> {
+    const mySeq = ++state.loadReqSeq
     state.loading = !state.board
     ui.renderTopbar()
+    ui.syncQuickCapture()
     ui.renderBoard()
     ui.renderToast()
     try {
-      const next = await orca.plugin.request('todos.load', { force })
-      state.board = next
+      const next = await orca.plugin.request('todos.load', { force, clientLocale: currentClientLocale() })
+      acceptSnapshot(next, mySeq)
     } catch (e) {
-      showToast({ message: `Load failed: ${e instanceof Error ? e.message : String(e)}` })
+      if (mySeq === state.loadReqSeq) {
+        showToast({ message: `Load failed: ${e instanceof Error ? e.message : String(e)}` })
+      }
     } finally {
-      state.loading = false
-      ui.renderTopbar()
-      ui.renderBoard()
-      ui.renderToast()
+      if (mySeq === state.loadReqSeq) {
+        state.loading = false
+        ui.renderTopbar()
+        ui.syncQuickCapture()
+        ui.renderBoard()
+        ui.renderToast()
+      }
     }
   }
 
   function handleBoardBroadcast(nextBoard: TodoBoard): void {
+    const nextVer = nextBoard.snapshotVersion ?? 0
+    if (nextVer > 0 && state.lastAppliedVersion > 0 && nextVer < state.lastAppliedVersion) {
+      return
+    }
+
     const prevBoard = state.board
     const prevPath = prevBoard?.filePath || ''
     const pathSwitched = Boolean(prevPath && nextBoard.filePath !== prevPath)
@@ -96,6 +205,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       nextBoard.items.length < prevBoard.items.length &&
       !resyncingShrink
     ) {
+      if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
       state.board = {
         ...nextBoard,
         items: prevBoard.items,
@@ -103,13 +213,14 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       }
       state.loading = false
       ui.renderTopbar()
+      ui.syncQuickCapture()
       resyncingShrink = true
+      const expectedPath = nextBoard.filePath
+      const mySeq = ++state.loadReqSeq
       void orca.plugin
-        .request('todos.load', { force: false })
+        .request('todos.load', { force: false, clientLocale: currentClientLocale() })
         .then((fullResp) => {
-          if (fullResp.filePath === nextBoard.filePath) {
-            state.board = fullResp
-            ui.renderTopbar()
+          if (fullResp.filePath === expectedPath && acceptSnapshot(fullResp, mySeq)) {
             if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
               ui.renderBoard()
             }
@@ -122,14 +233,26 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       return
     }
 
+    if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
+    const prevBotsLen = prevBoard?.availableBots.length ?? 0
     state.board = nextBoard
     state.loading = false
+    syncQuickCaptureForPath(nextBoard.filePath)
     ui.renderTopbar()
+    ui.syncQuickCapture()
 
-    // 跨台账切换时，立即使旧台账的删除确认与派发抽屉失效；若正在编辑/新建，保留草稿但标为跨台账禁写并提示
+    // 跨台账切换时，立即使旧台账的删除确认、行内备注焦点与派发抽屉失效并强制重绘，杜绝旧列表残留误操作
     if (pathSwitched) {
+      deferredBoardRender = false
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement && document.activeElement.closest('.inline-note-wrap')) {
+        document.activeElement.blur()
+      }
       state.confirmDelete = null
+      state.menuOpenId = null
+      state.expandedId = null
+      state.activeId = null
       if (state.dispatchId && state.dispatchFilePath !== nextBoard.filePath) {
+        state.dispatchGen++
         state.dispatchId = null
         state.dispatchRev = ''
         state.dispatchFilePath = ''
@@ -137,45 +260,99 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (state.creating || state.editingId) {
         state.editConflict = t().crossLedgerConflictHint
         state.editConflictCrossFile = true
+      }
+      ui.renderBoard()
+      return
+    }
+
+    // 异步 Bot 发现完成后，若派发抽屉正打开且尚未拿到默认收件人，补齐目标并刷新下拉选项（保留手写指令）
+    if (state.dispatchId && !nextBoard.truncatedMeta) {
+      const botsBecameAvailable = prevBotsLen === 0 && nextBoard.availableBots.length > 0
+      const resolved = nextBoard.effectiveDefaultBot || nextBoard.availableBots[0] || ''
+      if ((!state.dispatchTarget && resolved) || botsBecameAvailable) {
+        if (!state.dispatchTarget && resolved) {
+          state.dispatchTarget = resolved
+          const item = nextBoard.items.find((i) => i.id === state.dispatchId)
+          if (item && !state.dispatchManualEdited) {
+            const nextIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== resolved ? 'delegate' : state.dispatchIntent
+            state.dispatchIntent = nextIntent
+            state.dispatchText = computePresetText(item, resolved, nextIntent, t())
+          }
+        }
         ui.renderBoard()
         return
       }
     }
 
+    const typingInlineNote =
+      typeof document !== 'undefined' && Boolean(document.activeElement?.closest('.inline-note-wrap'))
+    if (typingInlineNote) {
+      deferredBoardRender = true
+      return
+    }
+    if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
+      deferredBoardRender = false
+      ui.renderBoard()
+    }
+  }
+
+  function flushDeferredBoardRender(): void {
+    if (!deferredBoardRender) return
+    deferredBoardRender = false
     if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
       ui.renderBoard()
     }
   }
 
   function openCreateComposer(): void {
-    state.creating = !state.creating
+    if (state.creating) {
+      stashCurrentDraft()
+      state.creating = false
+      ui.syncQuickCapture()
+      ui.renderBoard()
+      return
+    }
+    stashCurrentDraft()
+    state.creating = true
     state.settingsOpen = false
+    state.triageMode = false
     state.editingId = null
     state.editingRev = ''
     state.editingItemSnapshot = null
     state.editConflict = null
     state.editConflictCrossFile = false
     state.dispatchId = null
-    if (state.creating) {
-      state.draftFilePath = state.board?.filePath || ''
-      state.draftNotifyBot = state.board?.effectiveDefaultBot || ''
-      state.draft = {
-        section: state.tab === 'todo' ? 'todo' : 'urgent',
-        title: '',
-        source: '',
-        detail: '',
-        suggestedBot: '',
-        note: '',
-        linkLabel: '',
-        linkUrl: '',
-        notifyDefaultBot: false
-      }
+    state.menuOpenId = null
+    state.draftFilePath = state.board?.filePath || ''
+    state.draftNotifyBot = state.board?.truncatedMeta ? '' : state.board?.effectiveDefaultBot || ''
+
+    // 选项 2A：新建默认「普通待办」，仅在「紧急」Tab 下新建默认紧急
+    const defaultSection: TodoSection = state.tab === 'urgent' ? 'urgent' : 'todo'
+    const cached = state.draftCache[draftCacheKey(state.draftFilePath, null)]
+    if (cached) {
+      state.draft = { ...cached.draft }
+      state.createExpanded = Boolean(
+        cached.draft.detail || cached.draft.source || cached.draft.note || cached.draft.linkUrl || cached.draft.suggestedBot
+      )
+    } else {
+      state.draft = createEmptyDraft(defaultSection)
+      state.createExpanded = false
     }
+    ui.updateTopbar()
+    ui.syncQuickCapture()
     ui.renderBoard()
-    if (state.creating) ui.focusDraftTitle()
+    ui.focusDraftTitle()
+  }
+
+  function toggleCreateDetails(): void {
+    state.createExpanded = !state.createExpanded
+    ui.renderBoard()
   }
 
   function toggleSettings(): void {
+    if (!state.settingsOpen) {
+      stashCurrentDraft()
+    }
     state.settingsOpen = !state.settingsOpen
     state.creating = false
     state.editingId = null
@@ -183,6 +360,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.editConflict = null
     state.editConflictCrossFile = false
     state.dispatchId = null
+    state.menuOpenId = null
     if (state.settingsOpen && state.board) {
       state.settingsDraft = {
         todoFilePath: state.board.config.todoFilePath,
@@ -193,71 +371,232 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       }
     }
     ui.updateTopbar()
+    ui.syncQuickCapture()
     ui.renderBoard()
   }
 
-  function startEdit(item: TodoItem): void {
+  function startEdit(item: TodoItem, ignoreCache = false): void {
+    if (state.editingId !== item.id) {
+      stashCurrentDraft()
+    }
+    const filePath = state.board?.filePath || ''
     state.editingId = item.id
     state.editingRev = item.rev
     state.editingItemSnapshot = item
     state.editConflict = null
     state.editConflictCrossFile = false
-    state.draftFilePath = state.board?.filePath || ''
+    state.draftFilePath = filePath
     state.creating = false
     state.settingsOpen = false
+    state.triageMode = false
     state.dispatchId = null
+    state.menuOpenId = null
     state.confirmDelete = null
-    state.draft = {
-      section: item.section,
-      title: item.title,
-      source: item.source,
-      detail: item.detail,
-      suggestedBot: item.suggestedBot,
-      note: item.note,
-      linkLabel: item.links[0]?.label ?? '',
-      linkUrl: item.links[0]?.url ?? '',
-      notifyDefaultBot: false
+    state.activeId = item.id
+
+    const cached = ignoreCache ? undefined : state.draftCache[draftCacheKey(filePath, item.id)]
+    if (cached) {
+      state.draft = { ...cached.draft }
+      // 恢复草稿时沿用起草时的原 rev；若外部已修改该条目，立刻展示冲突确认栏绝不静默覆盖
+      if (cached.rev) {
+        state.editingRev = cached.rev
+        if (cached.rev !== item.rev) {
+          state.editConflict = t().conflictHint
+        }
+      }
+    } else {
+      // 仅编辑独立附件链接（attachmentLinks），绝不把正文内联链接塞进附件框
+      const atts = item.attachmentLinks ?? item.links
+      state.draft = {
+        section: item.section,
+        title: item.title,
+        source: item.source,
+        detail: item.detail,
+        suggestedBot: item.suggestedBot,
+        note: item.note,
+        linkLabel: atts[0]?.label ?? '',
+        linkUrl: atts[0]?.url ?? '',
+        notifyDefaultBot: false
+      }
     }
+    ui.updateTopbar()
+    ui.syncQuickCapture()
     ui.renderBoard()
+    ui.focusDraftTitle()
   }
 
   function cancelEditor(): void {
+    clearCachedDraft(state.draftFilePath || state.board?.filePath || '', state.editingId)
     state.creating = false
+    state.createExpanded = false
     state.editingId = null
     state.editingRev = ''
     state.editingItemSnapshot = null
     state.editConflict = null
     state.editConflictCrossFile = false
+    ui.syncQuickCapture()
     ui.renderBoard()
   }
 
   function startDispatch(item: TodoItem): void {
     if (state.dispatchId === item.id) {
+      state.dispatchGen++
       state.dispatchId = null
       state.dispatchRev = ''
       state.dispatchFilePath = ''
+      state.dispatchTargetChangedNotice = false
       ui.renderBoard()
       return
     }
+    stashCurrentDraft()
     const s = t()
     const view = deriveBoardView(state.board)
+    // 选项 3A：默认选中配置的默认 Bot（如 secretary），旁边提供 1-click「直发 <suggestedBot>」
     const defBot = state.board?.effectiveDefaultBot || view.verifiedBots[0] || ''
+    const initialIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== defBot ? 'delegate' : 'check'
+
+    state.dispatchGen++
     state.dispatchId = item.id
     state.dispatchRev = item.rev
     state.dispatchFilePath = state.board?.filePath || ''
+    state.expandedId = item.id
+    state.activeId = item.id
     state.editingId = null
     state.editingItemSnapshot = null
     state.editConflict = null
     state.editConflictCrossFile = false
     state.creating = false
     state.settingsOpen = false
+    state.menuOpenId = null
     state.confirmDelete = null
     state.dispatchTarget = defBot
-    state.dispatchText =
-      item.suggestedBot && item.suggestedBot !== defBot
-        ? s.presetDelegateText(item.suggestedBot)
-        : s.presetCheckText
+    state.dispatchIntent = initialIntent
+    state.dispatchText = computePresetText(item, defBot, initialIntent, s)
+    state.dispatchManualEdited = false
+    state.dispatchTargetChangedNotice = false
+    ui.syncQuickCapture()
     ui.renderBoard()
+  }
+
+  function setDispatchTarget(bot: string): void {
+    const s = t()
+    const item = state.board?.items.find((i) => i.id === state.dispatchId)
+    state.dispatchTarget = bot
+    if (item && !state.dispatchManualEdited) {
+      // 未手工修改指令时，切换接收人自动同步意图文案（杜绝“让 xiaoer 转交给 xiaoer”）
+      state.dispatchText = computePresetText(item, bot, state.dispatchIntent, s)
+      state.dispatchTargetChangedNotice = false
+    } else if (state.dispatchManualEdited) {
+      // 手工修改过则保留原文并显式提醒用户复核
+      state.dispatchTargetChangedNotice = true
+    }
+    ui.renderBoard()
+  }
+
+  function setDispatchIntent(intent: DispatchIntent): void {
+    const s = t()
+    const item = state.board?.items.find((i) => i.id === state.dispatchId)
+    state.dispatchIntent = intent
+    state.dispatchManualEdited = false
+    state.dispatchTargetChangedNotice = false
+    if (item) {
+      state.dispatchText = computePresetText(item, state.dispatchTarget, intent, s)
+    }
+    ui.renderBoard()
+  }
+
+  function setDispatchCustomInput(text: string): void {
+    state.dispatchText = text
+    state.dispatchManualEdited = true
+    state.dispatchIntent = 'custom'
+    state.dispatchTargetChangedNotice = false
+  }
+
+  function closeDispatch(): void {
+    state.dispatchGen++
+    state.dispatchId = null
+    state.dispatchRev = ''
+    state.dispatchFilePath = ''
+    state.dispatchTargetChangedNotice = false
+    ui.renderBoard()
+  }
+
+  async function quickCreate(): Promise<void> {
+    if (state.busy) return
+    const s = t()
+    const expectedPath = state.quickCaptureFilePath || state.board?.filePath || ''
+    if (state.board?.filePath && expectedPath && state.board.filePath !== expectedPath) {
+      showToast({ message: s.crossLedgerConflictHint }, 4500)
+      syncQuickCaptureForPath(state.board.filePath)
+      ui.syncQuickCapture()
+      return
+    }
+    const view = deriveBoardView(state.board)
+    const parsed = parseQuickCapture(state.quickCaptureText, view.filterBots)
+    if (!parsed.title) {
+      showToast({ message: s.toastNeedTitle })
+      return
+    }
+    const section: TodoSection = parsed.urgent || state.tab === 'urgent' ? 'urgent' : 'todo'
+
+    state.busy = true
+    ui.syncQuickCapture()
+    try {
+      const nextBoard = await orca.plugin.request('todos.upsert', {
+        expectedFilePath: expectedPath,
+        section,
+        title: parsed.title,
+        suggestedBot: parsed.suggestedBot
+      })
+      if (applyBoardResponse(nextBoard)) {
+        state.quickCaptureText = ''
+        if (expectedPath) state.quickCaptureByPath[expectedPath] = ''
+        if (nextBoard.lastMutatedId) {
+          state.activeId = nextBoard.lastMutatedId
+        }
+        if (state.tab === 'done') {
+          state.tab = 'open'
+          ui.updateTopbar()
+        }
+        showToast({ message: s.toastSaved })
+      }
+    } catch (e) {
+      showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+    } finally {
+      finishBusy()
+    }
+  }
+
+  async function saveInlineNote(item: TodoItem, nextNote: string, boundFilePath: string): Promise<void> {
+    if (state.busy) return
+    const s = t()
+    state.busy = true
+    try {
+      const nextBoard = await orca.plugin.request('todos.upsert', {
+        id: item.id,
+        expectedRev: item.rev,
+        expectedFilePath: boundFilePath,
+        section: item.section,
+        title: item.title,
+        timestamp: item.timestamp,
+        source: item.source,
+        detail: item.detail,
+        suggestedBot: item.suggestedBot,
+        attachmentLinks: item.attachmentLinks ?? item.links,
+        note: nextNote
+      })
+      if (applyBoardResponse(nextBoard)) {
+        if (nextBoard.lastMutatedId) {
+          state.expandedId = nextBoard.lastMutatedId
+          state.activeId = nextBoard.lastMutatedId
+        }
+        showToast({ message: s.toastNoteSaved })
+      }
+    } catch (e) {
+      showToast({ message: `Note save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+    } finally {
+      finishBusy()
+    }
   }
 
   async function submitCreate(): Promise<void> {
@@ -277,9 +616,12 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       showToast({ message: s.toastNeedTitle })
       return
     }
-    const links: TodoLink[] = /^https?:\/\//i.test(state.draft.linkUrl.trim())
-      ? [{ label: state.draft.linkLabel.trim() || 'Link', url: state.draft.linkUrl.trim() }]
-      : []
+    const rawUrl = state.draft.linkUrl.trim()
+    if (rawUrl && !VALID_HTTP_URL_RE.test(rawUrl)) {
+      showToast({ message: s.toastInvalidUrl }, 4200)
+      return
+    }
+    const attachmentLinks: TodoLink[] = rawUrl ? [{ label: state.draft.linkLabel.trim() || 'Link', url: rawUrl }] : []
 
     const shouldNotify = state.draft.notifyDefaultBot
     const targetBot = state.draftNotifyBot
@@ -296,7 +638,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         detail: state.draft.detail,
         suggestedBot: state.draft.suggestedBot,
         note: noteVal,
-        links
+        attachmentLinks
       })
       const ok = applyBoardResponse(nextBoard)
       if (!ok) {
@@ -307,28 +649,46 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ui.renderBoard()
         return
       }
+      clearCachedDraft(expectedPath, null)
       state.creating = false
+      state.createExpanded = false
       state.editConflict = null
       state.editConflictCrossFile = false
+      if (nextBoard.lastMutatedId) state.activeId = nextBoard.lastMutatedId
+      ui.syncQuickCapture()
       ui.renderBoard()
 
-      if (shouldNotify && targetBot && nextBoard.lastMutatedId && nextBoard.lastMutatedRev) {
-        const res = await orca.plugin.request('todos.notifyAgent', {
-          targetBot,
-          itemId: nextBoard.lastMutatedId,
-          expectedItemRev: nextBoard.lastMutatedRev,
-          expectedFilePath: nextBoard.filePath,
-          instruction: noteVal ? `${s.presetCheckText} (${noteVal})` : s.presetCheckText
-        })
-        showToast({ message: res.ok ? s.toastSynced(targetBot) : res.message })
+      if (
+        shouldNotify &&
+        targetBot &&
+        !state.board?.truncatedMeta &&
+        !nextBoard.truncatedMeta &&
+        nextBoard.lastMutatedId &&
+        nextBoard.lastMutatedRev
+      ) {
+        try {
+          const res = await orca.plugin.request('todos.notifyAgent', {
+            targetBot,
+            itemId: nextBoard.lastMutatedId,
+            expectedItemRev: nextBoard.lastMutatedRev,
+            expectedFilePath: nextBoard.filePath,
+            instruction: noteVal ? `${s.presetCheckText} (${noteVal})` : s.presetCheckText,
+            intent: 'check',
+            // 仅销掉本次新建产生的单条变更 ID，保留其他未通知编辑
+            ackChangeId: nextBoard.lastMutatedChangeId
+          })
+          if (res.board) acceptSnapshot(res.board)
+          showToast({ message: res.ok ? s.toastSynced(targetBot) : s.toastSavedNotifyFailed(res.message) }, 4500)
+        } catch (err) {
+          showToast({ message: s.toastSavedNotifyFailed(err instanceof Error ? err.message : String(err)) }, 4500)
+        }
       } else {
         showToast({ message: s.toastSaved })
       }
     } catch (e) {
       showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
@@ -349,12 +709,19 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       showToast({ message: s.toastNeedTitle })
       return
     }
-    const nextLinks: TodoLink[] = []
-    if (/^https?:\/\//i.test(state.draft.linkUrl.trim())) {
-      nextLinks.push({ label: state.draft.linkLabel.trim() || 'Link', url: state.draft.linkUrl.trim() })
+    const rawUrl = state.draft.linkUrl.trim()
+    if (rawUrl && !VALID_HTTP_URL_RE.test(rawUrl)) {
+      showToast({ message: s.toastInvalidUrl }, 4200)
+      return
     }
-    for (const extra of item.links.slice(1)) {
-      if (!nextLinks.some((l) => l.url === extra.url)) nextLinks.push(extra)
+
+    const prevAttachments = item.attachmentLinks ?? item.links
+    const nextAttachments: TodoLink[] = []
+    if (rawUrl) {
+      nextAttachments.push({ label: state.draft.linkLabel.trim() || 'Link', url: rawUrl })
+    }
+    for (const extra of prevAttachments.slice(1)) {
+      if (!nextAttachments.some((l) => l.url === extra.url)) nextAttachments.push(extra)
     }
 
     state.busy = true
@@ -371,15 +738,20 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         detail: state.draft.detail,
         suggestedBot: state.draft.suggestedBot,
         note: state.draft.note,
-        links: nextLinks
+        attachmentLinks: nextAttachments
       })
       const ok = applyBoardResponse(nextBoard)
       if (ok) {
+        clearCachedDraft(expectedPath, item.id)
         state.editingId = null
         state.editingRev = ''
         state.editingItemSnapshot = null
         state.editConflict = null
         state.editConflictCrossFile = false
+        if (nextBoard.lastMutatedId) {
+          state.activeId = nextBoard.lastMutatedId
+          if (state.expandedId === item.id) state.expandedId = nextBoard.lastMutatedId
+        }
         showToast({ message: s.toastSaved })
       } else if (nextBoard.conflict) {
         state.editConflict = nextBoard.conflict
@@ -388,13 +760,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     } catch (e) {
       showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
   function forceOverwriteLatest(latest: TodoItem): void {
-    // 跨文件冲突严禁强行覆盖
     if (state.editConflictCrossFile || (state.draftFilePath && state.board?.filePath !== state.draftFilePath)) {
       showToast({ message: t().crossLedgerConflictHint }, 4500)
       return
@@ -411,6 +781,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const prevChecked = item.checked
     const prevSection = item.section
     state.busy = true
+    state.menuOpenId = null
     try {
       const next = await orca.plugin.request('todos.toggle', {
         id: item.id,
@@ -419,6 +790,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: boundFilePath
       })
       if (applyBoardResponse(next)) {
+        if (state.expandedId === item.id) state.expandedId = null
+        if (state.dispatchId === item.id) {
+          state.dispatchGen++
+          state.dispatchId = null
+        }
         const shortTitle = item.title.slice(0, 22)
         showToast({
           message: !prevChecked ? s.toastCompleted(shortTitle) : s.toastReopened(shortTitle),
@@ -436,8 +812,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     } catch (e) {
       showToast({ message: `Toggle failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
@@ -464,8 +839,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     } catch (e) {
       showToast({ message: `Undo failed: ${e instanceof Error ? e.message : String(e)}` })
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
@@ -473,6 +847,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (state.busy) return
     const s = t()
     state.busy = true
+    state.menuOpenId = null
     try {
       const next = await orca.plugin.request('todos.move', {
         id: item.id,
@@ -481,13 +856,13 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: boundFilePath
       })
       if (applyBoardResponse(next)) {
+        if (next.lastMutatedId) state.activeId = next.lastMutatedId
         showToast({ message: target === 'urgent' ? s.toastUrgent : s.toastTodo })
       }
     } catch (e) {
       showToast({ message: `Move failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
@@ -501,6 +876,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (state.busy || !target) return
     const s = t()
     state.confirmDelete = null
+    state.menuOpenId = null
     state.busy = true
     try {
       const next = await orca.plugin.request('todos.delete', {
@@ -509,33 +885,51 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: target.filePath
       })
       if (applyBoardResponse(next)) {
+        if (state.expandedId === target.id) state.expandedId = null
+        if (state.activeId === target.id) state.activeId = null
         showToast({ message: s.toastDeleted })
       }
     } catch (e) {
       showToast({ message: `Delete failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
   async function sendDispatch(itemId: string): Promise<void> {
     if (state.dispatching || !state.dispatchTarget) return
+    if (state.board?.truncatedMeta) {
+      showToast({ message: t().truncatedMetaHint }, 5000)
+      return
+    }
+    const myGen = state.dispatchGen
+    const targetBot = state.dispatchTarget
+    const rev = state.dispatchRev
+    const filePath = state.dispatchFilePath || state.board?.filePath
+    const instruction = state.dispatchText.trim()
+    const intent = state.dispatchIntent
+
+    activeDispatchRequests++
     state.dispatching = true
     ui.renderBoard()
     try {
       const res = await orca.plugin.request('todos.notifyAgent', {
-        targetBot: state.dispatchTarget,
+        targetBot,
         itemId,
-        expectedItemRev: state.dispatchRev,
-        expectedFilePath: state.dispatchFilePath || state.board?.filePath,
-        instruction: state.dispatchText.trim()
+        expectedItemRev: rev,
+        expectedFilePath: filePath,
+        instruction,
+        intent
       })
       if (res.board) applyBoardResponse(res.board)
       if (res.ok) {
-        state.dispatchId = null
-        state.dispatchRev = ''
-        state.dispatchFilePath = ''
+        // 仅当抽屉未切换至新条目/新会话代次时才关闭，防止异步竞态误关新抽屉
+        if (state.dispatchGen === myGen && state.dispatchId === itemId) {
+          state.dispatchId = null
+          state.dispatchRev = ''
+          state.dispatchFilePath = ''
+          state.dispatchTargetChangedNotice = false
+        }
         showToast({ message: `✓ ${res.message}` })
       } else {
         showToast({ message: res.message }, 5000)
@@ -543,14 +937,20 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     } catch (e) {
       showToast({ message: `Dispatch failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.dispatching = false
+      // 发送锁按独立在途计数释放，避免中途切抽屉或切台账导致新抽屉永久卡死在发送中
+      activeDispatchRequests = Math.max(0, activeDispatchRequests - 1)
+      state.dispatching = activeDispatchRequests > 0
       ui.renderBoard()
     }
   }
 
-  async function syncPending(boundFilePath: string, boundBot: string): Promise<void> {
+  async function syncPending(boundFilePath: string, boundBot: string, expectedChangeIds: string[]): Promise<void> {
     if (state.syncingPending) return
     const s = t()
+    if (state.board?.truncatedMeta) {
+      showToast({ message: s.truncatedMetaHint }, 5000)
+      return
+    }
     if (state.board?.filePath && boundFilePath && state.board.filePath !== boundFilePath) {
       showToast({ message: s.crossLedgerConflictHint }, 4500)
       ui.renderBoard()
@@ -567,7 +967,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         targetBot: boundBot,
         expectedFilePath: boundFilePath,
         instruction: '',
-        clearPendingChanges: true
+        clearPendingChanges: true,
+        expectedChangeIds
       })
       if (res.board) applyBoardResponse(res.board)
       showToast({ message: res.ok ? s.toastSynced(boundBot) : res.message }, 4200)
@@ -604,18 +1005,18 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         notifyOnUrgent: state.settingsDraft.notifyOnUrgent,
         pollIntervalSec: state.settingsDraft.pollIntervalSec
       })
-      state.board = next
+      acceptSnapshot(next)
       state.settingsOpen = false
       ui.invalidateTopbarLocale()
       ui.renderTopbar()
+      ui.syncQuickCapture()
       ui.renderBoard()
       ui.renderToast()
       showToast({ message: t().toastSettingsSaved })
     } catch (e) {
       showToast({ message: `Settings save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
-      state.busy = false
-      ui.renderBoard()
+      finishBusy()
     }
   }
 
@@ -631,6 +1032,16 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   function setTab(tab: FilterTab): void {
     state.tab = tab
     state.visibleLimit = PAGE_LIMIT
+    state.menuOpenId = null
+    if (tab === 'done') state.semanticChip = 'all'
+    ui.updateTopbar()
+    ui.renderBoard()
+  }
+
+  function setSemanticChip(chip: SemanticChip): void {
+    state.semanticChip = chip
+    state.visibleLimit = PAGE_LIMIT
+    state.menuOpenId = null
     ui.updateTopbar()
     ui.renderBoard()
   }
@@ -638,12 +1049,123 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   function setSearch(q: string): void {
     state.search = q
     state.visibleLimit = PAGE_LIMIT
+    state.menuOpenId = null
+    // 搜索联动顶栏 4 个 Tab 实时计数
+    ui.updateTopbar()
     ui.renderBoard()
   }
 
   function setBotFilter(bot: string): void {
     state.botFilter = bot
     state.visibleLimit = PAGE_LIMIT
+    state.menuOpenId = null
+    ui.updateTopbar()
+    ui.renderBoard()
+  }
+
+  function toggleExpand(itemId: string): void {
+    state.menuOpenId = null
+    state.confirmDelete = null
+    state.activeId = itemId
+    if (state.expandedId === itemId) {
+      state.expandedId = null
+      if (state.dispatchId === itemId) {
+        state.dispatchGen++
+        state.dispatchId = null
+      }
+    } else {
+      state.expandedId = itemId
+    }
+    ui.renderBoard()
+  }
+
+  function toggleMenu(itemId: string): void {
+    state.activeId = itemId
+    state.confirmDelete = null
+    state.menuOpenId = state.menuOpenId === itemId ? null : itemId
+    ui.renderBoard()
+  }
+
+  function closeMenu(): void {
+    if (!state.menuOpenId) return
+    state.menuOpenId = null
+    state.confirmDelete = null
+    ui.renderBoard()
+  }
+
+  function selectActive(itemId: string): void {
+    if (state.activeId === itemId) return
+    state.activeId = itemId
+    ui.updateActiveAndDock(false)
+  }
+
+  function moveCursor(delta: 1 | -1): void {
+    if (state.triageMode) {
+      const items = ui.getTriageItems()
+      if (items.length <= 1) return
+      state.triageIndex = (state.triageIndex + delta + items.length) % items.length
+      state.dispatchId = null
+      ui.renderBoard()
+      return
+    }
+    let items = ui.getVisibleItems()
+    if (items.length === 0) return
+    const idx = state.activeId ? items.findIndex((i) => i.id === state.activeId) : -1
+    if (delta > 0 && idx === items.length - 1 && ui.hasMoreVisibleItems()) {
+      // 游标触达分页末尾时自动加载下一页，绝不指向未挂载的条目
+      state.visibleLimit += PAGE_LIMIT
+      ui.renderBoard()
+      items = ui.getVisibleItems()
+    }
+    const nextIdx = idx < 0 ? (delta > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, idx + delta))
+    state.activeId = items[nextIdx].id
+    ui.updateActiveAndDock(true)
+  }
+
+  function getFocusedItem(): TodoItem | undefined {
+    if (state.triageMode) {
+      const items = ui.getTriageItems()
+      if (items.length === 0) return undefined
+      const idx = ((state.triageIndex % items.length) + items.length) % items.length
+      return items[idx]
+    }
+    const items = ui.getVisibleItems()
+    if (!state.activeId) return items[0]
+    return items.find((i) => i.id === state.activeId) ?? items[0]
+  }
+
+  function toggleTriage(): void {
+    if (!state.triageMode) {
+      stashCurrentDraft()
+      state.creating = false
+      state.editingId = null
+      state.settingsOpen = false
+      state.menuOpenId = null
+      state.dispatchId = null
+      state.triageIndex = 0
+    } else {
+      state.dispatchId = null
+    }
+    state.triageMode = !state.triageMode
+    ui.updateTopbar()
+    ui.syncQuickCapture()
+    ui.renderBoard()
+  }
+
+  function exitTriage(): void {
+    if (!state.triageMode) return
+    state.triageMode = false
+    state.dispatchId = null
+    ui.updateTopbar()
+    ui.syncQuickCapture()
+    ui.renderBoard()
+  }
+
+  function skipTriage(): void {
+    const items = ui.getTriageItems()
+    if (items.length <= 1) return
+    state.triageIndex = (state.triageIndex + 1) % items.length
+    state.dispatchId = null
     ui.renderBoard()
   }
 
@@ -653,10 +1175,20 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     loadBoard,
     handleBoardBroadcast,
     openCreateComposer,
+    toggleCreateDetails,
     toggleSettings,
     startEdit,
     cancelEditor,
     startDispatch,
+    setDispatchTarget,
+    setDispatchIntent,
+    setDispatchCustomInput,
+    closeDispatch,
+    sendDispatch,
+    setQuickCaptureText,
+    flushDeferredBoardRender,
+    quickCreate,
+    saveInlineNote,
     submitCreate,
     submitEdit,
     forceOverwriteLatest,
@@ -669,27 +1201,22 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       state.confirmDelete = null
       ui.renderBoard()
     },
-    setDispatchTarget: (bot: string) => {
-      state.dispatchTarget = bot
-      ui.renderBoard()
-    },
-    setDispatchPreset: (text: string) => {
-      state.dispatchText = text
-      ui.renderBoard()
-    },
-    closeDispatch: () => {
-      state.dispatchId = null
-      state.dispatchRev = ''
-      state.dispatchFilePath = ''
-      ui.renderBoard()
-    },
-    sendDispatch,
     syncPending,
     clearPending,
     saveSettings,
     openRawFile,
     setTab,
+    setSemanticChip,
     setSearch,
-    setBotFilter
+    setBotFilter,
+    toggleExpand,
+    toggleMenu,
+    closeMenu,
+    selectActive,
+    moveCursor,
+    getFocusedItem,
+    toggleTriage,
+    exitTriage,
+    skipTriage
   }
 }

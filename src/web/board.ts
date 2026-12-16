@@ -1,229 +1,570 @@
-import type { Strings } from '../i18n'
+import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import type { TodoItem, TodoSection } from '../protocol'
-import { buildCard, type CardHandlers } from './card'
+import { buildCard, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
 import { el, ICONS, svgIcon } from './dom'
 import { buildEditorForm } from './editor'
-import { deriveBoardView, selectFilteredSections } from './selectors'
+import { computeFilteredBoard, deriveBoardView, parseQuickCapture, selectFilteredSections } from './selectors'
 import { buildSettingsDrawer, type SettingsHandlers } from './settings'
 import { PAGE_LIMIT, type AppState } from './state'
+
+export interface QuickCaptureHandlers {
+  onInput: (text: string) => void
+  onSubmit: () => void
+}
+
+/** 持久顶部自然语法速记栏：不随面板重绘销毁，保障中文 IME 连续录入 */
+export function createQuickCaptureController(mount: HTMLElement, state: AppState, handlers: QuickCaptureHandlers) {
+  let built = false
+  let builtLocale = ''
+  let inputEl: HTMLInputElement | null = null
+  let previewEl: HTMLElement | null = null
+  let wrapEl: HTMLElement | null = null
+
+  function updatePreview(): void {
+    if (!previewEl) return
+    const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
+    const s = getStrings(locale)
+    const view = deriveBoardView(state.board)
+    const parsed = parseQuickCapture(state.quickCaptureText, view.filterBots)
+    previewEl.replaceChildren()
+    if (parsed.urgent) {
+      previewEl.append(el('span', { class: 'qc-tag urgent' }, `⚡ ${s.quickUrgentTag}`))
+    }
+    if (parsed.suggestedBot) {
+      previewEl.append(el('span', { class: 'qc-tag bot' }, `@${parsed.suggestedBot}`))
+    }
+  }
+
+  function syncVisibilityAndValue(): void {
+    const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
+    if (!built || builtLocale !== locale) {
+      ensure()
+      return
+    }
+    if (wrapEl) {
+      wrapEl.hidden = state.settingsOpen || state.triageMode || state.creating || state.loading
+    }
+    if (inputEl && inputEl.value !== state.quickCaptureText && document.activeElement !== inputEl) {
+      inputEl.value = state.quickCaptureText
+    }
+    if (inputEl) {
+      inputEl.disabled = state.busy
+    }
+    updatePreview()
+  }
+
+  function ensure(): void {
+    const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
+    built = true
+    builtLocale = locale
+    const s = getStrings(locale)
+
+    wrapEl = el('div', { class: 'quick-capture-wrap' })
+    const box = el('div', { class: 'quick-capture' })
+    box.append(el('span', { class: 'quick-capture-icon' }, svgIcon(ICONS.plus, 13)))
+
+    inputEl = el('input', {
+      id: 'quick-capture-input',
+      class: 'quick-capture-input',
+      type: 'text',
+      placeholder: s.quickCapturePlaceholder,
+      value: state.quickCaptureText
+    })
+    let composing = false
+    inputEl.addEventListener('compositionstart', () => {
+      composing = true
+    })
+    inputEl.addEventListener('compositionend', () => {
+      composing = false
+      handlers.onInput(inputEl?.value ?? '')
+      updatePreview()
+    })
+    inputEl.addEventListener('input', () => {
+      if (composing) return
+      handlers.onInput(inputEl?.value ?? '')
+      updatePreview()
+    })
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.isComposing) return
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        handlers.onSubmit()
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        inputEl?.blur()
+      }
+    })
+
+    previewEl = el('div', { class: 'qc-preview' })
+    box.append(inputEl, previewEl)
+    wrapEl.append(box)
+    mount.replaceChildren(wrapEl)
+    syncVisibilityAndValue()
+  }
+
+  function focus(): void {
+    if (!inputEl) return
+    inputEl.focus()
+  }
+
+  return { ensure, sync: syncVisibilityAndValue, focus }
+}
 
 export interface BoardHandlers {
   card: CardHandlers
   settings: SettingsHandlers
-  onSyncPending: (boundFilePath: string, boundBot: string) => void
+  onSyncPending: (boundFilePath: string, boundBot: string, expectedChangeIds: string[]) => void
   onClearPending: (boundFilePath: string) => void
   onAdoptLegacy: (boundFilePath: string) => void
   onDismissLegacy: (boundFilePath: string) => void
+  onJumpToDone: () => void
+  onExitTriage: () => void
+  onSkipTriage: () => void
 }
 
 function sectionLabel(sec: TodoSection, s: Strings): string {
   return sec === 'urgent' ? s.secUrgent : sec === 'done' ? s.secDone : s.secTodo
 }
 
-/** 渲染主体内容区，支持增量「展开更多」避免重绘已有卡片，并在外部改标题导致 ID 变更时独立挂载编辑草稿 */
-export function renderBoardView(mount: HTMLElement, state: AppState, s: Strings, handlers: BoardHandlers): void {
-  const frag = document.createDocumentFragment()
-  const board = state.board
-  const boundFilePath = board?.filePath || ''
-  const view = deriveBoardView(board)
-  const defBot = board?.effectiveDefaultBot || ''
+/**
+ * 局部复用面板渲染器：
+ * - 普通卡片按 `${filePath}:${item.id}` + 视觉签名缓存 DOM，切游标/改搜索/改单卡不重建未变兄弟卡片；
+ * - 底部 1 行 Raycast 上下文动作坞随 `activeId` 独立原位更新，零全量 DOM 抖动。
+ */
+export function createBoardController(
+  mount: HTMLElement,
+  dockMount: HTMLElement,
+  state: AppState,
+  handlers: BoardHandlers
+) {
+  const cardCache = new Map<string, { el: HTMLElement; sig: string }>()
+  let lastCachedPath = ''
+  let lastVisibleItems: TodoItem[] = []
+  let lastRenderedItems: TodoItem[] = []
+  let lastTriageItems: TodoItem[] = []
+  let lastBoundFilePath = ''
 
-  if (board?.error) {
-    frag.append(el('div', { class: 'error-banner' }, board.error))
+  function clearCache(): void {
+    cardCache.clear()
   }
 
-  if (board?.configWarning) {
-    frag.append(
-      el(
-        'div',
-        { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
-        el('div', { class: 'sync-banner-text' }, board.configWarning)
-      )
-    )
+  function getVisibleItems(): TodoItem[] {
+    return lastVisibleItems
   }
 
-  if (board?.storageError) {
-    frag.append(
-      el(
-        'div',
-        { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
-        el('div', { class: 'sync-banner-text' }, board.storageError)
-      )
-    )
+  function getRenderedItems(): TodoItem[] {
+    return lastRenderedItems
   }
 
-  if (board?.truncated) {
-    frag.append(
-      el(
-        'div',
-        { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
-        el('div', { class: 'sync-banner-text' }, s.truncatedHint(board.items.length, board.totalItems))
-      )
-    )
+  function hasMoreItems(): boolean {
+    return lastRenderedItems.length < lastVisibleItems.length
   }
 
-  if (state.settingsOpen) {
-    frag.append(buildSettingsDrawer(state, view.verifiedBots, s, handlers.settings))
+  function getTriageItems(): TodoItem[] {
+    return lastTriageItems
   }
 
-  const legacyCount = board?.legacyPendingCount ?? 0
-  if (legacyCount > 0 && !state.settingsOpen) {
-    const legBanner = el(
-      'div',
-      { class: 'sync-banner', style: 'background:var(--note-bg);border-color:var(--note-border);' },
-      el('div', { class: 'sync-banner-text' }, s.legacyPendingHint(legacyCount)),
-      el(
-        'div',
-        { class: 'sync-banner-actions' },
-        (() => {
-          const adoptBtn = el('button', { class: 'btn btn-xs', type: 'button' }, s.legacyAdoptBtn)
-          adoptBtn.addEventListener('click', () => handlers.onAdoptLegacy(boundFilePath))
-          return adoptBtn
-        })(),
-        (() => {
-          const disBtn = el('button', { class: 'ghost-btn', type: 'button' }, s.legacyDismissBtn)
-          disBtn.addEventListener('click', () => handlers.onDismissLegacy(boundFilePath))
-          return disBtn
-        })()
-      )
-    )
-    frag.append(legBanner)
-  }
+  function buildCardWithReuse(
+    item: TodoItem,
+    boundFilePath: string,
+    verifiedBots: string[],
+    locale: string,
+    s: Strings
+  ): HTMLElement {
+    const isEditing = state.editingId === item.id
+    const isDispatchingThis = state.dispatchId === item.id
+    const isExpanded = state.expandedId === item.id || isDispatchingThis
+    const isMenuOpen = !isExpanded && state.menuOpenId === item.id
+    const isConfirmingThis =
+      state.confirmDelete !== null &&
+      state.confirmDelete.id === item.id &&
+      state.confirmDelete.filePath === boundFilePath
 
-  const pending = board?.pendingChanges ?? []
-  if (pending.length > 0 && !state.settingsOpen) {
-    const latest = pending[pending.length - 1]
-    const banner = el(
-      'div',
-      { class: 'sync-banner' },
-      el(
-        'div',
-        { class: 'sync-banner-text' },
-        el('div', { style: 'font-weight:600;' }, s.pendingTitle(pending.length)),
-        el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary))
-      ),
-      el(
-        'div',
-        { class: 'sync-banner-actions' },
-        defBot
-          ? (() => {
-              const notifyBtn = el(
-                'button',
-                { class: 'btn btn-soft btn-xs', type: 'button', disabled: state.syncingPending },
-                svgIcon(ICONS.send, 11),
-                state.syncingPending ? s.syncing : s.notifyBot(defBot)
-              )
-              // 绑定渲染时的台账路径与目标 Bot，切换台账后旧横幅绝不误发给新 Bot
-              notifyBtn.addEventListener('click', () => handlers.onSyncPending(boundFilePath, defBot))
-              return notifyBtn
-            })()
-          : null,
-        (() => {
-          const dismissBtn = el('button', { class: 'ghost-btn', type: 'button', title: s.dismissPendingTip }, '×')
-          dismissBtn.addEventListener('click', () => handlers.onClearPending(boundFilePath))
-          return dismissBtn
-        })()
-      )
-    )
-    frag.append(banner)
-  }
+    // 编辑态、派发抽屉、菜单或确认删除态需实时反映表单/草稿，不走静态缓存；其余所有兄弟卡片直接复用原 DOM
+    const cacheable = !isEditing && !isDispatchingThis && !isMenuOpen && !isConfirmingThis
+    const cacheKey = `${boundFilePath}:${item.id}`
+    const sig = `${locale}|${item.rev}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}`
 
-  if (state.creating) {
-    frag.append(buildEditorForm('create', state, view.verifiedBots, s, handlers.card.editor))
-  }
-
-  const sections = selectFilteredSections(view, state.tab, state.search, state.botFilter)
-
-  // 若正在编辑的条目因外部改标题/删改或切换台账而不在当前渲染列表中，在顶部独立挂载草稿避免用户输入丢失
-  if (state.editingId) {
-    const stillVisible = sections.some((sec) => sec.items.some((i) => i.id === state.editingId))
-    if (!stillVisible && state.editingItemSnapshot) {
-      frag.append(buildEditorForm('edit', state, view.verifiedBots, s, handlers.card.editor, state.editingItemSnapshot))
+    if (cacheable) {
+      const hit = cardCache.get(cacheKey)
+      if (hit && hit.sig === sig) {
+        hit.el.classList.toggle('is-active', state.activeId === item.id)
+        return hit.el
+      }
     }
+
+    const built = buildCard(item, boundFilePath, state, verifiedBots, s, handlers.card)
+    if (cacheable) {
+      if (cardCache.size > 400) cardCache.clear()
+      cardCache.set(cacheKey, { el: built, sig })
+    } else {
+      cardCache.delete(cacheKey)
+    }
+    return built
   }
 
-  const content = el('main', { class: 'content' })
+  function renderDock(s: Strings): void {
+    if (state.triageMode || state.settingsOpen || state.loading) {
+      dockMount.replaceChildren()
+      return
+    }
+    const activeItem = state.activeId ? lastVisibleItems.find((i) => i.id === state.activeId) : undefined
+    const dock = el('footer', { class: 'action-dock', role: 'toolbar' })
 
-  if (state.loading) {
-    content.append(el('div', { class: 'empty' }, el('div', { class: 'empty-title' }, s.loading)))
-  } else {
-    const totalVisible = sections.reduce((acc, sec) => acc + sec.items.length, 0)
-    const q = state.search.trim()
-    if (totalVisible === 0) {
-      content.append(
+    if (!activeItem) {
+      dock.append(el('span', { class: 'dock-idle' }, s.dockHints.idle))
+      dockMount.replaceChildren(dock)
+      return
+    }
+
+    const isExpanded = state.expandedId === activeItem.id || state.dispatchId === activeItem.id
+    const left = el(
+      'div',
+      { class: 'dock-left' },
+      el('span', { class: `sec-dot ${activeItem.section}` }),
+      el('span', { class: 'dock-title', title: activeItem.title }, activeItem.title)
+    )
+
+    const right = el('div', { class: 'dock-actions' })
+
+    const expandBtn = el(
+      'button',
+      { class: 'dock-btn', type: 'button' },
+      el('kbd', { class: 'kbd' }, '↵'),
+      isExpanded ? s.collapse : s.dockHints.expand
+    )
+    expandBtn.addEventListener('click', () => handlers.card.onToggleExpand(activeItem.id))
+    right.append(expandBtn)
+
+    const agentBtn = el(
+      'button',
+      { class: 'dock-btn accent', type: 'button' },
+      el('kbd', { class: 'kbd' }, 'A'),
+      s.sendToAgent
+    )
+    agentBtn.addEventListener('click', () => handlers.card.onStartDispatch(activeItem))
+    right.append(agentBtn)
+
+    const doneBtn = el(
+      'button',
+      { class: 'dock-btn', type: 'button', disabled: state.busy },
+      el('kbd', { class: 'kbd' }, 'X'),
+      activeItem.checked ? s.dockHints.reopen : s.dockHints.done
+    )
+    doneBtn.addEventListener('click', () => handlers.card.onToggle(activeItem, lastBoundFilePath))
+    right.append(doneBtn)
+
+    if (!activeItem.checked) {
+      const moveTarget: TodoSection = activeItem.section === 'urgent' ? 'todo' : 'urgent'
+      const priBtn = el(
+        'button',
+        { class: 'dock-btn', type: 'button', disabled: state.busy },
+        el('kbd', { class: 'kbd' }, 'P'),
+        moveTarget === 'urgent' ? s.dockHints.priority : s.optTodo
+      )
+      priBtn.addEventListener('click', () => handlers.card.onMove(activeItem, moveTarget, lastBoundFilePath))
+      right.append(priBtn)
+    }
+
+    const primaryLink = getVisibleAttachmentLinks(activeItem)[0] ?? activeItem.links[0]
+    if (primaryLink) {
+      const linkBtn = el(
+        'button',
+        { class: 'dock-btn dock-link', type: 'button', title: primaryLink.url },
+        svgIcon(ICONS.ext, 10)
+      )
+      linkBtn.addEventListener('click', () => handlers.card.onOpenExternal(primaryLink.url))
+      right.append(linkBtn)
+    }
+
+    dock.append(left, right)
+    dockMount.replaceChildren(dock)
+  }
+
+  /** 原位更新游标高亮与底部动作坞（J/K 移动零卡片重建） */
+  function updateActiveAndDock(s: Strings, scrollIntoView = false): void {
+    const cards = mount.querySelectorAll<HTMLElement>('.card-row[data-item-id]')
+    for (const node of Array.from(cards)) {
+      const isMatch = Boolean(state.activeId && node.dataset.itemId === state.activeId)
+      node.classList.toggle('is-active', isMatch)
+      if (isMatch && scrollIntoView) {
+        node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      }
+    }
+    renderDock(s)
+  }
+
+  function render(s: Strings): void {
+    const frag = document.createDocumentFragment()
+    const board = state.board
+    const boundFilePath = board?.filePath || ''
+    lastBoundFilePath = boundFilePath
+    if (boundFilePath !== lastCachedPath) {
+      cardCache.clear()
+      lastCachedPath = boundFilePath
+    }
+
+    const locale = getEffectiveLocale(board?.config.language ?? 'auto', orca.locale)
+    const view = deriveBoardView(board)
+    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
+    const defBot = board?.effectiveDefaultBot || ''
+    lastTriageItems = [...view.urgent, ...view.todo]
+
+    if (board?.error) {
+      frag.append(el('div', { class: 'error-banner' }, board.error))
+    }
+
+    if (board?.configWarning) {
+      frag.append(
+        el('div', { class: 'sync-banner is-warn' }, el('div', { class: 'sync-banner-text' }, board.configWarning))
+      )
+    }
+
+    if (board?.storageError) {
+      frag.append(
+        el('div', { class: 'sync-banner is-warn' }, el('div', { class: 'sync-banner-text' }, board.storageError))
+      )
+    }
+
+    if (board?.truncatedMeta) {
+      frag.append(
+        el('div', { class: 'error-banner' }, s.truncatedMetaHint)
+      )
+    } else if (board?.truncated) {
+      frag.append(
         el(
+          'div',
+          { class: 'sync-banner is-warn' },
+          el('div', { class: 'sync-banner-text' }, s.truncatedHint(board.items.length, board.totalItems))
+        )
+      )
+    }
+
+    if (state.settingsOpen) {
+      lastVisibleItems = []
+      lastRenderedItems = []
+      frag.append(buildSettingsDrawer(state, view.verifiedBots, s, handlers.settings))
+      mount.replaceChildren(frag)
+      renderDock(s)
+      return
+    }
+
+    // Superhuman 逐条专注清零模式
+    if (state.triageMode) {
+      lastVisibleItems = lastTriageItems
+      lastRenderedItems = lastTriageItems
+      frag.append(
+        buildTriageView(lastTriageItems, boundFilePath, state, view.verifiedBots, s, {
+          ...handlers.card,
+          onExitTriage: handlers.onExitTriage,
+          onSkipTriage: handlers.onSkipTriage
+        })
+      )
+      mount.replaceChildren(frag)
+      renderDock(s)
+      return
+    }
+
+    const legacyCount = board?.legacyPendingCount ?? 0
+    if (legacyCount > 0) {
+      const legBanner = el(
+        'div',
+        { class: 'sync-banner is-warn' },
+        el('div', { class: 'sync-banner-text' }, s.legacyPendingHint(legacyCount)),
+        el(
+          'div',
+          { class: 'sync-banner-actions' },
+          (() => {
+            const adoptBtn = el('button', { class: 'btn btn-xs', type: 'button' }, s.legacyAdoptBtn)
+            adoptBtn.addEventListener('click', () => handlers.onAdoptLegacy(boundFilePath))
+            return adoptBtn
+          })(),
+          (() => {
+            const disBtn = el('button', { class: 'ghost-btn', type: 'button' }, s.legacyDismissBtn)
+            disBtn.addEventListener('click', () => handlers.onDismissLegacy(boundFilePath))
+            return disBtn
+          })()
+        )
+      )
+      frag.append(legBanner)
+    }
+
+    const pending = board?.pendingChanges ?? []
+    if (pending.length > 0) {
+      const latest = pending[pending.length - 1]
+      const expectedChangeIds = pending.map((p) => p.id)
+      const banner = el(
+        'div',
+        { class: 'sync-banner' },
+        el(
+          'div',
+          { class: 'sync-banner-text' },
+          el('div', { style: 'font-weight:600;' }, s.pendingTitle(pending.length)),
+          el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary))
+        ),
+        el(
+          'div',
+          { class: 'sync-banner-actions' },
+          defBot
+            ? (() => {
+                const notifyBtn = el(
+                  'button',
+                  {
+                    class: 'btn btn-soft btn-xs',
+                    type: 'button',
+                    disabled: state.syncingPending || Boolean(board?.truncatedMeta)
+                  },
+                  svgIcon(ICONS.send, 11),
+                  state.syncingPending ? s.syncing : s.notifyBot(defBot)
+                )
+                // 绑定渲染时的台账路径、目标 Bot 与精确待同步变更集合
+                notifyBtn.addEventListener('click', () => handlers.onSyncPending(boundFilePath, defBot, expectedChangeIds))
+                return notifyBtn
+              })()
+            : null,
+          (() => {
+            const dismissBtn = el('button', { class: 'ghost-btn', type: 'button', title: s.dismissPendingTip }, '×')
+            dismissBtn.addEventListener('click', () => handlers.onClearPending(boundFilePath))
+            return dismissBtn
+          })()
+        )
+      )
+      frag.append(banner)
+    }
+
+    if (state.creating) {
+      frag.append(buildEditorForm('create', state, view.verifiedBots, s, handlers.card.editor))
+    }
+
+    const sections = selectFilteredSections(view, state.tab, state.search, state.botFilter, state.semanticChip)
+    lastVisibleItems = sections.flatMap((sec) => sec.items)
+    lastRenderedItems = []
+
+    // 若当前游标已不在可见列表中，自动复位（不强行抢占视线，只清无效引用）
+    if (state.activeId && !lastVisibleItems.some((i) => i.id === state.activeId)) {
+      state.activeId = null
+    }
+
+    const content = el('main', { class: 'content' })
+    let mountedEditingInList = false
+
+    if (state.loading) {
+      content.append(el('div', { class: 'empty' }, el('div', { class: 'empty-title' }, s.loading)))
+    } else {
+      const totalVisible = lastVisibleItems.length
+      const q = state.search.trim()
+      if (totalVisible === 0) {
+        const emptyBox = el(
           'div',
           { class: 'empty' },
           el(
             'div',
             { class: 'empty-title' },
-            q || state.botFilter !== 'all' ? s.emptyFilterTitle : state.tab === 'done' ? s.emptyDoneTitle : s.emptyAllClearTitle
+            q || state.botFilter !== 'all' || state.semanticChip !== 'all'
+              ? s.emptyFilterTitle
+              : state.tab === 'done'
+                ? s.emptyDoneTitle
+                : s.emptyAllClearTitle
           ),
-          el('div', undefined, q || state.botFilter !== 'all' ? s.emptyFilterSub : s.emptyAllClearSub)
+          el(
+            'div',
+            { class: 'empty-sub' },
+            q || state.botFilter !== 'all' || state.semanticChip !== 'all' ? s.emptyFilterSub : s.emptyAllClearSub
+          )
         )
-      )
-    } else {
-      const sectionEls = new Map<TodoSection, HTMLElement>()
-      const renderedPerSection = new Map<TodoSection, number>()
-      let renderedCount = 0
+        // 搜索无未完成命中但已结项有结果时，一键直跳已结项
+        if ((q || state.botFilter !== 'all') && state.tab !== 'done' && filtered.counts.done > 0) {
+          const jumpBtn = el(
+            'button',
+            { class: 'btn btn-soft empty-jump-btn', type: 'button' },
+            s.jumpToDoneMatches(filtered.counts.done)
+          )
+          jumpBtn.addEventListener('click', handlers.onJumpToDone)
+          emptyBox.append(jumpBtn)
+        }
+        content.append(emptyBox)
+      } else {
+        const sectionEls = new Map<TodoSection, HTMLElement>()
+        const renderedPerSection = new Map<TodoSection, number>()
+        let renderedCount = 0
 
-      const appendUpToLimit = (limit: number) => {
-        for (const sec of sections) {
-          if (sec.items.length === 0) continue
-          const already = renderedPerSection.get(sec.key) ?? 0
-          if (already >= sec.items.length) continue
-          const budget = limit - renderedCount
-          if (budget <= 0) break
+        const appendUpToLimit = (limit: number) => {
+          for (const sec of sections) {
+            if (sec.items.length === 0) continue
+            const already = renderedPerSection.get(sec.key) ?? 0
+            if (already >= sec.items.length) continue
+            const budget = limit - renderedCount
+            if (budget <= 0) break
 
-          let group = sectionEls.get(sec.key)
-          if (!group) {
-            group = el('section', { class: 'section-group' })
-            group.append(
-              el(
-                'div',
-                { class: 'section-header' },
+            let group = sectionEls.get(sec.key)
+            if (!group) {
+              group = el('section', { class: 'section-group' })
+              group.append(
                 el(
                   'div',
-                  { class: 'section-title' },
-                  el('span', { class: `sec-dot ${sec.key}` }),
-                  `${sectionLabel(sec.key, s)} · ${sec.items.length}`
+                  { class: 'section-header' },
+                  el(
+                    'div',
+                    { class: 'section-title' },
+                    el('span', { class: `sec-dot ${sec.key}` }),
+                    `${sectionLabel(sec.key, s)} · ${sec.items.length}`
+                  )
                 )
               )
-            )
-            sectionEls.set(sec.key, group)
-            content.append(group)
-          }
+              const listBox = el('div', { class: 'row-list' })
+              group.append(listBox)
+              sectionEls.set(sec.key, group)
+              content.append(group)
+            }
 
-          const batch: TodoItem[] = sec.items.slice(already, already + budget)
-          const batchFrag = document.createDocumentFragment()
-          for (const item of batch) {
-            batchFrag.append(buildCard(item, boundFilePath, state, view.verifiedBots, s, handlers.card))
+            const listBox = group.querySelector<HTMLElement>('.row-list')!
+            const batch: TodoItem[] = sec.items.slice(already, already + budget)
+            const batchFrag = document.createDocumentFragment()
+            for (const item of batch) {
+              if (state.editingId === item.id) mountedEditingInList = true
+              lastRenderedItems.push(item)
+              batchFrag.append(buildCardWithReuse(item, boundFilePath, view.verifiedBots, locale, s))
+            }
+            listBox.append(batchFrag)
+            renderedPerSection.set(sec.key, already + batch.length)
+            renderedCount += batch.length
           }
-          group.append(batchFrag)
-          renderedPerSection.set(sec.key, already + batch.length)
-          renderedCount += batch.length
+        }
+
+        appendUpToLimit(state.visibleLimit)
+
+        if (totalVisible > renderedCount) {
+          const moreBtn = el('button', { class: 'show-more-btn', type: 'button' }, s.showMore(totalVisible - renderedCount))
+          moreBtn.addEventListener('click', () => {
+            state.visibleLimit += PAGE_LIMIT
+            moreBtn.remove()
+            appendUpToLimit(state.visibleLimit)
+            if (totalVisible > renderedCount) {
+              moreBtn.textContent = s.showMore(totalVisible - renderedCount)
+              content.append(moreBtn)
+            }
+          })
+          content.append(moreBtn)
         }
       }
+    }
 
-      appendUpToLimit(state.visibleLimit)
-
-      // 增量追加按钮：点击只创建下一批 60 张卡片，保留之前已挂载的卡片 DOM
-      if (totalVisible > renderedCount) {
-        const moreBtn = el('button', { class: 'show-more-btn', type: 'button' }, s.showMore(totalVisible - renderedCount))
-        moreBtn.addEventListener('click', () => {
-          state.visibleLimit += PAGE_LIMIT
-          moreBtn.remove()
-          appendUpToLimit(state.visibleLimit)
-          if (totalVisible > renderedCount) {
-            moreBtn.textContent = s.showMore(totalVisible - renderedCount)
-            content.append(moreBtn)
-          }
-        })
-        content.append(moreBtn)
+    // 若正在编辑的条目位于第 61+ 分页之外、或因外部改名/删除/切台账未出现在当前渲染批次中，在顶部独立挂载草稿绝不丢失
+    if (state.editingId && !mountedEditingInList) {
+      const targetItem = state.board?.items.find((i) => i.id === state.editingId) ?? state.editingItemSnapshot
+      if (targetItem) {
+        frag.append(buildEditorForm('edit', state, view.verifiedBots, s, handlers.card.editor, targetItem))
       }
     }
+
+    if (state.activeId && !lastRenderedItems.some((i) => i.id === state.activeId)) {
+      state.activeId = null
+    }
+
+    frag.append(content)
+    mount.replaceChildren(frag)
+    renderDock(s)
   }
 
-  frag.append(content)
-  mount.replaceChildren(frag)
+  return { render, updateActiveAndDock, getVisibleItems, getRenderedItems, hasMoreItems, getTriageItems, clearCache }
 }

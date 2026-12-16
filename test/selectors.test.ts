@@ -1,6 +1,12 @@
 import { assert, test } from 'orca/testing'
 import type { TodoBoard } from '../src/protocol'
-import { deriveBoardView, selectFilteredSections } from '../src/web/selectors'
+import {
+  computeFilteredBoard,
+  deriveBoardView,
+  parseQuickCapture,
+  selectFilteredSections,
+  splitTimestampAndStatus
+} from '../src/web/selectors'
 
 test('deriveBoardView groups items in a single pass and caches view per board snapshot', () => {
   const board: TodoBoard = {
@@ -80,4 +86,103 @@ test('deriveBoardView groups items in a single pass and caches view per board sn
   const unassignedDone = selectFilteredSections(v1, 'done', '', 'none')
   assert.equal(unassignedDone[0].items.length, 1)
   assert.equal(unassignedDone[0].items[0].id, '3')
+})
+
+test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promised chip, status split, and quick capture', () => {
+  const board: TodoBoard = {
+    filePath: '/tmp/TODO.md',
+    fileExists: true,
+    docHash: 'h2',
+    updatedAt: '2026-12-16',
+    loadedAt: 2,
+    totalItems: 3,
+    truncated: false,
+    pendingChanges: [],
+    availableBots: ['secretary', 'xiaoer'],
+    effectiveDefaultBot: 'secretary',
+    config: {
+      todoFilePath: '~/orca/TODO.md',
+      resolvedFilePath: '/tmp/TODO.md',
+      defaultBot: 'ghost-unverified-bot',
+      language: 'zh-CN',
+      notifyOnUrgent: true,
+      pollIntervalSec: 5
+    },
+    items: [
+      {
+        id: '1',
+        rev: 'r1',
+        section: 'urgent',
+        checked: false,
+        timestamp: '12-15 18:13 / 18:50 已承诺',
+        title: '回复夏佳昊',
+        source: '单聊',
+        detail: '今晚完成验证',
+        suggestedBot: 'xiaoer',
+        links: [],
+        note: ''
+      },
+      {
+        id: '2',
+        rev: 'r2',
+        section: 'todo',
+        checked: false,
+        timestamp: '12-15 11:00',
+        title: '整理文档',
+        source: '',
+        detail: '普通排期',
+        suggestedBot: '',
+        links: [],
+        note: ''
+      },
+      {
+        id: '3',
+        rev: 'r3',
+        section: 'done',
+        checked: true,
+        timestamp: '12-15 09:00',
+        title: 'DR mindai 告警核查',
+        source: '#alert',
+        detail: 'mindai 已恢复',
+        suggestedBot: 'mindai',
+        links: [],
+        note: ''
+      }
+    ]
+  }
+
+  const view = deriveBoardView(board)
+  // 未验证的手工配置 defaultBot 绝不伪装进入 verifiedBots
+  assert.deepEqual(view.verifiedBots, ['secretary', 'xiaoer'])
+  assert.ok(view.filterBots.includes('ghost-unverified-bot'))
+
+  // 搜 mindai：四个 Tab 实时命中数准确联动（未完成 0 · 已结项 1）
+  const filtered = computeFilteredBoard(view, 'mindai', 'all')
+  assert.deepEqual(filtered.counts, { open: 0, urgent: 0, todo: 0, done: 1 })
+
+  // 各分区独立统计已承诺/催办数量，避免紧急/普通 Tab 计数串扰
+  const allFiltered = computeFilteredBoard(view, '', 'all')
+  assert.deepEqual(allFiltered.promisedCounts, { open: 1, urgent: 1, todo: 0 })
+
+  // 语义切片：仅保留已承诺/催办项
+  const promised = selectFilteredSections(view, 'open', '', 'all', 'promised')
+  assert.equal(promised[0].items.length, 1)
+  assert.equal(promised[0].items[0].id, '1')
+  assert.equal(promised[1].items.length, 0)
+
+  // 时间戳与业务状态拆分
+  assert.deepEqual(splitTimestampAndStatus('12-15 18:13 / 18:50 已承诺'), { time: '18:50', statusTag: '已承诺' })
+  assert.deepEqual(splitTimestampAndStatus('12-15 10:30'), { time: '10:30', statusTag: '' })
+
+  // 自然语法速记解析
+  assert.deepEqual(parseQuickCapture('!紧急 核对发版清单 @xiaoer', ['secretary', 'xiaoer']), {
+    title: '核对发版清单',
+    urgent: true,
+    suggestedBot: 'xiaoer'
+  })
+  assert.deepEqual(parseQuickCapture('!直接高优 @unknown', ['secretary', 'xiaoer']), {
+    title: '直接高优 @unknown',
+    urgent: true,
+    suggestedBot: ''
+  })
 })

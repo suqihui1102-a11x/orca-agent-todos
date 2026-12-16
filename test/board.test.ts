@@ -53,6 +53,8 @@ test('single-pass capBoardForIpc and capBoardDual match exact budgets cleanly on
   assert.equal(dual.postBoard.truncated, true)
   assert.equal(dual.responseBoard.truncated, true)
   assert.equal(dual.postBoard.totalItems, 2000)
+  assert.ok(!dual.postBoard.truncatedMeta)
+  assert.ok(!dual.responseBoard.truncatedMeta)
 })
 
 test('extreme metadata fallback clamps oversized config.defaultBot and updatedAt under IPC caps', () => {
@@ -75,4 +77,6 @@ test('extreme metadata fallback clamps oversized config.defaultBot and updatedAt
   assert.ok(Buffer.byteLength(JSON.stringify(post), 'utf8') <= POST_MAX_BYTES)
   assert.ok(Buffer.byteLength(JSON.stringify(resp), 'utf8') <= RESPONSE_MAX_BYTES)
   assert.ok(post.config.defaultBot.length <= 64)
+  assert.equal(post.truncatedMeta, true)
+  assert.equal(resp.truncatedMeta, true)
 })

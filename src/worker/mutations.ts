@@ -1,7 +1,8 @@
-import { formatShortTimestampLocal, type ParsedTodoDoc } from '../parser'
+import { formatShortTimestampLocal, scanMarkdownLinks, type ParsedTodoDoc } from '../parser'
 import type {
   TodoDeleteInput,
   TodoItem,
+  TodoLink,
   TodoMoveInput,
   TodoSection,
   TodoToggleInput,
@@ -12,15 +13,67 @@ export interface MutationOutcome {
   items?: TodoItem[]
   summary?: string
   trackInputId?: string
-  /** 本次操作实际新增或修改的目标条目，用于写入前核心字段往返校验与精准更新紧急基线 */
+  /** 本次操作实际新增或修改的目标条目，用于写入前全字段往返校验与精准更新紧急基线 */
   mutatedExpected?: {
     title: string
     section: TodoSection
     checked: boolean
     note: string
+    detail: string
+    source: string
+    suggestedBot: string
+    attachmentLinks: TodoLink[]
     isNewUrgent: boolean
   }
   conflict?: string
+  error?: string
+}
+
+function validateAndNormalizeLinks(rawLinks: TodoLink[] | undefined): { ok: true; links: TodoLink[] } | { ok: false; error: string } {
+  const out: TodoLink[] = []
+  const seen = new Set<string>()
+  for (const l of rawLinks ?? []) {
+    if (!l || typeof l.url !== 'string') continue
+    const url = l.url.trim()
+    if (!url) continue
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      return {
+        ok: false,
+        error: `Invalid link URL "${url.slice(0, 60)}" — URLs must start with http:// or https:// without spaces.`
+      }
+    }
+    if (!seen.has(url)) {
+      seen.add(url)
+      out.push({ label: (l.label || '').trim() || 'Link', url })
+    }
+  }
+  return { ok: true, links: out }
+}
+
+function mergeAllLinks(title: string, detail: string, attachmentLinks: TodoLink[]): TodoLink[] {
+  const seen = new Set<string>()
+  const out: TodoLink[] = []
+  const push = (label: string, url: string) => {
+    if (!seen.has(url)) {
+      seen.add(url)
+      out.push({ label, url })
+    }
+  }
+  for (const l of attachmentLinks) push(l.label, l.url)
+  for (const l of scanMarkdownLinks(title)) push(l.label, l.url)
+  for (const l of scanMarkdownLinks(detail)) push(l.label, l.url)
+  return out
+}
+
+function filterNonInlineAttachments(title: string, detail: string, raw: TodoLink[] | undefined): TodoLink[] {
+  const list = raw ?? []
+  if (list.length === 0) return []
+  const inlineUrls = new Set([
+    ...scanMarkdownLinks(title).map((l) => l.url),
+    ...scanMarkdownLinks(detail).map((l) => l.url)
+  ])
+  if (inlineUrls.size === 0) return list
+  return list.filter((l) => !inlineUrls.has(l.url))
 }
 
 export function applyToggleMutation(doc: ParsedTodoDoc, input: TodoToggleInput): MutationOutcome {
@@ -39,7 +92,10 @@ export function applyToggleMutation(doc: ParsedTodoDoc, input: TodoToggleInput):
         ? 'todo'
         : existing.section
   const summary = checked ? `✓ ${existing.title}` : `↺ ${existing.title}`
-  const next = doc.items.map((item) => (item.id === input.id ? { ...item, checked, section } : item))
+  const expectedAttachments = filterNonInlineAttachments(existing.title, existing.detail, existing.attachmentLinks)
+  const next = doc.items.map((item) =>
+    item.id === input.id ? { ...item, checked, section, attachmentLinks: expectedAttachments } : item
+  )
   return {
     items: next,
     summary,
@@ -49,6 +105,10 @@ export function applyToggleMutation(doc: ParsedTodoDoc, input: TodoToggleInput):
       section,
       checked,
       note: existing.note,
+      detail: existing.detail,
+      source: existing.source,
+      suggestedBot: existing.suggestedBot,
+      attachmentLinks: expectedAttachments,
       isNewUrgent: section === 'urgent' && !checked
     }
   }
@@ -63,7 +123,10 @@ export function applyMoveMutation(doc: ParsedTodoDoc, input: TodoMoveInput): Mut
   const badge: Record<TodoSection, string> = { urgent: '🔴', todo: '🟡', done: '🟢' }
   const summary = `${badge[input.section]} ${existing.title}`
   const checked = input.section === 'done'
-  const next = doc.items.map((item) => (item.id === input.id ? { ...item, section: input.section, checked } : item))
+  const expectedAttachments = filterNonInlineAttachments(existing.title, existing.detail, existing.attachmentLinks)
+  const next = doc.items.map((item) =>
+    item.id === input.id ? { ...item, section: input.section, checked, attachmentLinks: expectedAttachments } : item
+  )
   return {
     items: next,
     summary,
@@ -73,6 +136,10 @@ export function applyMoveMutation(doc: ParsedTodoDoc, input: TodoMoveInput): Mut
       section: input.section,
       checked,
       note: existing.note,
+      detail: existing.detail,
+      source: existing.source,
+      suggestedBot: existing.suggestedBot,
+      attachmentLinks: expectedAttachments,
       isNewUrgent: input.section === 'urgent' && !checked
     }
   }
@@ -85,7 +152,12 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
   const section: TodoSection = input.section === 'urgent' || input.section === 'done' ? input.section : 'todo'
   const checked = section === 'done'
   const suggestedBot = (input.suggestedBot || '').replace(/[\r\n`]/g, '').trim()
-  const links = (input.links ?? []).filter((l) => l && typeof l.url === 'string' && /^https?:\/\//i.test(l.url.trim()))
+
+  const rawLinkInput = input.attachmentLinks !== undefined ? input.attachmentLinks : input.links
+  const linkCheck = validateAndNormalizeLinks(rawLinkInput)
+  if (!linkCheck.ok) {
+    return { error: linkCheck.error }
+  }
 
   if (input.id) {
     const existing = doc.items.find((i) => i.id === input.id)
@@ -97,7 +169,18 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
       return { conflict: 'This item was updated externally while you were editing; board refreshed.' }
     }
 
+    const nextSource = input.source !== undefined ? input.source.trim() : existing.source
+    const nextDetail = input.detail !== undefined ? input.detail.trim() : existing.detail
     const nextNote = input.note !== undefined ? input.note.trim() : existing.note
+    // 若调用方未显式传 links/attachmentLinks（如原位快捷写备注），完整保留原附件
+    const baseAttachmentLinks = rawLinkInput !== undefined ? linkCheck.links : (existing.attachmentLinks ?? [])
+    const inlineUrls = new Set([
+      ...scanMarkdownLinks(title).map((l) => l.url),
+      ...scanMarkdownLinks(nextDetail).map((l) => l.url)
+    ])
+    const attachmentLinks = baseAttachmentLinks.filter((l) => !inlineUrls.has(l.url))
+    const allLinks = mergeAllLinks(title, nextDetail, attachmentLinks)
+
     const next = doc.items.map((item) => {
       if (item.id !== input.id) return item
       return {
@@ -106,10 +189,11 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
         checked,
         timestamp: input.timestamp !== undefined ? input.timestamp.trim() : item.timestamp,
         title,
-        source: input.source !== undefined ? input.source.trim() : item.source,
-        detail: input.detail !== undefined ? input.detail.trim() : item.detail,
+        source: nextSource,
+        detail: nextDetail,
         suggestedBot,
-        links,
+        links: allLinks,
+        attachmentLinks,
         note: nextNote
       }
     })
@@ -123,12 +207,25 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
         section,
         checked,
         note: nextNote,
+        detail: nextDetail,
+        source: nextSource,
+        suggestedBot,
+        attachmentLinks,
         isNewUrgent: section === 'urgent' && !checked
       }
     }
   }
 
+  const newSource = (input.source || '').trim()
+  const newDetail = (input.detail || '').trim()
   const newNote = (input.note || '').trim()
+  const inlineUrls = new Set([
+    ...scanMarkdownLinks(title).map((l) => l.url),
+    ...scanMarkdownLinks(newDetail).map((l) => l.url)
+  ])
+  const attachmentLinks = linkCheck.links.filter((l) => !inlineUrls.has(l.url))
+  const allLinks = mergeAllLinks(title, newDetail, attachmentLinks)
+
   const newItem: TodoItem = {
     id: `td_new_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     rev: '',
@@ -136,10 +233,11 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
     checked,
     timestamp: (input.timestamp || formatShortTimestampLocal()).trim(),
     title,
-    source: (input.source || '').trim(),
-    detail: (input.detail || '').trim(),
+    source: newSource,
+    detail: newDetail,
     suggestedBot,
-    links,
+    links: allLinks,
+    attachmentLinks,
     note: newNote
   }
   return {
@@ -151,6 +249,10 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
       section,
       checked,
       note: newNote,
+      detail: newDetail,
+      source: newSource,
+      suggestedBot,
+      attachmentLinks,
       isNewUrgent: section === 'urgent' && !checked
     }
   }

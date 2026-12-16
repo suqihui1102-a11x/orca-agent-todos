@@ -1,6 +1,7 @@
-import type { LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
+import type { DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
 
 export type FilterTab = 'open' | 'urgent' | 'todo' | 'done'
+export type SemanticChip = 'all' | 'promised'
 
 export const PAGE_LIMIT = 60
 
@@ -31,6 +32,11 @@ export interface EditorDraft {
   notifyDefaultBot: boolean
 }
 
+export interface CachedEditorDraft {
+  draft: EditorDraft
+  rev: string
+}
+
 export interface SettingsDraft {
   todoFilePath: string
   defaultBot: string
@@ -44,10 +50,25 @@ export interface AppState {
   loading: boolean
   busy: boolean
   tab: FilterTab
+  semanticChip: SemanticChip
   search: string
   botFilter: string
   visibleLimit: number
+  /** Things 3 原位浮起展开的条目 ID */
+  expandedId: string | null
+  /** Linear 键盘流当前高亮游标 ID */
+  activeId: string | null
+  /** `⋯` 更多菜单展开的条目 ID */
+  menuOpenId: string | null
+  /** Superhuman 逐条专注清零模式 */
+  triageMode: boolean
+  triageIndex: number
+  /** Linear / Todoist 顶部自然语法速记输入（按台账路径隔离，防跨文件误写） */
+  quickCaptureText: string
+  quickCaptureFilePath: string
+  quickCaptureByPath: Record<string, string>
   creating: boolean
+  createExpanded: boolean
   settingsOpen: boolean
   editingId: string | null
   editingRev: string
@@ -56,17 +77,40 @@ export interface AppState {
   editConflictCrossFile: boolean
   draftFilePath: string
   draftNotifyBot: string
+  /** 会话内草稿暂存（按 filePath::create 或 filePath::itemId 隔离，并保留原 rev 防覆盖外部更新） */
+  draftCache: Record<string, CachedEditorDraft>
   dispatchId: string | null
   dispatchRev: string
   dispatchFilePath: string
   dispatchTarget: string
+  dispatchIntent: DispatchIntent
   dispatchText: string
+  dispatchManualEdited: boolean
+  dispatchTargetChangedNotice: boolean
+  dispatchGen: number
   dispatching: boolean
   syncingPending: boolean
   confirmDelete: ConfirmDeleteTarget | null
   toast: ToastState | null
   draft: EditorDraft
   settingsDraft: SettingsDraft
+  /** 单调快照版本与请求代次，彻底杜绝旧文件迟到响应覆盖当前面板 */
+  lastAppliedVersion: number
+  loadReqSeq: number
+}
+
+export function createEmptyDraft(section: TodoSection = 'todo'): EditorDraft {
+  return {
+    section,
+    title: '',
+    source: '',
+    detail: '',
+    suggestedBot: '',
+    note: '',
+    linkLabel: '',
+    linkUrl: '',
+    notifyDefaultBot: false
+  }
 }
 
 export function createInitialState(): AppState {
@@ -75,10 +119,20 @@ export function createInitialState(): AppState {
     loading: true,
     busy: false,
     tab: 'open',
+    semanticChip: 'all',
     search: '',
     botFilter: 'all',
     visibleLimit: PAGE_LIMIT,
+    expandedId: null,
+    activeId: null,
+    menuOpenId: null,
+    triageMode: false,
+    triageIndex: 0,
+    quickCaptureText: '',
+    quickCaptureFilePath: '',
+    quickCaptureByPath: {},
     creating: false,
+    createExpanded: false,
     settingsOpen: false,
     editingId: null,
     editingRev: '',
@@ -87,32 +141,29 @@ export function createInitialState(): AppState {
     editConflictCrossFile: false,
     draftFilePath: '',
     draftNotifyBot: '',
+    draftCache: {},
     dispatchId: null,
     dispatchRev: '',
     dispatchFilePath: '',
     dispatchTarget: '',
+    dispatchIntent: 'check',
     dispatchText: '',
+    dispatchManualEdited: false,
+    dispatchTargetChangedNotice: false,
+    dispatchGen: 0,
     dispatching: false,
     syncingPending: false,
     confirmDelete: null,
     toast: null,
-    draft: {
-      section: 'urgent',
-      title: '',
-      source: '',
-      detail: '',
-      suggestedBot: '',
-      note: '',
-      linkLabel: '',
-      linkUrl: '',
-      notifyDefaultBot: false
-    },
+    draft: createEmptyDraft('todo'),
     settingsDraft: {
       todoFilePath: '~/orca/TODO.md',
       defaultBot: '',
       language: 'auto',
       notifyOnUrgent: true,
       pollIntervalSec: 5
-    }
+    },
+    lastAppliedVersion: 0,
+    loadReqSeq: 0
   }
 }

@@ -25,13 +25,15 @@
 
 When Orca bots run scheduled automations or `Look around` sweeps, their findings often end up buried inside collapsed chat bubbles across individual bot conversations. **Agent Todos** gives both you and your bots a single, human-friendly shared surface:
 
-- **Global visibility across every workspace**: A live status-bar badge (`Todos 2! · 4`) follows you across every Git worktree and bot chat. Click it to toggle the sidebar panel anywhere in Orca.
+- **Global visibility across every workspace**: A live status-bar badge (`Urgent 2 · Normal 4`) follows you across every Git worktree and bot chat. Click it to toggle the sidebar panel anywhere in Orca.
+- **Calm list, Magic Expansion & Focus Triage**: Borderless task rows keep 6–8 items scannable at once with `**bold**`, `` `code` ``, and deduplicated attachment chips. Click any row to elevate it in place with full details and **inline multi-line note editing** (`Enter` to save, `Shift+Enter` for newline), or press `F` to enter **Focus Triage** and clear open tasks one card at a time.
+- **Keyboard-first speed**: Persistent top **Quick Capture** (`!urgent @bot` natural syntax), live **cross-tab search hit counts** with 1-click jump to Done matches, semantic filter chips, full shortcuts (`J/K`, `Enter`, `A`, `X`, `P`, `C`, `/`, `F`, `Esc`), and a 1-line bottom **Context Action Dock**.
 - **Bidirectional Markdown sync (0 tokens on routine edits)**: Every checkbox toggle, new task, priority shift, and owner note writes atomically to your configured Markdown file (default `~/orca/TODO.md`). When your bot updates the file on disk, the panel and status bar refresh in real time via `fs.watch`.
-- **Two-way agent awareness**:
+- **Two-way agent awareness with explicit intent boundaries**:
   - **Passive (0 tokens)**: Bots read your latest checked items and `📝 Note:` lines on their next scheduled run.
-  - **Active (one click)**: Click **Notify `<bot>`** on the pending-edit banner to push a concise summary of your edits, or open **Send to Bot** on any card to dispatch it directly to any bot on your Orca host via `orca orchestration send`.
-- **Urgent desktop alerts**: Optional native notification whenever an external bot appends a brand-new 🔴 Urgent item to your TODO ledger.
-- **Native Dark & Light themes + Bilingual UI**: Automatically matches Orca's color scheme (`--orca-*` CSS variables) and UI locale (`Auto` / `English` / `简体中文`).
+  - **Active (one click)**: Click **Notify `<bot>`** on the pending-edit banner to push a concise summary of your edits, or open **Send to Agent** on any card with explicit intents (**Check status** read-only, **Handoff / Investigate**, **Draft reply**, or **Custom**), transparent recipient selection, and 1-click direct switch to the suggested bot via `orca orchestration send`.
+- **Smart urgent desktop alerts**: Optional native notification whenever an external bot appends 🔴 Urgent items (individual alerts for 1–2 items, automatically aggregated into 1 summary for batches of 3+).
+- **Native Dark & Light themes + Bilingual UI**: Automatically matches Orca's color scheme (`--orca-*` CSS variables) and UI locale (`Auto` / `English` / `简体中文`, synced between panel and status bar).
 
 ---
 
@@ -114,10 +116,10 @@ Drop this snippet into your secretary / triage bot's `SOUL.md` or scheduled auto
 
 ## Architecture & Security
 
-- **Zero runtime npm dependencies**: Pure TypeScript (`src/worker.ts`, `src/parser.ts`, `src/web/main.ts`) transpiled natively by Orca (`>=1.4.265`).
-- **Atomic writes + serialized write queue**: Concurrent edits in the panel are serialized in-process and written via temp-file + `renameSync`, preventing torn reads or race conditions with active bots.
+- **Zero runtime npm dependencies**: Pure TypeScript (`src/worker.ts`, `src/parser.ts`, `src/web/main.ts`) transpiled natively by Orca (`>=1.4.265`), with localized card DOM reuse, in-place cursor updates, non-blocking async bot discovery, and zero-storage-read idle polling.
+- **Atomic writes + serialized write queue**: Concurrent edits in the panel are serialized in-process, verified for full-field Markdown round-trip fidelity + monotonic snapshot versioning, and written via temp-file + `renameSync` — preventing torn reads or race conditions with active bots.
 - **Minimal permissions & zero telemetry**: Declares only `storage:own`, `settings:own`, and `notifications:show`. Never sends data over the network; all bot dispatches run locally via `orca orchestration send`.
-- **XSS-safe rendering**: Untrusted task text and links from external messages are rendered via DOM text nodes with strict `http(s)://` URL validation — never `innerHTML`.
+- **XSS-safe & ReDoS-safe rendering**: Single-pass `O(n)` link scanning and DOM text-node rendering with strict `http(s)://` URL validation — never `innerHTML`.
 
 ---
 

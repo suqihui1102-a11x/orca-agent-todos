@@ -10,7 +10,13 @@ export const ICONS = {
   zap: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z',
   ext: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6|M15 3h6v6|M10 14L21 3',
   trash: 'M3 6h18|M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2',
-  send: 'M22 2L11 13|M22 2l-7 20-4-9-9-4 20-7z'
+  send: 'M22 2L11 13|M22 2l-7 20-4-9-9-4 20-7z',
+  dots: 'M5 12h.01|M12 12h.01|M19 12h.01',
+  chevDown: 'M6 9l6 6 6-6',
+  chevRight: 'M9 18l6-6-6-6',
+  spark: 'M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z',
+  note: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z|M14 2v6h6|M16 13H8|M16 17H8',
+  urgentSig: 'M12 9v4|M12 17h.01|M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'
 } as const
 
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -48,7 +54,7 @@ export function svgIcon(pathD: string, size = 14): SVGSVGElement {
     tmpl.setAttribute('viewBox', '0 0 24 24')
     tmpl.setAttribute('fill', 'none')
     tmpl.setAttribute('stroke', 'currentColor')
-    tmpl.setAttribute('stroke-width', '2')
+    tmpl.setAttribute('stroke-width', pathD === ICONS.dots ? '2.8' : '2')
     tmpl.setAttribute('stroke-linecap', 'round')
     tmpl.setAttribute('stroke-linejoin', 'round')
     for (const seg of pathD.split('|')) {
@@ -67,7 +73,9 @@ export function botColorClass(name: string): string {
   return `c${h % 6}`
 }
 
-/** 线性扫描内联 `code` 与平衡括号 `[label](https://...)`，零 ReDoS 且零 innerHTML */
+const MAX_INLINE_URL_SCAN = 4_096
+
+/** 严格单趟扫描内联 `**bold**`、`code` 与平衡括号 `[label](https://...)`，零 ReDoS 且零 innerHTML */
 export function renderRichText(container: HTMLElement, text: string, onOpenUrl: (url: string) => void): void {
   const len = text.length
   let i = 0
@@ -79,7 +87,18 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
 
   while (i < len) {
     const ch = text[i]
-    if (ch === '`') {
+    if (ch === '*' && text[i + 1] === '*') {
+      const close = text.indexOf('**', i + 2)
+      if (close > i + 2) {
+        flushPlain(i)
+        const strong = el('strong', { class: 'rich-bold' })
+        renderRichText(strong, text.slice(i + 2, close), onOpenUrl)
+        container.append(strong)
+        i = close + 2
+        plainStart = i
+        continue
+      }
+    } else if (ch === '`') {
       const close = text.indexOf('`', i + 1)
       if (close > i + 1) {
         flushPlain(i)
@@ -92,10 +111,12 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
       const closeBracket = text.indexOf(']', i + 1)
       const nested = closeBracket > i ? text.indexOf('[', i + 1) : -1
       if (closeBracket > i + 1 && (nested < 0 || nested > closeBracket) && text[closeBracket + 1] === '(') {
-        let j = closeBracket + 2
+        const urlStart = closeBracket + 2
+        const scanCap = Math.min(len, urlStart + MAX_INLINE_URL_SCAN)
+        let j = urlStart
         let depth = 1
         let bad = false
-        while (j < len && depth > 0) {
+        while (j < scanCap && depth > 0) {
           const c = text[j]
           if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
             bad = true
@@ -107,12 +128,13 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
         }
         if (!bad && depth === 0) {
           const label = text.slice(i + 1, closeBracket).trim()
-          const url = text.slice(closeBracket + 2, j - 1).trim()
+          const url = text.slice(urlStart, j - 1).trim()
           if (label && /^https?:\/\//i.test(url)) {
             flushPlain(i)
-            const a = el('a', { class: 'inline-link', title: url }, label)
+            const a = el('a', { class: 'inline-link', href: '#', title: url }, label)
             a.addEventListener('click', (e) => {
               e.preventDefault()
+              e.stopPropagation()
               onOpenUrl(url)
             })
             container.append(a)
@@ -126,4 +148,51 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
     i++
   }
   flushPlain(len)
+}
+
+/** 提取正文里的内联链接 URL 集合（用于过滤卡片附件芯片，杜绝 `#675` / `#141` 双份显示） */
+export function extractInlineUrls(text: string): Set<string> {
+  const urls = new Set<string>()
+  const len = text.length
+  let lastOpen = -1
+  let i = 0
+  while (i < len) {
+    const ch = text[i]
+    if (ch === '[') {
+      lastOpen = i
+      i++
+      continue
+    }
+    if (ch === ']' && lastOpen >= 0 && i + 1 < len && text[i + 1] === '(') {
+      const urlStart = i + 2
+      const scanCap = Math.min(len, urlStart + MAX_INLINE_URL_SCAN)
+      let j = urlStart
+      let depth = 1
+      let bad = false
+      while (j < scanCap && depth > 0) {
+        const c = text[j]
+        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+          bad = true
+          break
+        }
+        if (c === '(') depth++
+        else if (c === ')') depth--
+        j++
+      }
+      if (!bad && depth === 0) {
+        const url = text.slice(urlStart, j - 1).trim()
+        if (/^https?:\/\//i.test(url)) {
+          urls.add(url)
+          lastOpen = -1
+          i = j
+          continue
+        }
+      }
+      lastOpen = -1
+    } else if (ch === ']') {
+      lastOpen = -1
+    }
+    i++
+  }
+  return urls
 }

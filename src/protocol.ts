@@ -2,6 +2,7 @@ export type TodoSection = 'urgent' | 'todo' | 'done'
 
 export type LanguageMode = 'auto' | 'en' | 'zh-CN'
 export type ResolvedLocale = 'en' | 'zh-CN'
+export type DispatchIntent = 'check' | 'delegate' | 'draft' | 'custom'
 
 export type TodoLink = {
   label: string
@@ -18,7 +19,10 @@ export type TodoItem = {
   source: string
   detail: string
   suggestedBot: string
+  /** 全部去重链接（独立附件 + 正文内联，供 Agent 上下文与向后兼容读取） */
   links: TodoLink[]
+  /** 仅独立尾部附件链接（`→ [...]`，供编辑器修改与卡片防重复展示） */
+  attachmentLinks?: TodoLink[]
   note: string
 }
 
@@ -43,9 +47,13 @@ export type TodoBoard = {
   docHash: string
   updatedAt: string
   loadedAt: number
+  /** 单调递增快照版本号，防止旧文件或迟到异步响应覆盖新面板 */
+  snapshotVersion?: number
   items: TodoItem[]
   totalItems: number
   truncated: boolean
+  /** 当极端情况下元数据/Bot 名称被 IPC 预算截断时为 true，前端需禁用高危操作 */
+  truncatedMeta?: boolean
   pendingChanges: PendingChange[]
   legacyPendingCount?: number
   availableBots: string[]
@@ -53,6 +61,7 @@ export type TodoBoard = {
   config: PluginConfig
   lastMutatedId?: string
   lastMutatedRev?: string
+  lastMutatedChangeId?: string
   conflict?: string
   configWarning?: string
   storageError?: string
@@ -62,6 +71,7 @@ export type TodoBoard = {
 export type TodoLoadInput = {
   force?: boolean
   limit?: number
+  clientLocale?: ResolvedLocale
 }
 
 export type TodoToggleInput = {
@@ -83,6 +93,7 @@ export type TodoUpsertInput = {
   detail?: string
   suggestedBot?: string
   links?: TodoLink[]
+  attachmentLinks?: TodoLink[]
   note?: string
 }
 
@@ -105,7 +116,12 @@ export type NotifyAgentInput = {
   expectedItemRev?: string
   expectedFilePath?: string
   instruction: string
+  intent?: DispatchIntent
   clearPendingChanges?: boolean
+  /** 新建即时通知成功后仅确认对应单条变更 ID，不误清并发的其他编辑 */
+  ackChangeId?: string
+  /** 批量同步时绑定用户当前看到的待同步变更 ID 集合，避免静默多发 */
+  expectedChangeIds?: string[]
 }
 
 export type NotifyAgentResult = {
