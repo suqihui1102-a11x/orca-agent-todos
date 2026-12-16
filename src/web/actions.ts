@@ -652,6 +652,13 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         title: parsed.title,
         suggestedBot: parsed.suggestedBot
       })
+      if (state.quickCaptureFilePath !== expectedPath) {
+        // 旧台账的迟到回执只能清理该次提交的草稿。
+        if (nextBoard.filePath === expectedPath && !nextBoard.conflict && !nextBoard.error) {
+          state.quickCaptureByPath[expectedPath] = ''
+        }
+        return
+      }
       if (applyBoardResponse(nextBoard)) {
         state.quickCaptureText = ''
         if (expectedPath) state.quickCaptureByPath[expectedPath] = ''

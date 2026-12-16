@@ -21,8 +21,7 @@ export interface QuickCaptureHandlers {
 
 /** 持久顶部自然语法速记栏：不随面板重绘销毁，保障中文 IME 连续录入 */
 export function createQuickCaptureController(mount: HTMLElement, state: AppState, handlers: QuickCaptureHandlers) {
-  let built = false
-  let builtLocale = ''
+  let builtPath = ''
   let inputEl: HTMLInputElement | null = null
   let previewEl: HTMLElement | null = null
   let wrapEl: HTMLElement | null = null
@@ -44,61 +43,64 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
 
   function syncVisibilityAndValue(): void {
     const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
-    if (!built || builtLocale !== locale) {
+    if (!inputEl || builtPath !== state.quickCaptureFilePath) {
       ensure()
       return
     }
     if (wrapEl) {
       wrapEl.hidden = state.settingsOpen || state.triageMode || state.creating || state.loading
     }
-    if (inputEl && inputEl.value !== state.quickCaptureText && document.activeElement !== inputEl) {
+    inputEl.placeholder = getStrings(locale).quickCapturePlaceholder
+    if (inputEl.value !== state.quickCaptureText && document.activeElement !== inputEl) {
       inputEl.value = state.quickCaptureText
     }
-    if (inputEl) {
-      inputEl.disabled = state.busy
-    }
+    inputEl.disabled = state.busy
     updatePreview()
   }
 
   function ensure(): void {
     const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
-    built = true
-    builtLocale = locale
+    const path = state.quickCaptureFilePath
+    builtPath = path
     const s = getStrings(locale)
 
     wrapEl = el('div', { class: 'quick-capture-wrap' })
     const box = el('div', { class: 'quick-capture' })
     box.append(el('span', { class: 'quick-capture-icon' }, svgIcon(ICONS.plus, 13)))
 
-    inputEl = el('input', {
+    const input = el('input', {
       id: 'quick-capture-input',
       class: 'quick-capture-input',
       type: 'text',
       placeholder: s.quickCapturePlaceholder,
       value: state.quickCaptureText
     })
+    inputEl = input
+    // 切换台账后，旧节点仍可能收到迟到的输入法事件。
+    const isCurrent = () => input === inputEl && path === state.quickCaptureFilePath
     let composing = false
-    inputEl.addEventListener('compositionstart', () => {
+    input.addEventListener('compositionstart', () => {
       composing = true
     })
-    inputEl.addEventListener('compositionend', () => {
+    input.addEventListener('compositionend', () => {
+      if (!isCurrent()) return
       composing = false
-      handlers.onInput(inputEl?.value ?? '')
+      handlers.onInput(input.value)
       updatePreview()
     })
-    inputEl.addEventListener('input', () => {
-      if (composing) return
-      handlers.onInput(inputEl?.value ?? '')
+    input.addEventListener('input', () => {
+      if (!isCurrent() || composing) return
+      handlers.onInput(input.value)
       updatePreview()
     })
-    inputEl.addEventListener('keydown', (e) => {
-      if (e.isComposing) return
+    input.addEventListener('keydown', (e) => {
+      if (!isCurrent() || composing || e.isComposing) return
       if (e.key === 'Enter') {
         e.preventDefault()
         handlers.onSubmit()
       } else if (e.key === 'Escape') {
         e.preventDefault()
-        inputEl?.blur()
+        input.blur()
       }
     })
 

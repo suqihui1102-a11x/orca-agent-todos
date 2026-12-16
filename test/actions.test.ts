@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { TodoBoard, TodoItem } from '../src/protocol'
+import { createQuickCaptureController } from '../src/web/board'
 import { buildCard, type CardHandlers } from '../src/web/card'
 import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
 import { createInitialState } from '../src/web/state'
@@ -628,6 +629,97 @@ test('dispatch rejects an external edit first and sends the displayed revision o
     await actions.sendDispatch(item.id)
     assert.deepEqual(revisions, [item.rev, external.rev])
     assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})
+
+test('quick capture replaces focused inputs only across ledgers and ignores events from detached inputs', async () => {
+  const requests: Record<string, unknown>[] = []
+  const { actions, state, ui, doc, controls, restore } = panelFixture(async (_, input) => {
+    requests.push(input)
+    return makeBoard({ snapshotVersion: 7, filePath: 'B.md', availableBots: ['Alice'] })
+  })
+  try {
+    const pathA = state.board!.filePath
+    let pending!: Promise<void>
+    const quick = createQuickCaptureController(new TestControl() as unknown as HTMLElement, state, {
+      onInput: actions.setQuickCaptureText,
+      onSubmit: () => { pending = actions.quickCreate() }
+    })
+    ui.syncQuickCapture = quick.sync
+    const current = () => controls.filter((el) => el.className === 'quick-capture-input').at(-1)!
+    const enter = () => Object.assign(new Event('keydown'), { key: 'Enter' })
+    quick.sync()
+    const first = current()
+    doc.activeElement = first
+    first.value = 'Only A'
+    first.dispatchEvent(new Event('input'))
+    first.dispatchEvent(new Event('compositionstart'))
+    first.value = 'Only A 中'
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2 }))
+    assert.equal(current(), first)
+    assert.equal(first.value, 'Only A 中')
+    first.dispatchEvent(enter())
+    assert.equal(requests.length, 0)
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, filePath: 'B.md', availableBots: ['Alice'] }))
+    const second = current()
+    assert.notEqual(second, first)
+    assert.equal(second.value, '')
+    second.dispatchEvent(enter())
+    assert.equal(requests.length, 0)
+    doc.activeElement = second
+    second.value = '!urgent @Alice Only B'
+    second.dispatchEvent(new Event('input'))
+    first.dispatchEvent(new Event('compositionend'))
+    first.dispatchEvent(new Event('input'))
+    first.dispatchEvent(enter())
+    assert.equal(requests.length, 0)
+    assert.equal(state.quickCaptureByPath[pathA], 'Only A')
+    assert.equal(state.quickCaptureByPath['B.md'], second.value)
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 4 }))
+    assert.equal(current().value, 'Only A')
+    first.dispatchEvent(new Event('input'))
+    assert.equal(state.quickCaptureText, 'Only A')
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 5, filePath: 'B.md', availableBots: ['Alice'] }))
+    assert.equal(current().value, second.value)
+    current().dispatchEvent(enter())
+    await pending
+    assert.deepEqual(requests, [{ expectedFilePath: 'B.md', section: 'urgent', title: 'Only B', suggestedBot: 'Alice' }])
+    assert.equal(state.quickCaptureByPath['B.md'], '')
+    assert.equal(state.quickCaptureByPath[pathA], 'Only A')
+  } finally {
+    restore()
+  }
+})
+
+test('late quick create receipt clears only the submitting ledger while the other draft stays active', async () => {
+  const requests: Record<string, unknown>[] = []
+  let respond!: (board: TodoBoard) => void
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    requests.push(input)
+    return new Promise<TodoBoard>((resolve) => { respond = resolve })
+  })
+  try {
+    const pathA = state.board!.filePath
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2, filePath: 'B.md' }))
+    actions.setQuickCaptureText('Only B')
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3 }))
+    actions.setQuickCaptureText('Only A')
+    const pending = actions.quickCreate()
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 5, filePath: 'B.md' }))
+    state.activeId = 'item_1'
+    respond(makeBoard({ snapshotVersion: 4, lastMutatedId: 'created' }))
+    await pending
+    assert.deepEqual(requests, [{ expectedFilePath: pathA, section: 'todo', title: 'Only A', suggestedBot: '' }])
+    assert.equal(state.activeId, 'item_1')
+    assert.equal(state.board?.filePath, 'B.md')
+    assert.equal(state.quickCaptureText, 'Only B')
+    assert.equal(state.quickCaptureByPath['B.md'], 'Only B')
+    assert.equal(state.quickCaptureByPath[pathA], '')
+    assert.equal(state.busy, false)
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 6 }))
+    assert.equal(state.quickCaptureText, '')
   } finally {
     restore()
   }
