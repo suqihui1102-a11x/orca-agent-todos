@@ -1,4 +1,4 @@
-import type { DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
+import type { DispatchChatMode, DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
 
 export type FilterTab = 'open' | 'urgent' | 'doing' | 'todo' | 'done'
 export type SemanticChip = 'all' | 'promised'
@@ -84,6 +84,7 @@ export interface AppState {
   dispatchFilePath: string
   dispatchTarget: string
   dispatchIntent: DispatchIntent
+  dispatchChatMode: DispatchChatMode
   dispatchText: string
   dispatchMoveToDoing: boolean
   dispatchManualEdited: boolean
@@ -148,6 +149,7 @@ export function createInitialState(): AppState {
     dispatchFilePath: '',
     dispatchTarget: '',
     dispatchIntent: 'check',
+    dispatchChatMode: 'new',
     dispatchText: '',
     dispatchMoveToDoing: false,
     dispatchManualEdited: false,

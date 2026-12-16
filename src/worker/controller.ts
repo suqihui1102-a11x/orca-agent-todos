@@ -37,6 +37,7 @@ import {
   RESPONSE_MAX_BYTES
 } from './board'
 import { createBotService } from './bots'
+import { createDispatchChatStore } from './chats'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import {
   applyDeleteMutation,
@@ -74,8 +75,11 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
   const disk = createDiskReader()
   const pendingStore = createPendingStore(orca)
+  const chatStore = createDispatchChatStore(orca)
   const botsService = createBotService(runner)
   const statusService = createStatusService(orca)
+  // 并发防重锁：覆盖单条待办派发（含普通待办与带 ackChangeId）及批量同步（含自定义补充指令），杜绝双击/并发起双会话
+  const inFlightDispatches = new Map<string, number>()
 
   let docStyle: DocStyle = 'en'
   let clientLocale: ResolvedLocale | undefined
@@ -93,7 +97,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   const maybeStorage = orca.storage as unknown as { onDidChange?: (cb: () => void) => unknown }
   if (typeof maybeStorage?.onDidChange === 'function') {
     const sub = maybeStorage.onDidChange(() => {
-      if (!disposed) pendingStore.invalidateCache()
+      if (!disposed) {
+        pendingStore.invalidateCache()
+        chatStore.invalidateCache()
+      }
     })
     if (typeof sub === 'function') {
       externalDisposables.push(sub as () => void)
@@ -230,13 +237,14 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     // 空闲后台 5s 轮询使用内存缓存（0 storage.get）；显式 load / 写入始终直读最新存储
     const usePendingCache = Boolean(options.broadcastOnly)
 
-    const [pendingRes, legacyPending, bots] = await Promise.all([
+    const parsed = parseCached(snap)
+    const [pendingRes, legacyPending, bots, itemChats] = await Promise.all([
       pendingStore.read(ledgerPath, { useCache: usePendingCache }),
       pendingStore.readLegacy({ useCache: usePendingCache }),
-      options.refreshBots ? botsService.discover(true) : Promise.resolve(botsService.getCached())
+      options.refreshBots ? botsService.discover(true) : Promise.resolve(botsService.getCached()),
+      chatStore.getVisibleItemChats(ledgerPath, parsed.items, { useCache: usePendingCache })
     ])
 
-    const parsed = parseCached(snap)
     const currentUrgent = snap.error ? [] : parsed.items.filter((i) => i.section === 'urgent' && !i.checked)
 
     await statusService.handleUrgentNotifications(ledgerPath, currentUrgent, config, docStyle, {
@@ -258,6 +266,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       {
         snapshotVersion: nextVer,
         legacyPendingCount: legacyPending.length,
+        itemChats,
         configWarning,
         storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
       }
@@ -421,11 +430,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         statusService.recordSelfUrgent(ledgerPath, lastMutatedId)
       }
 
-      const [pendingResult, legacyPending] = await Promise.all([
+      const [pendingResult, legacyPending, itemChats] = await Promise.all([
         outcome.summary
           ? pendingStore.append(ledgerPath, outcome.summary)
           : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, addedId: undefined, storageError: r.ok ? undefined : r.error })),
-        pendingStore.readLegacy({ useCache: true })
+        pendingStore.readLegacy({ useCache: true }),
+        chatStore.getVisibleItemChats(ledgerPath, reparsed.items, { useCache: true })
       ])
 
       const bots = botsService.getCached()
@@ -444,6 +454,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           lastMutatedRev,
           lastMutatedChangeId: pendingResult.addedId,
           legacyPendingCount: legacyPending.length,
+          itemChats,
           configWarning,
           storageError: pendingResult.storageError
         }
@@ -580,7 +591,20 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
     type NotifyPrep =
       | { ok: false; error: string }
-      | { ok: true; ledgerPath: string; targetBot: string; subject: string; body: string; sentChangeIds: string[]; isZh: boolean }
+      | {
+          ok: true
+          kind: 'item' | 'batch'
+          dispatchKey: string
+          ledgerPath: string
+          targetBot: string
+          itemId?: string
+          subject: string
+          body: string
+          sentChangeIds: string[]
+          chatArg?: string
+          reusedChatId?: string
+          isZh: boolean
+        }
 
     const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
       const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
@@ -620,10 +644,75 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             error: isZh ? '该待办内容已被外部更新，面板已刷新，请重新确认后再发送。' : 'This item was updated externally. Please review the latest text before sending.'
           }
         }
+
+        const dispatchKey = `item:${ledgerPath}::${item.id}::${targetBot}`
+        if (inFlightDispatches.has(dispatchKey)) {
+          return {
+            ok: false,
+            error: isZh
+              ? `该待办正在发送给 ${targetBot}，请勿重复提交。`
+              : `This item is already being dispatched to ${targetBot}.`
+          }
+        }
+
         const ackIds = input.ackChangeId ? [input.ackChangeId] : []
+        if (
+          ackIds.length > 0 &&
+          pendingStore.filterNotInFlight(ledgerPath, [{ id: ackIds[0], at: '', summary: '' }]).length === 0
+        ) {
+          return {
+            ok: false,
+            error: isZh
+              ? '该条变更正在通知中，请勿重复提交。'
+              : 'This edit is already being notified.'
+          }
+        }
+
+        // 单条待办显式路由：默认新开独立会话（--chat new）；显式 reuse 时优先续用已关联会话
+        const requestedMode = input.chatMode ?? 'new'
+        let chatArg: string | undefined
+        let reusedChatId: string | undefined
+        if (requestedMode === 'home') {
+          chatArg = undefined
+        } else if (requestedMode === 'reuse') {
+          const candidateChat = (input.chatId || '').trim() || (await chatStore.getItemChat(ledgerPath, item.id, targetBot))
+          if (candidateChat) {
+            chatArg = candidateChat
+            reusedChatId = candidateChat
+          } else {
+            chatArg = 'new'
+          }
+        } else {
+          chatArg = 'new'
+        }
+
+        inFlightDispatches.set(dispatchKey, Date.now())
         if (ackIds.length > 0) pendingStore.markInFlight(ledgerPath, ackIds)
         const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh, input.intent)
-        return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds: ackIds, isZh }
+        return {
+          ok: true,
+          kind: 'item',
+          dispatchKey,
+          ledgerPath,
+          targetBot,
+          itemId: item.id,
+          subject: msg.subject,
+          body: msg.body,
+          sentChangeIds: ackIds,
+          chatArg,
+          reusedChatId,
+          isZh
+        }
+      }
+
+      const dispatchKey = `batch:${ledgerPath}::${targetBot}`
+      if (inFlightDispatches.has(dispatchKey)) {
+        return {
+          ok: false,
+          error: isZh
+            ? `正在向 ${targetBot} 同步变更，请勿重复提交。`
+            : `Already syncing edits to ${targetBot}.`
+        }
       }
 
       const pendingRes = await pendingStore.read(ledgerPath)
@@ -648,10 +737,40 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
+      // 批量同步默认走目标 Bot 的专用同步会话（首次 --chat new，后续复用同一会话，避免持续污染 Home 也避免刷出空会话）
+      let chatArg: string | undefined
+      let reusedChatId: string | undefined
+      if (input.chatMode === 'home') {
+        chatArg = undefined
+      } else if (input.chatMode === 'new') {
+        chatArg = 'new'
+      } else {
+        const savedSync = (input.chatId || '').trim() || (await chatStore.getBatchSyncChat(ledgerPath, targetBot))
+        if (savedSync) {
+          chatArg = savedSync
+          reusedChatId = savedSync
+        } else {
+          chatArg = 'new'
+        }
+      }
+
       const sentChangeIds = eligible.map((c) => c.id)
+      inFlightDispatches.set(dispatchKey, Date.now())
       if (sentChangeIds.length > 0) pendingStore.markInFlight(ledgerPath, sentChangeIds)
       const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh)
-      return { ok: true, ledgerPath, targetBot, subject: msg.subject, body: msg.body, sentChangeIds, isZh }
+      return {
+        ok: true,
+        kind: 'batch',
+        dispatchKey,
+        ledgerPath,
+        targetBot,
+        subject: msg.subject,
+        body: msg.body,
+        sentChangeIds,
+        chatArg,
+        reusedChatId,
+        isZh
+      }
     })
 
     if (!prep.ok) {
@@ -660,7 +779,32 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     }
 
     try {
-      const res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body)
+      let usedChatArg = prep.chatArg
+      let res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body, { chat: usedChatArg })
+
+      if (!res.ok) {
+        const errDetail = (res.stderr || res.stdout || 'send failed').trim().slice(0, 220)
+        // 若复用的旧会话已被关闭或删除：批量同步安全回退新建一次；单条待办清除失效绑定并提示用户重发（避免静默开重会话）
+        if (prep.reusedChatId && botsService.isMissingChatError(errDetail)) {
+          if (prep.kind === 'batch') {
+            await chatStore.clearBatchSyncChat(prep.ledgerPath, prep.targetBot)
+            usedChatArg = 'new'
+            res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body, { chat: 'new' })
+          } else if (prep.itemId) {
+            await chatStore.clearItemChat(prep.ledgerPath, prep.itemId, prep.targetBot)
+            const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
+            return {
+              ok: false,
+              targetBot: prep.targetBot,
+              message: prep.isZh
+                ? `上次关联的 ${prep.targetBot} 会话已关闭或不存在，已重置为新开会话，请重新点击发送。`
+                : `Previous ${prep.targetBot} chat was closed; reset to New Chat—please send again.`,
+              board: responseBoard
+            }
+          }
+        }
+      }
+
       if (!res.ok) {
         const errDetail = (res.stderr || res.stdout || 'send failed').trim().slice(0, 220)
         return {
@@ -670,8 +814,30 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
+      const resolvedChatId =
+        botsService.extractChatId(res.stdout) || (usedChatArg && usedChatArg !== 'new' ? usedChatArg : '')
+      let chatBindingUpdated = false
+      if (resolvedChatId) {
+        if (prep.kind === 'item' && prep.itemId) {
+          await chatStore.setItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, resolvedChatId)
+          chatBindingUpdated = true
+        } else if (prep.kind === 'batch') {
+          await chatStore.setBatchSyncChat(prep.ledgerPath, prep.targetBot, resolvedChatId)
+        }
+      }
+
       let updatedBoard: TodoBoard | undefined
-      let finalMessage = prep.isZh ? `已发送给 ${prep.targetBot}` : `Sent to ${prep.targetBot}`
+      let finalMessage = prep.isZh
+        ? usedChatArg === 'new'
+          ? `已新开会话发送给 ${prep.targetBot}`
+          : usedChatArg
+            ? `已续用上次会话发送给 ${prep.targetBot}`
+            : `已发送给 ${prep.targetBot}`
+        : usedChatArg === 'new'
+          ? `Sent to ${prep.targetBot} (new chat)`
+          : usedChatArg
+            ? `Sent to ${prep.targetBot} (existing chat)`
+            : `Sent to ${prep.targetBot}`
 
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
@@ -700,8 +866,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
               : `Sent to ${prep.targetBot} (file changed externally; not moved to In Progress)`
           } else {
             finalMessage = prep.isZh
-              ? `已发送给 ${prep.targetBot}，并移入进行中`
-              : `Sent to ${prep.targetBot} & moved to In Progress`
+              ? `${finalMessage}，并移入进行中`
+              : `${finalMessage} & moved to In Progress`
           }
         } catch (moveErr) {
           const detail = (moveErr instanceof Error ? moveErr.message : String(moveErr)).slice(0, 140)
@@ -709,15 +875,19 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             ? `已发送给 ${prep.targetBot}（但自动移入进行中写盘失败：${detail}）`
             : `Sent to ${prep.targetBot} (auto-move write failed: ${detail})`
         }
+      } else if (chatBindingUpdated && !updatedBoard) {
+        updatedBoard = (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard
       }
 
       return {
         ok: true,
         targetBot: prep.targetBot,
         message: finalMessage,
+        ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
         ...(updatedBoard ? { board: updatedBoard } : {})
       }
     } finally {
+      inFlightDispatches.delete(prep.dispatchKey)
       if (prep.sentChangeIds.length > 0) {
         pendingStore.releaseInFlight(prep.ledgerPath, prep.sentChangeIds)
       }

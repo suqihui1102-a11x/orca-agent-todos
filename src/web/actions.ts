@@ -1,5 +1,5 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import type { DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
+import type { DispatchChatMode, DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
 import { deriveBoardView, parseQuickCapture } from './selectors'
 import {
   createEmptyDraft,
@@ -43,6 +43,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   let resyncingShrink = false
   let activeDispatchRequests = 0
   let deferredBoardRender = false
+
+  function defaultChatModeFor(itemId: string | null, bot: string): DispatchChatMode {
+    if (!itemId || !bot) return 'new'
+    return state.board?.itemChats?.[itemId]?.[bot] ? 'reuse' : 'new'
+  }
 
   function finishBusy(): void {
     state.busy = false
@@ -273,6 +278,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if ((!state.dispatchTarget && resolved) || botsBecameAvailable) {
         if (!state.dispatchTarget && resolved) {
           state.dispatchTarget = resolved
+          state.dispatchChatMode = defaultChatModeFor(state.dispatchId, resolved)
           const item = nextBoard.items.find((i) => i.id === state.dispatchId)
           if (item && !state.dispatchManualEdited) {
             const nextIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== resolved ? 'delegate' : state.dispatchIntent
@@ -474,6 +480,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.confirmDelete = null
     state.dispatchTarget = defBot
     state.dispatchIntent = initialIntent
+    state.dispatchChatMode = defaultChatModeFor(item.id, defBot)
     state.dispatchMoveToDoing = initialIntent === 'delegate'
     state.dispatchText = computePresetText(item, defBot, initialIntent, s)
     state.dispatchManualEdited = false
@@ -486,6 +493,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const s = t()
     const item = state.board?.items.find((i) => i.id === state.dispatchId)
     state.dispatchTarget = bot
+    state.dispatchChatMode = defaultChatModeFor(state.dispatchId, bot)
     if (item && !state.dispatchManualEdited) {
       // 未手工修改指令时，切换接收人自动同步意图文案（杜绝“让 xiaoer 转交给 xiaoer”）
       state.dispatchText = computePresetText(item, bot, state.dispatchIntent, s)
@@ -507,6 +515,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (item) {
       state.dispatchText = computePresetText(item, state.dispatchTarget, intent, s)
     }
+    ui.updateDispatchDrawer()
+  }
+
+  function setDispatchChatMode(mode: DispatchChatMode): void {
+    state.dispatchChatMode = mode
     ui.updateDispatchDrawer()
   }
 
@@ -680,6 +693,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
             expectedFilePath: nextBoard.filePath,
             instruction: noteVal ? `${s.presetCheckText} (${noteVal})` : s.presetCheckText,
             intent: 'check',
+            chatMode: 'new',
             // 仅销掉本次新建产生的单条变更 ID，保留其他未通知编辑
             ackChangeId: nextBoard.lastMutatedChangeId
           })
@@ -914,6 +928,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const filePath = state.dispatchFilePath || state.board?.filePath
     const instruction = state.dispatchText.trim()
     const intent = state.dispatchIntent
+    const savedChatId = state.board?.itemChats?.[itemId]?.[targetBot] || ''
+    const chatMode: DispatchChatMode = state.dispatchChatMode === 'reuse' && savedChatId ? 'reuse' : 'new'
     const moveToDoing = state.dispatchMoveToDoing
 
     activeDispatchRequests++
@@ -927,6 +943,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: filePath,
         instruction,
         intent,
+        chatMode,
+        ...(chatMode === 'reuse' && savedChatId ? { chatId: savedChatId } : {}),
         moveToDoing,
         appendDelegationNote: moveToDoing
       })
@@ -1197,6 +1215,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     startDispatch,
     setDispatchTarget,
     setDispatchIntent,
+    setDispatchChatMode,
     setDispatchCustomInput,
     closeDispatch,
     sendDispatch,

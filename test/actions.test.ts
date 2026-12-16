@@ -196,6 +196,34 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     await actions.toggleItem(state.board!.items[0], state.board!.filePath)
     assert.equal(state.busy, false)
     assert.ok(syncQuickCount >= beforeToggleSync + 1)
+
+    // 7. 已有 itemChats 绑定时默认选中 reuse，切换目标 Bot 与手工切换 chatMode 走原位抽屉更新并透传 chatMode/chatId
+    const linkedChatId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    actions.handleBoardBroadcast(
+      makeBoard({
+        snapshotVersion: 20,
+        filePath: '/tmp/ledger-A.md',
+        availableBots: ['secretary', 'xiaoer'],
+        effectiveDefaultBot: 'secretary',
+        itemChats: { item_1: { xiaoer: linkedChatId } }
+      })
+    )
+    actions.startDispatch(state.board!.items[0])
+    assert.equal(state.dispatchTarget, 'secretary')
+    assert.equal(state.dispatchChatMode, 'new')
+    actions.setDispatchTarget('xiaoer')
+    assert.equal(state.dispatchChatMode, 'reuse')
+    const rendersBeforeChatSwitch = renderBoardCount
+    actions.setDispatchChatMode('new')
+    assert.equal(state.dispatchChatMode, 'new')
+    assert.equal(renderBoardCount, rendersBeforeChatSwitch)
+    actions.setDispatchChatMode('reuse')
+    const pReuse = actions.sendDispatch(state.board!.items[0].id)
+    const reuseReq = requests[requests.length - 1].input as { chatMode?: string; chatId?: string }
+    assert.equal(reuseReq.chatMode, 'reuse')
+    assert.equal(reuseReq.chatId, linkedChatId)
+    deferredResolve!({ ok: true, targetBot: 'xiaoer', message: 'sent', chatId: linkedChatId })
+    await pReuse
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
     else (globalThis as Record<string, unknown>).orca = prevOrca

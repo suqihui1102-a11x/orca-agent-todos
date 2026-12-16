@@ -3,6 +3,72 @@ import type { DispatchIntent, PendingChange, TodoItem } from '../protocol'
 
 const BOT_CACHE_MS = 60_000
 
+export interface SendHandoffOptions {
+  /** 指定目标会话：`new` 新开独立会话，或已有 chatId；省略则落入目标 Bot Home */
+  chat?: string
+}
+
+const SESSION_HANDLE_RE = /orca_session_id:([0-9a-f-]{8,64})/i
+const PLAIN_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function extractChatIdFromValue(val: unknown): string {
+  if (typeof val !== 'string') return ''
+  const trimmed = val.trim()
+  if (!trimmed) return ''
+  const handleMatch = trimmed.match(SESSION_HANDLE_RE)
+  if (handleMatch) return handleMatch[1]
+  if (PLAIN_CHAT_ID_RE.test(trimmed)) return trimmed
+  return ''
+}
+
+export function extractChatIdFromSendOutput(stdout: string): string {
+  const raw = (stdout || '').trim()
+  if (!raw) return ''
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const result = (parsed.result && typeof parsed.result === 'object' ? parsed.result : parsed) as Record<string, unknown>
+    const message = (result.message && typeof result.message === 'object' ? result.message : undefined) as
+      | Record<string, unknown>
+      | undefined
+    const candidates: unknown[] = [
+      result.chatId,
+      result.chat_id,
+      result.sessionId,
+      result.session_id,
+      result.to_handle,
+      result.toHandle,
+      result.to,
+      message?.chatId,
+      message?.chat_id,
+      message?.to_handle,
+      message?.toHandle,
+      message?.to
+    ]
+    for (const c of candidates) {
+      const id = extractChatIdFromValue(c)
+      if (id) return id
+    }
+  } catch {
+    const handleMatch = raw.match(SESSION_HANDLE_RE)
+    if (handleMatch) return handleMatch[1]
+  }
+  return ''
+}
+
+export function isMissingChatError(detail: string): boolean {
+  const low = (detail || '').toLowerCase()
+  return (
+    low.includes('chat not found') ||
+    low.includes('chat_not_found') ||
+    low.includes('chat was closed') ||
+    low.includes('chat is closed') ||
+    low.includes('chat_closed') ||
+    low.includes('unknown chat') ||
+    low.includes('session not found') ||
+    low.includes('closed chat')
+  )
+}
+
 export function createBotService(runner: CliRunner) {
   let availableBots: string[] = []
   let botsFetchedAt = 0
@@ -151,25 +217,24 @@ export function createBotService(runner: CliRunner) {
     return { subject, body: lines.join('\n') }
   }
 
-  async function sendHandoff(targetBot: string, subject: string, body: string) {
-    return runner(
-      [
-        'orchestration',
-        'send',
-        '--to',
-        `bot:${targetBot}`,
-        '--type',
-        'handoff',
-        '--from',
-        'plugin:agent-todos',
-        '--subject',
-        subject,
-        '--body',
-        body,
-        '--json'
-      ],
-      18_000
+  async function sendHandoff(targetBot: string, subject: string, body: string, options: SendHandoffOptions = {}) {
+    const args = ['orchestration', 'send', '--to', `bot:${targetBot}`]
+    if (options.chat) {
+      args.push('--chat', options.chat)
+    }
+    args.push(
+      '--type',
+      'handoff',
+      '--from',
+      'plugin:agent-todos',
+      '--subject',
+      subject,
+      '--body',
+      body,
+      '--full',
+      '--json'
     )
+    return runner(args, 25_000)
   }
 
   return {
@@ -178,6 +243,8 @@ export function createBotService(runner: CliRunner) {
     resolveDefaultBot,
     buildItemMessage,
     buildBatchSyncMessage,
-    sendHandoff
+    sendHandoff,
+    extractChatId: extractChatIdFromSendOutput,
+    isMissingChatError
   }
 }

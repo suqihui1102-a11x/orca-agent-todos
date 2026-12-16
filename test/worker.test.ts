@@ -1160,3 +1160,294 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated batch sync chat, and single/batch double-send lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-todos-routing-'))
+  const fileA = join(dir, 'TODO.md')
+  writeFileSync(
+    fileA,
+    ['# TODO', '', '## 🔴 需立即回复 / 拍板', '', '- [ ] `[12-16 15:00]` **排查路由任务**（测试群）：复现路由隔离 · 建议交 `xiaoer`', ''].join('\n'),
+    'utf8'
+  )
+
+  const store = new Map<string, unknown>()
+  const fakeOrca = {
+    settings: {
+      get: async (k: string) => {
+        if (k === 'todoFilePath') return fileA
+        if (k === 'defaultBot') return 'secretary'
+        if (k === 'language') return 'zh-CN'
+        return undefined
+      },
+      set: async () => undefined
+    },
+    storage: {
+      get: async (k: string) => (store.has(k) ? store.get(k) : null),
+      set: async (k: string, v: unknown) => {
+        store.set(k, v)
+      }
+    },
+    host: {
+      call: async () => ({ ok: true })
+    },
+    panels: { post: () => undefined },
+    log: () => undefined
+  } as unknown as Parameters<typeof createTodoController>[0]
+
+  const sendCalls: string[][] = []
+  let nextChatSeq = 1
+  let failNextWithClosed = false
+  let holdSendDeferred = false
+  let releaseDeferred: (() => void) | null = null
+
+  const ctrl = createTodoController(fakeOrca, async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      sendCalls.push([...args])
+      if (holdSendDeferred) {
+        await new Promise<void>((resolve) => {
+          releaseDeferred = resolve
+        })
+      }
+      if (failNextWithClosed) {
+        failNextWithClosed = false
+        return { ok: false, code: 1, stdout: '', stderr: 'chat was closed' }
+      }
+      const chatIdx = args.indexOf('--chat')
+      const chatArg = chatIdx >= 0 ? args[chatIdx + 1] : ''
+      const chatId =
+        chatArg && chatArg !== 'new'
+          ? chatArg
+          : `11111111-2222-3333-4444-${String(nextChatSeq++).padStart(12, '0')}`
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            id: `msg_${nextChatSeq}`,
+            to_handle: `orca_session_id:${chatId}`
+          }
+        }),
+        stderr: ''
+      }
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  })
+
+  try {
+    const board0 = await ctrl.handleLoad({ force: true })
+    const ledgerPath = board0.filePath
+    const item = board0.items[0]
+    assert.ok(item)
+
+    // 1. 首次单条派发必须默认走 --chat new --full --json，并持久化新会话 ID 到 board.itemChats
+    const first = await ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: item.id,
+      expectedItemRev: item.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '请排查根因',
+      intent: 'delegate'
+    })
+    assert.equal(first.ok, true, first.message)
+    assert.ok(first.chatId)
+    assert.equal(first.board?.itemChats?.[item.id]?.xiaoer, first.chatId)
+    const call1 = sendCalls[sendCalls.length - 1]
+    assert.equal(call1[call1.indexOf('--chat') + 1], 'new')
+    assert.ok(call1.includes('--full'))
+
+    // 2. 续办（chatMode='reuse'）必须复用已保存的 chatId，不再新建会话
+    const second = await ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: item.id,
+      expectedItemRev: item.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '补充一条日志线索',
+      intent: 'custom',
+      chatMode: 'reuse'
+    })
+    assert.equal(second.ok, true, second.message)
+    const call2 = sendCalls[sendCalls.length - 1]
+    assert.equal(call2[call2.indexOf('--chat') + 1], first.chatId)
+
+    // 3. 显式 chatMode='new' 强制新开会话并刷新绑定
+    const third = await ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: item.id,
+      expectedItemRev: item.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '另起思路重查',
+      intent: 'custom',
+      chatMode: 'new'
+    })
+    assert.equal(third.ok, true, third.message)
+    assert.ok(third.chatId && third.chatId !== first.chatId)
+    assert.equal(third.board?.itemChats?.[item.id]?.xiaoer, third.chatId)
+
+    // 4. 续用的单条会话已关闭：清除失效绑定并提示用户重发，绝不静默开重会话
+    failNextWithClosed = true
+    const closedRes = await ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: item.id,
+      expectedItemRev: item.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '继续追问',
+      intent: 'custom',
+      chatMode: 'reuse'
+    })
+    assert.equal(closedRes.ok, false)
+    assert.ok(closedRes.message.includes('已关闭') || closedRes.message.includes('closed'))
+    assert.equal(closedRes.board?.itemChats?.[item.id]?.xiaoer, undefined)
+
+    // 5. 批量同步：首次 --chat new，第二次复用专用同步会话，旧同步会话关闭时自动重开 1 次
+    const bUp = await ctrl.handleUpsert({
+      expectedFilePath: ledgerPath,
+      section: 'todo',
+      title: '测试同步条目'
+    })
+    assert.ok(bUp.pendingChanges.length >= 1)
+    const sync1 = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: ledgerPath,
+      instruction: '',
+      clearPendingChanges: true
+    })
+    assert.equal(sync1.ok, true, sync1.message)
+    assert.ok(sync1.chatId)
+    assert.equal(sendCalls[sendCalls.length - 1][sendCalls[sendCalls.length - 1].indexOf('--chat') + 1], 'new')
+
+    await ctrl.handleUpsert({
+      expectedFilePath: ledgerPath,
+      section: 'todo',
+      title: '测试同步条目 2'
+    })
+    const sync2 = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: ledgerPath,
+      instruction: '',
+      clearPendingChanges: true
+    })
+    assert.equal(sync2.ok, true, sync2.message)
+    assert.equal(sendCalls[sendCalls.length - 1][sendCalls[sendCalls.length - 1].indexOf('--chat') + 1], sync1.chatId)
+
+    // 批量同步旧会话被关闭：自动清缓存并以 --chat new 重试 1 次成功
+    await ctrl.handleUpsert({
+      expectedFilePath: ledgerPath,
+      section: 'todo',
+      title: '测试同步条目 3'
+    })
+    failNextWithClosed = true
+    const sync3 = await ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: ledgerPath,
+      instruction: '',
+      clearPendingChanges: true
+    })
+    assert.equal(sync3.ok, true, sync3.message)
+    assert.ok(sync3.chatId && sync3.chatId !== sync1.chatId)
+    assert.equal(sendCalls[sendCalls.length - 1][sendCalls[sendCalls.length - 1].indexOf('--chat') + 1], 'new')
+
+    // 6. 并发防重：同一普通待办并发点 2 次 -> 仅发送 1 次
+    const latestBoard = await ctrl.handleLoad({ force: true })
+    const targetItem = latestBoard.items[0]
+    const callsBeforeItemRace = sendCalls.length
+    holdSendDeferred = true
+    const pItem1 = ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: targetItem.id,
+      expectedItemRev: targetItem.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '并发测试',
+      intent: 'check'
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    const pItem2 = ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: targetItem.id,
+      expectedItemRev: targetItem.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '并发测试',
+      intent: 'check'
+    })
+    const resItem2 = await pItem2
+    assert.equal(resItem2.ok, false)
+    holdSendDeferred = false
+    releaseDeferred?.()
+    const resItem1 = await pItem1
+    assert.equal(resItem1.ok, true, resItem1.message)
+    assert.equal(sendCalls.length - callsBeforeItemRace, 1)
+
+    // 6b. 并发防重：同一待办携带相同 ackChangeId 并发 2 次 -> 仅发送 1 次
+    const createdForAck = await ctrl.handleUpsert({
+      expectedFilePath: ledgerPath,
+      section: 'todo',
+      title: '并发 ack 项'
+    })
+    const ackItem = createdForAck.items.find((i) => i.id === createdForAck.lastMutatedId)!
+    const callsBeforeAckRace = sendCalls.length
+    holdSendDeferred = true
+    const pAck1 = ctrl.notifyAgent({
+      targetBot: 'secretary',
+      itemId: ackItem.id,
+      expectedItemRev: ackItem.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '立即核查',
+      intent: 'check',
+      ackChangeId: createdForAck.lastMutatedChangeId
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    const pAck2 = ctrl.notifyAgent({
+      targetBot: 'xiaoer',
+      itemId: ackItem.id,
+      expectedItemRev: ackItem.rev,
+      expectedFilePath: ledgerPath,
+      instruction: '立即核查',
+      intent: 'check',
+      ackChangeId: createdForAck.lastMutatedChangeId
+    })
+    const resAck2 = await pAck2
+    assert.equal(resAck2.ok, false)
+    holdSendDeferred = false
+    releaseDeferred?.()
+    const resAck1 = await pAck1
+    assert.equal(resAck1.ok, true, resAck1.message)
+    assert.equal(sendCalls.length - callsBeforeAckRace, 1)
+
+    // 7. 并发防重：带自定义补充指令的批量同步并发 2 次 -> 仅发送 1 次
+    const callsBeforeBatchRace = sendCalls.length
+    holdSendDeferred = true
+    const pBatch1 = ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: ledgerPath,
+      instruction: '顺便看一眼今天会议',
+      clearPendingChanges: true
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    const pBatch2 = ctrl.notifyAgent({
+      targetBot: 'secretary',
+      expectedFilePath: ledgerPath,
+      instruction: '顺便看一眼今天会议',
+      clearPendingChanges: true
+    })
+    const resBatch2 = await pBatch2
+    assert.equal(resBatch2.ok, false)
+    holdSendDeferred = false
+    releaseDeferred?.()
+    const resBatch1 = await pBatch1
+    assert.equal(resBatch1.ok, true, resBatch1.message)
+    assert.equal(sendCalls.length - callsBeforeBatchRace, 1)
+
+    ctrl.stop()
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -11,6 +11,7 @@ export interface BoardExtras {
   lastMutatedRev?: string
   lastMutatedChangeId?: string
   legacyPendingCount?: number
+  itemChats?: Record<string, Record<string, string>>
   conflict?: string
   configWarning?: string
   storageError?: string
@@ -40,6 +41,7 @@ export function buildBoardObject(
     ...(extra.legacyPendingCount ? { legacyPendingCount: extra.legacyPendingCount } : {}),
     availableBots: bots,
     effectiveDefaultBot,
+    ...(extra.itemChats && Object.keys(extra.itemChats).length > 0 ? { itemChats: extra.itemChats } : {}),
     config: { ...config },
     ...(extra.lastMutatedId ? { lastMutatedId: extra.lastMutatedId } : {}),
     ...(extra.lastMutatedRev ? { lastMutatedRev: extra.lastMutatedRev } : {}),
@@ -60,6 +62,7 @@ export function observableFingerprint(b: TodoBoard): string {
     b.legacyPendingCount ?? 0,
     b.availableBots,
     b.effectiveDefaultBot,
+    b.itemChats ?? null,
     b.config,
     b.error ?? '',
     b.configWarning ?? '',
@@ -94,6 +97,7 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     })),
     availableBots: candidate.availableBots.slice(0, 50).map((b) => b.slice(0, 64)),
     effectiveDefaultBot: candidate.effectiveDefaultBot.slice(0, 64),
+    itemChats: undefined,
     config: clampConfigForFallback(candidate.config),
     ...(candidate.error ? { error: candidate.error.slice(0, 512) } : {}),
     ...(candidate.configWarning ? { configWarning: candidate.configWarning.slice(0, 512) } : {}),

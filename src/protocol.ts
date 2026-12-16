@@ -3,6 +3,7 @@ export type TodoSection = 'urgent' | 'doing' | 'todo' | 'done'
 export type LanguageMode = 'auto' | 'en' | 'zh-CN'
 export type ResolvedLocale = 'en' | 'zh-CN'
 export type DispatchIntent = 'check' | 'delegate' | 'draft' | 'custom'
+export type DispatchChatMode = 'new' | 'reuse' | 'home'
 
 export type TodoLink = {
   label: string
@@ -58,6 +59,8 @@ export type TodoBoard = {
   legacyPendingCount?: number
   availableBots: string[]
   effectiveDefaultBot: string
+  /** 已派发条目在各 Bot 下关联的独立会话 ID（itemId -> bot -> chatId），用于续办复用 */
+  itemChats?: Record<string, Record<string, string>>
   config: PluginConfig
   lastMutatedId?: string
   lastMutatedRev?: string
@@ -126,12 +129,17 @@ export type NotifyAgentInput = {
   moveToDoing?: boolean
   /** 配合 moveToDoing，在老板备注中自动追加一条带时间戳的委派记录 */
   appendDelegationNote?: boolean
+  /** 会话路由：new=新开独立会话，reuse=续用已关联会话，home=发往 Bot Home（默认单条 new / 批量专用同步会话） */
+  chatMode?: DispatchChatMode
+  /** chatMode='reuse' 时可显式指定要续用的会话 ID */
+  chatId?: string
 }
 
 export type NotifyAgentResult = {
   ok: boolean
   targetBot: string
   message: string
+  chatId?: string
   board?: TodoBoard
 }
 

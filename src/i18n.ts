@@ -90,6 +90,9 @@ export interface Strings {
   targetChangedHint: (bot: string) => string
   dispatchPlaceholder: string
   dispatchVia: (bot: string) => string
+  dispatchViaMode: (bot: string, mode: 'new' | 'reuse') => string
+  chatModeReuse: string
+  chatModeNew: string
   dispatchAutoDoingLabel: string
   dispatchLogNoteOnlyLabel: string
   collapse: string
@@ -234,6 +237,9 @@ const ZH: Strings = {
   targetChangedHint: (bot) => `已切换接收人为 ${bot}，保留了你的手写指令，发送前请确认。`,
   dispatchPlaceholder: '写给 Agent 的指令…',
   dispatchVia: (bot) => `直达 bot:${bot}`,
+  dispatchViaMode: (bot, mode) => (mode === 'reuse' ? `续用上次会话 · bot:${bot}` : `新开独立会话 · bot:${bot}`),
+  chatModeReuse: '续用上次会话',
+  chatModeNew: '新开独立会话',
   dispatchAutoDoingLabel: '发送后移入「进行中」并记备注',
   dispatchLogNoteOnlyLabel: '发送后在备注记录本次委派',
   collapse: '收起',
@@ -391,6 +397,9 @@ const EN: Strings = {
   targetChangedHint: (bot) => `Switched recipient to ${bot}. Your custom instruction was preserved—please review before sending.`,
   dispatchPlaceholder: 'Write an instruction for the agent…',
   dispatchVia: (bot) => `Direct to bot:${bot}`,
+  dispatchViaMode: (bot, mode) => (mode === 'reuse' ? `Continue chat · bot:${bot}` : `New chat · bot:${bot}`),
+  chatModeReuse: 'Continue last chat',
+  chatModeNew: 'New chat',
   dispatchAutoDoingLabel: 'Move to In Progress & log note after sending',
   dispatchLogNoteOnlyLabel: 'Log dispatch timestamp in note after sending',
   collapse: 'Close',

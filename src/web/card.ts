@@ -1,5 +1,5 @@
 import type { Strings } from '../i18n'
-import type { DispatchIntent, TodoItem, TodoLink, TodoSection } from '../protocol'
+import type { DispatchChatMode, DispatchIntent, TodoItem, TodoLink, TodoSection } from '../protocol'
 import { botColorClass, el, extractInlineUrls, ICONS, renderRichText, svgIcon } from './dom'
 import { buildEditorForm, type EditorHandlers } from './editor'
 import { splitTimestampAndStatus } from './selectors'
@@ -22,6 +22,7 @@ export interface CardHandlers {
   onCancelDelete: () => void
   onDispatchTargetChange: (bot: string) => void
   onDispatchIntentChange: (intent: DispatchIntent) => void
+  onDispatchChatModeChange: (mode: DispatchChatMode) => void
   onDispatchCustomInput: (text: string) => void
   onDispatchClose: () => void
   onDispatchSend: (itemId: string) => void
@@ -208,11 +209,31 @@ export function buildDispatchDrawer(
   )
   drawer.append(autoDoingRow)
 
+  const savedChatId = state.dispatchTarget ? state.board?.itemChats?.[item.id]?.[state.dispatchTarget] || '' : ''
+  const effectiveChatMode: 'new' | 'reuse' = state.dispatchChatMode === 'reuse' && Boolean(savedChatId) ? 'reuse' : 'new'
+  if (savedChatId) {
+    const modeRow = el('div', { class: 'preset-row' })
+    const modes: ['reuse' | 'new', string][] = [
+      ['reuse', s.chatModeReuse],
+      ['new', s.chatModeNew]
+    ]
+    for (const [mode, label] of modes) {
+      const mb = el(
+        'button',
+        { class: `preset-chip${effectiveChatMode === mode ? ' active' : ''}`, type: 'button' },
+        label
+      )
+      mb.addEventListener('click', () => handlers.onDispatchChatModeChange(mode))
+      modeRow.append(mb)
+    }
+    drawer.append(modeRow)
+  }
+
   const truncatedMeta = Boolean(state.board?.truncatedMeta)
   const dFooter = el(
     'div',
     { class: 'composer-footer' },
-    el('span', { class: 'dispatch-via' }, state.dispatchTarget ? s.dispatchVia(state.dispatchTarget) : ''),
+    el('span', { class: 'dispatch-via' }, state.dispatchTarget ? s.dispatchViaMode(state.dispatchTarget, effectiveChatMode) : ''),
     el(
       'div',
       { class: 'action-group' },
