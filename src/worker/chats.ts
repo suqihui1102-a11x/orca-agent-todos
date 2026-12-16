@@ -68,26 +68,44 @@ function normalizeBindings(raw: unknown): LedgerChatBindings {
   return out
 }
 
+function collectCandidates(data: LedgerChatBindings, item: TodoItem) {
+  // 主链接优先。某个 Bot 的同名历史可能属于多个工单，不能按时间猜测。
+  const primaryUrl = (item.links[0]?.url || '').trim()
+  const title = item.title.trim()
+  const candidates = new Map<string, {
+    urls: Map<string, SavedChatEntry>
+    titles: Map<string, SavedChatEntry>
+    conflicts: Set<string>
+  }>()
+  for (const botMap of Object.values(data.items)) {
+    for (const [bot, entry] of Object.entries(botMap)) {
+      let group = candidates.get(bot)
+      if (!group) {
+        group = { urls: new Map(), titles: new Map(), conflicts: new Set() }
+        candidates.set(bot, group)
+      }
+      if (primaryUrl && entry.primaryUrl) {
+        if (entry.primaryUrl === primaryUrl) group.urls.set(entry.chatId, entry)
+        else group.conflicts.add(entry.chatId)
+      } else if (title && title === entry.title) {
+        group.titles.set(entry.chatId, entry)
+      }
+    }
+  }
+  for (const { titles, conflicts } of candidates.values()) {
+    for (const id of conflicts) titles.delete(id)
+  }
+  return candidates
+}
+
 function resolveEntriesForItem(data: LedgerChatBindings, item: TodoItem): Record<string, SavedChatEntry> | undefined {
   const exact = data.items[item.id]
   if (exact && Object.keys(exact).length > 0) return exact
 
-  // 当 secretary 增量更新条目时间戳或详情导致 item.id 变化时，按主链接或精确标题兜底找回关联会话
-  const primaryUrl = (item.links[0]?.url || '').trim()
-  const title = item.title.trim()
-  if (!primaryUrl && !title) return undefined
-
   const matched: Record<string, SavedChatEntry> = {}
-  for (const botMap of Object.values(data.items)) {
-    for (const [bot, entry] of Object.entries(botMap)) {
-      const urlHit = Boolean(primaryUrl && entry.primaryUrl && entry.primaryUrl === primaryUrl)
-      const titleHit = Boolean(title && entry.title && entry.title === title)
-      if (!urlHit && !titleHit) continue
-      const prev = matched[bot]
-      if (!prev || entry.updatedAt > prev.updatedAt) {
-        matched[bot] = entry
-      }
-    }
+  for (const [bot, { urls, titles }] of collectCandidates(data, item)) {
+    const choices = urls.size ? urls : titles
+    if (choices.size === 1) matched[bot] = choices.values().next().value!
   }
   return Object.keys(matched).length > 0 ? matched : undefined
 }
@@ -188,6 +206,14 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
       }
     }
     return best ? { bot: best.bot, chatId: best.entry.chatId } : null
+  }
+
+  async function getLiveChatExclusions(ledgerPath: string, item: TodoItem, bot: string): Promise<Set<string> | null> {
+    const data = await read(ledgerPath, { useCache: true })
+    const group = collectCandidates(data, item).get(bot)
+    // 已有多个候选时，即使实时列表只返回其中一个，也不能靠标题补绑。
+    if (group && (group.urls.size || group.titles.size) > 1) return null
+    return group?.conflicts ?? new Set()
   }
 
   async function setItemChat(
@@ -312,6 +338,7 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     invalidateCache,
     getItemChat,
     findBestItemChat,
+    getLiveChatExclusions,
     setItemChat,
     migrateItemChats,
     clearItemChat,

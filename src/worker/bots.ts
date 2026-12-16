@@ -33,7 +33,7 @@ export function extractDelegatedBotFromNote(note: string): string {
   return ''
 }
 
-/** 按待办标题在 Bot 历史会话中精准匹配由本插件或同名标题发起的独立会话（优先活跃且最近更新） */
+/** 标题只能找回唯一的独立会话，避免把新工单绑定到最近活跃的同名对话 */
 export function findMatchingBotChat(chats: BotChatSummary[], itemTitle: string): BotChatSummary | null {
   const cleanTitle = (itemTitle || '').trim().toLowerCase()
   if (!cleanTitle) return null
@@ -43,37 +43,18 @@ export function findMatchingBotChat(chats: BotChatSummary[], itemTitle: string):
   const zhSubject = `待办跟进：${fullTag}`
   const enSubject = `todo follow-up: ${fullTag}`
 
-  const scoreChat = (c: BotChatSummary): number => {
-    if (c.home) return 0
-    const title = c.title.toLowerCase()
-    if (!title) return 0
-    if (title.includes(zhSubject) || title.includes(enSubject)) return 3
-    if (fullTag.length >= 6 && title.includes(fullTag)) return 2
-    if (shortTag && title.includes(shortTag)) return 1
-    return 0
-  }
-
-  let best: { chat: BotChatSummary; score: number } | null = null
+  let match: BotChatSummary | null = null
   for (const chat of chats) {
-    const score = scoreChat(chat)
-    if (score <= 0) continue
-    if (!best) {
-      best = { chat, score }
-      continue
-    }
-    if (score !== best.score) {
-      if (score > best.score) best = { chat, score }
-      continue
-    }
-    if (chat.closed !== best.chat.closed) {
-      if (!chat.closed) best = { chat, score }
-      continue
-    }
-    if (chat.lastActivityAt > best.chat.lastActivityAt) {
-      best = { chat, score }
-    }
+    if (chat.home) continue
+    const title = chat.title.toLowerCase()
+    if (
+      !title.includes(zhSubject) && !title.includes(enSubject) &&
+      !(fullTag.length >= 6 && title.includes(fullTag)) && !(shortTag && title.includes(shortTag))
+    ) continue
+    if (match && match.id !== chat.id) return null
+    match = chat
   }
-  return best?.chat ?? null
+  return match
 }
 
 export function findHomeBotChat(chats: BotChatSummary[]): BotChatSummary | null {

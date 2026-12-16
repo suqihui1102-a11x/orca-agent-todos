@@ -224,6 +224,17 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     assert.equal(reuseReq.chatId, linkedChatId)
     deferredResolve!({ ok: true, targetBot: 'xiaoer', message: 'sent', chatId: linkedChatId })
     await pReuse
+
+    const tickets = ['1', '2'].map((id) => ({
+      ...boardA.items[0], id, links: [{ label: 'Ticket', url: `https://example.com/${id}` }]
+    }))
+    actions.handleBoardBroadcast(makeBoard({
+      snapshotVersion: 21, items: tickets, totalItems: 2, itemChats: { '1': { secretary: linkedChatId } }
+    }))
+    actions.startDispatch(tickets[0])
+    assert.equal(state.dispatchChatMode, 'reuse')
+    actions.startDispatch(tickets[1])
+    assert.equal(state.dispatchChatMode, 'new')
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
     else (globalThis as Record<string, unknown>).orca = prevOrca

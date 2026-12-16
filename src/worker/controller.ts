@@ -689,7 +689,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     for (const bot of candidates.slice(0, 2)) {
       const chats = await botsService.listBotChats(bot, true)
       scanned.push({ bot, chats })
-      const matched = findMatchingBotChat(chats, item.title)
+      const conflicts = await chatStore.getLiveChatExclusions(ledgerPath, item, bot)
+      if (!conflicts) continue
+      const matched = findMatchingBotChat(chats.filter((chat) => !conflicts.has(chat.id)), item.title)
       if (matched) {
         const openRes = await botsService.openBotChat(bot, matched.id)
         if (!openRes.ok) {

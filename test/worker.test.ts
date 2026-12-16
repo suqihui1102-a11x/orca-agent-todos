@@ -20,6 +20,7 @@ import type { CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
+import { createDispatchChatStore } from '../src/worker/chats'
 import { createPendingStore } from '../src/worker/pending'
 import { createStatusService } from '../src/worker/status'
 
@@ -1450,6 +1451,69 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     ctrl.stop()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('OPEN CHAT: a different ticket with the same title cannot inherit or rediscover another chat', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-ticket-')))
+  const file = join(dir, 'TODO.md')
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, defaultBot: 'Alice', language: 'en' } })
+  const chats = [{ id: 'ticket1', title: 'Todo follow-up: Review ticket' }, { id: 'home001', title: 'Home', home: true }]
+  const opened: string[] = []
+  const sent: string[] = []
+  const ctrl = createTodoController(host, async (args) => {
+    if (args[2] === 'open') opened.push(args[3])
+    if (args[1] === 'send') sent.push(args[args.indexOf('--chat') + 1])
+    const result = args[1] === 'list' ? { bots: [{ name: 'Alice' }] } : { chats }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  })
+  try {
+    writeFileSync(file, [
+      '## 🔴 Urgent',
+      '- [ ] **Review ticket** → [Ticket](https://example.com/1)',
+      '- [ ] **Review ticket** → [Ticket](https://example.com/2)'
+    ].join('\n'))
+    const [first, second] = (await ctrl.handleLoad()).items
+    assert.notEqual(first.id, second.id)
+    const found = await ctrl.openChat({ itemId: first.id, expectedFilePath: file })
+    assert.equal(found.board?.itemChats?.[first.id]?.Alice, 'ticket1')
+    assert.equal(found.board?.itemChats?.[second.id], undefined)
+    const next = await ctrl.openChat({ itemId: second.id, expectedFilePath: file })
+    assert.ok(next.isHome, next.message)
+    assert.deepEqual(opened, ['ticket1', 'home001'])
+    assert.equal((await ctrl.handleLoad()).itemChats?.[second.id], undefined)
+    const res = await ctrl.notifyAgent({
+      targetBot: 'Alice', itemId: second.id, expectedFilePath: file, expectedItemRev: second.rev,
+      instruction: 'Review', chatMode: 'reuse'
+    })
+    assert.ok(res.ok, res.message)
+    assert.deepEqual(sent, ['new'])
+    chats.push({ id: 'other01', title: 'Review ticket' }, { id: 'other02', title: 'Review ticket' })
+    assert.ok((await ctrl.openChat({ itemId: second.id })).isHome)
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('chat recovery prefers URL, deduplicates per bot, and refuses ambiguous title or URL matches', async () => {
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {} }))
+  const file = 'TODO.md'
+  const [item] = parseTodoMarkdown('## 🔴 Urgent\n- [ ] **Review ticket** → [Ticket](https://example.com/1)').items
+  const title = item.title
+  const primaryUrl = item.links[0].url
+  await store.setItemChat(file, 'old', 'Alice', 'ticket1', { title: 'Earlier title', primaryUrl })
+  await store.setItemChat(file, 'other', 'Alice', 'ticket2', { title, primaryUrl: 'https://example.com/2' })
+  await store.setItemChat(file, 'third', 'Alice', 'ticket3', { title })
+  await store.setItemChat(file, 'fourth', 'Bob', 'ticket2', { title })
+  await store.setItemChat(file, 'duplicate', 'Bob', 'ticket2', { title })
+  assert.deepEqual(await store.getVisibleItemChats(file, [item]), { [item.id]: { Alice: 'ticket1', Bob: 'ticket2' } })
+  const noLink = { ...item, links: [] }
+  assert.equal(await store.getItemChat(file, item.id, 'Alice', noLink), '')
+  assert.equal(await store.getItemChat(file, item.id, 'Bob', noLink), 'ticket2')
+  await store.setItemChat(file, 'same-url', 'Alice', 'ticket4', { primaryUrl })
+  assert.equal(await store.getItemChat(file, item.id, 'Alice', item), '')
+  await store.setItemChat(file, item.id, 'Alice', 'exact01')
+  assert.equal(await store.getItemChat(file, item.id, 'Alice', item), 'exact01')
 })
 
 test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via title/url fallback, discovers by bot chats title, and falls back to Home chat', async () => {
