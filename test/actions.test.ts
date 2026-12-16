@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { TodoBoard, TodoItem } from '../src/protocol'
-import { createPanelActions } from '../src/web/actions'
+import { buildCard, type CardHandlers } from '../src/web/card'
+import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
 import { createInitialState } from '../src/web/state'
 
 function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
@@ -438,5 +439,139 @@ test('section collapse: defaults doing/todo collapsed, persists explicit boolean
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
     else (globalThis as Record<string, unknown>).orca = prevOrca
+  }
+})
+
+// Node 测试只模拟控件事件与焦点，渲染仍走实际的卡片构造和面板 actions。
+class TestControl extends EventTarget {
+  className = ''
+  value = ''
+  children: TestControl[] = []
+  setAttribute(name: string, value: string) {
+    if (name === 'value') this.value = value
+  }
+  append(...nodes: TestControl[]) { this.children.push(...nodes) }
+  replaceChildren(...nodes: TestControl[]) { this.children = nodes }
+  contains(node: TestControl) { return this.children.includes(node) }
+  cloneNode() { return new TestControl() }
+  closest(selector: string) { return selector === '.inline-note-wrap' && this.className === 'inline-note-input' }
+}
+
+function panelFixture(request: (method: string, input: Record<string, unknown>) => Promise<unknown>) {
+  const globals = globalThis as Record<string, unknown>
+  const previous = { orca: globals.orca, document: globals.document, Node: globals.Node, HTMLElement: globals.HTMLElement }
+  const controls: TestControl[] = []
+  const doc = {
+    activeElement: null as TestControl | null,
+    createElement: () => {
+      const node = new TestControl()
+      controls.push(node)
+      return node
+    },
+    createElementNS: () => new TestControl(),
+    createTextNode: () => new TestControl()
+  }
+  Object.assign(globals, { orca: { locale: 'en', plugin: { request } }, document: doc, Node: TestControl, HTMLElement: TestControl })
+  const state = createInitialState()
+  const noop = () => undefined
+  const ui: RenderCallbacks = {
+    renderTopbar: noop, updateTopbar: noop, invalidateTopbarLocale: noop, syncQuickCapture: noop,
+    renderBoard: noop, updateDispatchDrawer: noop, updateActiveAndDock: noop, renderToast: noop,
+    getVisibleItems: () => [], hasMoreVisibleItems: () => false, getTriageItems: () => [], focusDraftTitle: noop
+  }
+  const actions = createPanelActions(state, ui)
+  actions.handleBoardBroadcast(makeBoard())
+  return {
+    actions, state, ui, doc, controls,
+    restore() {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete globals[key]
+        else globals[key] = value
+      }
+    }
+  }
+}
+
+test('inline note: save retains focus, ignores repeated commits, and consumes deferred renders before DOM changes', async () => {
+  const requests: Record<string, unknown>[] = []
+  let respond!: (board: TodoBoard) => void
+  const { state, actions, ui, doc, controls, restore } = panelFixture(async (_, input) => {
+    requests.push(input)
+    return new Promise<TodoBoard>((resolve) => { respond = resolve })
+  })
+  try {
+    const { filePath, items: [item] } = state.board!
+    state.expandedId = item.id
+    let pending!: Promise<void>
+    buildCard(item, filePath, state, [], actions.t(), {
+      onSaveInlineNote: (it, note, path) => { pending = actions.saveInlineNote(it, note, path) },
+      onInlineNoteBlur: actions.flushDeferredBoardRender
+    } as CardHandlers)
+    const input = controls.find((el) => el.className === 'inline-note-input')!
+    const save = controls.find((el) => el.className.includes('inline-note-save'))!
+    const wrap = controls.find((el) => el.className === 'inline-note-wrap')!
+    let renders = 0
+    ui.renderBoard = () => {
+      renders++
+      doc.activeElement = null
+      wrap.dispatchEvent(new Event('focusout'))
+    }
+    doc.activeElement = input
+    input.value = 'First\nSecond'
+    input.dispatchEvent(new Event('input'))
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2 }))
+    wrap.dispatchEvent(Object.assign(new Event('focusout'), { relatedTarget: save }))
+    await Promise.resolve()
+    assert.equal(renders, 0)
+    assert.equal(save.dispatchEvent(new Event('mousedown', { cancelable: true })), false)
+    save.dispatchEvent(new Event('click'))
+    input.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Enter' }))
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].note, input.value)
+    const updated = makeBoard({ snapshotVersion: 3, items: [{ ...item, rev: 'saved', note: input.value }] })
+    actions.handleBoardBroadcast(updated)
+    assert.equal(renders, 0)
+    respond(updated)
+    await pending
+    await Promise.resolve()
+    assert.equal(renders, 1)
+    assert.equal(state.busy, false)
+
+    doc.activeElement = input
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 4 }))
+    doc.activeElement = null
+    wrap.dispatchEvent(new Event('focusout'))
+    assert.equal(renders, 1)
+    await Promise.resolve()
+    assert.equal(renders, 2)
+  } finally {
+    restore()
+  }
+})
+
+test('inline note conflict keeps the multiline draft and original rev only in the submitting ledger', async () => {
+  const original = makeBoard()
+  const [item] = original.items
+  const latest = { ...item, rev: 'external', note: 'External note' }
+  const conflict = makeBoard({ snapshotVersion: 2, conflict: 'Updated externally', items: [latest] })
+  const { state, actions, restore } = panelFixture(async () => conflict)
+  try {
+    const draft = 'Line one\n\n  Line two'
+    await actions.saveInlineNote(item, draft, original.filePath)
+    assert.equal(state.draft.note, draft)
+    assert.equal(state.editingRev, item.rev)
+    assert.equal(state.draftFilePath, original.filePath)
+    assert.equal(state.editConflict, conflict.conflict)
+    assert.equal(state.board?.items[0].note, latest.note)
+    assert.equal(state.busy, false)
+    actions.cancelEditor()
+    const pending = actions.saveInlineNote(item, draft, original.filePath)
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, filePath: 'B.md' }))
+    await pending
+    assert.equal(state.board?.filePath, 'B.md')
+    assert.equal(state.editingId, null)
+    assert.equal(state.editConflict, null)
+  } finally {
+    restore()
   }
 })
