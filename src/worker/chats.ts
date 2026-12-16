@@ -1,12 +1,20 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { TodoItem } from '../protocol'
+import type { DispatchIntent, TodoBoard, TodoItem } from '../protocol'
 import { hashText } from './disk'
 
 const MAX_TRACKED_ITEMS = 120
 
-export interface SavedChatEntry {
-  chatId: string
+export type SavedChatEntry = {
+  // 最后一个会话关闭后仍保留任务编号和派发历史。
+  chatId?: string
   updatedAt: number
+  chatIds?: string[]
+  itemNumbers?: number[]
+  lastDispatchedAt?: number
+  lastIntent?: DispatchIntent
+  /** 裁剪快照无法确认旧键是否已失效，保留实际迁移来源供下次核实。 */
+  migratedFrom?: string
+  migratedFromUpdatedAt?: number
   title?: string
   primaryUrl?: string
 }
@@ -16,7 +24,7 @@ export interface ItemChatMeta {
   primaryUrl?: string
 }
 
-export interface LedgerChatBindings {
+export type LedgerChatBindings = {
   items: Record<string, Record<string, SavedChatEntry>>
   batchSync: Record<string, SavedChatEntry>
 }
@@ -28,13 +36,22 @@ function chatStorageKey(ledgerPath: string): string {
 function isSavedChatEntry(v: unknown): v is SavedChatEntry {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false
   const rec = v as Record<string, unknown>
-  return typeof rec.chatId === 'string' && rec.chatId.trim().length > 0 && typeof rec.updatedAt === 'number'
+  if (typeof rec.updatedAt !== 'number') return false
+  if (rec.chatId === undefined) return Array.isArray(rec.itemNumbers) || typeof rec.lastDispatchedAt === 'number'
+  return typeof rec.chatId === 'string' && rec.chatId.trim().length > 0
 }
 
 function normalizeEntry(entry: SavedChatEntry): SavedChatEntry {
-  const out: SavedChatEntry = { chatId: entry.chatId.trim(), updatedAt: entry.updatedAt }
+  const out: SavedChatEntry = { updatedAt: entry.updatedAt }
+  if (entry.chatId) out.chatId = entry.chatId.trim()
   if (typeof entry.title === 'string' && entry.title.trim()) out.title = entry.title.trim()
   if (typeof entry.primaryUrl === 'string' && entry.primaryUrl.trim()) out.primaryUrl = entry.primaryUrl.trim()
+  if (Array.isArray(entry.chatIds)) out.chatIds = entry.chatIds.filter((id) => typeof id === 'string' && !!id)
+  if (Array.isArray(entry.itemNumbers)) out.itemNumbers = entry.itemNumbers.filter((n) => Number.isSafeInteger(n) && n > 0)
+  if (typeof entry.migratedFrom === 'string') out.migratedFrom = entry.migratedFrom
+  if (typeof entry.migratedFromUpdatedAt === 'number') out.migratedFromUpdatedAt = entry.migratedFromUpdatedAt
+  if (typeof entry.lastDispatchedAt === 'number') out.lastDispatchedAt = entry.lastDispatchedAt
+  if (entry.lastIntent && ['check', 'delegate', 'draft', 'custom'].includes(entry.lastIntent)) out.lastIntent = entry.lastIntent
   return out
 }
 
@@ -68,43 +85,54 @@ function normalizeBindings(raw: unknown): LedgerChatBindings {
   return out
 }
 
-function resolveEntriesForItem(data: LedgerChatBindings, item: TodoItem): Record<string, SavedChatEntry> | undefined {
-  const exact = data.items[item.id]
-  if (exact && Object.keys(exact).length > 0) return exact
-
-  // 当 secretary 增量更新条目时间戳或详情导致 item.id 变化时，按主链接或精确标题兜底找回关联会话
-  const primaryUrl = (item.links[0]?.url || '').trim()
-  const title = item.title.trim()
-  if (!primaryUrl && !title) return undefined
-
-  const matched: Record<string, SavedChatEntry> = {}
-  for (const botMap of Object.values(data.items)) {
-    for (const [bot, entry] of Object.entries(botMap)) {
-      const urlHit = Boolean(primaryUrl && entry.primaryUrl && entry.primaryUrl === primaryUrl)
-      const titleHit = Boolean(title && entry.title && entry.title === title)
-      if (!urlHit && !titleHit) continue
-      const prev = matched[bot]
-      if (!prev || entry.updatedAt > prev.updatedAt) {
-        matched[bot] = entry
-      }
-    }
+// 只允许指向具体消息、讨论或代码事项的永久链接，拒绝共享页面与整段私聊。
+export function isItemAnchor(value: string): boolean {
+  try {
+    const { protocol, pathname, searchParams } = new URL(value)
+    if (!['https:', 'http:'].includes(protocol) || /\/(?:wiki|docs?|docx|base|sheets?)(?:\/|$)/i.test(pathname)) return false
+    if (searchParams.has('openChatId')) return !!searchParams.get('openChatId') && !!searchParams.get('position')
+    return !!(searchParams.get('messageId') || searchParams.get('threadId')) ||
+      /\/(?:messages?|threads?)\/[^/]+\/?$/i.test(pathname) ||
+      /\/(?:pulls?|pull_requests|merge_requests|mr|pr|issues?)\/(?:[A-Za-z0-9]+-)?\d+\/?$/i.test(pathname)
+  } catch {
+    return false
   }
-  return Object.keys(matched).length > 0 ? matched : undefined
 }
 
-function cloneBindings(b: LedgerChatBindings): LedgerChatBindings {
-  const items: Record<string, Record<string, SavedChatEntry>> = {}
-  for (const [itemId, botMap] of Object.entries(b.items)) {
-    items[itemId] = {}
-    for (const [bot, entry] of Object.entries(botMap)) {
-      items[itemId][bot] = { ...entry }
+export function uniqueAnchors(items: TodoItem[]): Set<string> {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const item of items) {
+    for (const { url } of item.links) {
+      if (seen.has(url)) duplicates.add(url)
+      else if (isItemAnchor(url)) seen.add(url)
     }
   }
-  const batchSync: Record<string, SavedChatEntry> = {}
-  for (const [bot, entry] of Object.entries(b.batchSync)) {
-    batchSync[bot] = { ...entry }
+  for (const url of duplicates) seen.delete(url)
+  return seen
+}
+
+// 记录唯一命中的旧键。同一 Bot 有多个候选时，即使会话相同也不能确定来源。
+function legacyAliases(data: LedgerChatBindings, item: TodoItem, anchors: Set<string>, liveIds: Set<string>) {
+  const urls = new Set(item.links.map((link) => link.url).filter((url) => anchors.has(url)))
+  const aliases = new Map<string, string | null>()
+  if (!urls.size) return aliases
+  for (const [id, botMap] of Object.entries(data.items)) {
+    if (id === item.id || liveIds.has(id)) continue
+    for (const [bot, entry] of Object.entries(botMap)) {
+      if (!entry.primaryUrl || !urls.has(entry.primaryUrl)) continue
+      aliases.set(bot, aliases.has(bot) ? null : id)
+    }
   }
-  return { items, batchSync }
+  return aliases
+}
+
+function resolveEntriesForItem(data: LedgerChatBindings, item: TodoItem, anchors: Set<string>, liveIds: Set<string>) {
+  const matched: Record<string, SavedChatEntry & { sourceItemId?: string }> = { ...data.items[item.id] }
+  for (const [bot, id] of legacyAliases(data, item, anchors, liveIds)) {
+    if (id) matched[bot] ??= { ...data.items[id][bot], sourceItemId: id }
+  }
+  return matched
 }
 
 function pruneBindings(b: LedgerChatBindings): LedgerChatBindings {
@@ -133,191 +161,159 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     else cache.clear()
   }
 
-  async function read(ledgerPath: string, options: { useCache?: boolean } = {}): Promise<LedgerChatBindings> {
+  const writes = new Map<string, Promise<void>>()
+
+  async function read(ledgerPath: string, useCache = false): Promise<LedgerChatBindings> {
     const key = chatStorageKey(ledgerPath)
-    if (options.useCache && cache.has(key)) {
-      return cloneBindings(cache.get(key)!)
-    }
-    try {
-      const raw = await orca.storage.get(key)
-      const norm = normalizeBindings(raw)
-      cache.set(key, cloneBindings(norm))
-      return norm
-    } catch {
-      return cache.has(key) ? cloneBindings(cache.get(key)!) : { items: {}, batchSync: {} }
-    }
+    await writes.get(key)
+    if (useCache && cache.has(key)) return cache.get(key)!
+    const data = normalizeBindings(await orca.storage.get(key))
+    if (!writes.has(key)) cache.set(key, data)
+    return data
   }
 
-  async function write(ledgerPath: string, next: LedgerChatBindings): Promise<void> {
+  // 仅读改写持有同一台账的队列。读失败不得用空数据覆盖持久化记录。
+  async function update(ledgerPath: string, mutate: (data: LedgerChatBindings) => boolean): Promise<void> {
     const key = chatStorageKey(ledgerPath)
-    const pruned = pruneBindings(next)
+    const op = (writes.get(key) ?? Promise.resolve()).then(async () => {
+      const data = normalizeBindings(await orca.storage.get(key))
+      if (!mutate(data)) return
+      const next = pruneBindings(data)
+      await orca.storage.set(key, next)
+      cache.set(key, next)
+    })
+    const tail = op.catch(() => undefined)
+    writes.set(key, tail)
     try {
-      await orca.storage.set(key, pruned)
-      cache.set(key, cloneBindings(pruned))
-    } catch {
-      // 会话映射持久化失败绝不阻塞已成功的派发，保持内存缓存可用
-      cache.set(key, cloneBindings(pruned))
+      await op
+    } finally {
+      if (writes.get(key) === tail) writes.delete(key)
     }
   }
 
-  async function getItemChat(ledgerPath: string, itemId: string, bot: string, item?: TodoItem): Promise<string> {
-    const data = await read(ledgerPath)
-    const exact = data.items[itemId]?.[bot]?.chatId
-    if (exact) return exact
-    if (item) {
-      return resolveEntriesForItem(data, item)?.[bot]?.chatId ?? ''
-    }
-    return ''
-  }
-
-  async function findBestItemChat(
-    ledgerPath: string,
-    item: TodoItem,
-    preferredBot?: string
-  ): Promise<{ bot: string; chatId: string } | null> {
-    const data = await read(ledgerPath)
-    const entries = resolveEntriesForItem(data, item)
-    if (!entries) return null
-    if (preferredBot && entries[preferredBot]?.chatId) {
-      return { bot: preferredBot, chatId: entries[preferredBot].chatId }
-    }
-    let best: { bot: string; entry: SavedChatEntry } | null = null
-    for (const [bot, entry] of Object.entries(entries)) {
-      if (!best || entry.updatedAt > best.entry.updatedAt) {
-        best = { bot, entry }
-      }
-    }
-    return best ? { bot: best.bot, chatId: best.entry.chatId } : null
+  async function getItemEntries(ledgerPath: string, item: TodoItem, anchors: Set<string>, liveIds: Set<string>) {
+    return resolveEntriesForItem(await read(ledgerPath), item, anchors, liveIds)
   }
 
   async function setItemChat(
     ledgerPath: string,
-    itemId: string,
+    item: TodoItem,
     bot: string,
     chatId: string,
-    meta?: ItemChatMeta
+    options: { anchors: Set<string>; intent?: DispatchIntent; itemNumber?: number; liveIds?: Set<string>; deferPrune?: boolean }
   ): Promise<void> {
-    const clean = chatId.trim()
-    if (!itemId || !bot || !clean) return
-    const data = await read(ledgerPath)
-    if (!data.items[itemId]) data.items[itemId] = {}
-    const prev = data.items[itemId][bot]
-    const nextEntry: SavedChatEntry = {
-      chatId: clean,
-      updatedAt: Date.now(),
-      ...(meta?.title?.trim() || prev?.title ? { title: (meta?.title?.trim() || prev?.title)! } : {}),
-      ...(meta?.primaryUrl?.trim() || prev?.primaryUrl ? { primaryUrl: (meta?.primaryUrl?.trim() || prev?.primaryUrl)! } : {})
-    }
-    data.items[itemId][bot] = nextEntry
-    await write(ledgerPath, data)
+    const { anchors, intent, itemNumber, liveIds = new Set<string>() } = options
+    const deferPrune = options.deferPrune || !liveIds.has(item.id)
+    await update(ledgerPath, (data) => {
+      const exact = data.items[item.id]?.[bot]
+      const candidate = legacyAliases(data, item, anchors, liveIds).get(bot)
+      // 延迟清理只认实际迁移过的版本，旧键有新派发时保留。
+      const aliasId = candidate && (!exact || (exact.migratedFrom === candidate &&
+        exact.migratedFromUpdatedAt === data.items[candidate][bot].updatedAt)) ? candidate : undefined
+      const prev = exact ?? (aliasId ? data.items[aliasId][bot] : undefined)
+      const chatIds = new Set(prev?.chatIds)
+      if (prev?.chatId) chatIds.add(prev.chatId)
+      chatIds.delete(chatId)
+      chatIds.add(chatId)
+      const itemNumbers = new Set(prev?.itemNumbers)
+      if (itemNumber) itemNumbers.add(itemNumber)
+      const primaryUrl = item.links.find((l) => anchors.has(l.url))?.url
+      const now = Date.now()
+      data.items[item.id] ??= {}
+      data.items[item.id][bot] = {
+        chatId, updatedAt: now, title: item.title,
+        ...(primaryUrl ? { primaryUrl } : {}),
+        ...(aliasId && deferPrune ? {
+          migratedFrom: aliasId, migratedFromUpdatedAt: data.items[aliasId][bot].updatedAt
+        } : {}),
+        chatIds: [...chatIds], itemNumbers: [...itemNumbers],
+        lastDispatchedAt: now, ...(intent ? { lastIntent: intent } : {})
+      }
+      if (aliasId && !deferPrune) {
+        delete data.items[aliasId][bot]
+        if (!Object.keys(data.items[aliasId]).length) delete data.items[aliasId]
+      }
+      return true
+    })
   }
 
-  async function migrateItemChats(
-    ledgerPath: string,
-    oldId: string,
-    newId: string,
-    meta?: ItemChatMeta
-  ): Promise<void> {
-    if (!oldId || !newId || oldId === newId) return
-    const data = await read(ledgerPath)
-    const prevMap = data.items[oldId]
-    if (!prevMap) return
-    const merged: Record<string, SavedChatEntry> = { ...(data.items[newId] ?? {}) }
-    for (const [bot, entry] of Object.entries(prevMap)) {
-      const existing = merged[bot]
-      if (!existing || entry.updatedAt >= existing.updatedAt) {
-        merged[bot] = {
-          ...entry,
-          ...(meta?.title?.trim() ? { title: meta.title.trim() } : {}),
-          ...(meta?.primaryUrl?.trim() ? { primaryUrl: meta.primaryUrl.trim() } : {})
-        }
+  async function migrateItemChats(ledgerPath: string, oldId: string, newId: string, meta: ItemChatMeta): Promise<void> {
+    await update(ledgerPath, (data) => {
+      const prevMap = data.items[oldId]
+      if (!prevMap) return false
+      const merged = data.items[newId] ?? {}
+      for (const [bot, entry] of Object.entries(prevMap)) {
+        if (!merged[bot] || entry.updatedAt >= merged[bot].updatedAt) merged[bot] = normalizeEntry({ ...entry, ...meta })
       }
-    }
-    data.items[newId] = merged
-    delete data.items[oldId]
-    await write(ledgerPath, data)
+      data.items[newId] = merged
+      delete data.items[oldId]
+      return true
+    })
   }
 
-  async function clearItemChat(ledgerPath: string, itemId: string, bot: string, chatId?: string): Promise<void> {
-    const data = await read(ledgerPath)
-    let dirty = false
-    if (data.items[itemId]?.[bot]) {
-      delete data.items[itemId][bot]
-      if (Object.keys(data.items[itemId]).length === 0) {
-        delete data.items[itemId]
+  async function clearItemChat(ledgerPath: string, itemId: string, bot: string, chatId: string): Promise<void> {
+    await update(ledgerPath, (data) => {
+      const entry = data.items[itemId]?.[bot]
+      if (!entry || (entry.chatId !== chatId && !entry.chatIds?.includes(chatId))) return false
+      entry.chatIds = (entry.chatIds ?? []).filter((id) => id !== chatId)
+      if (entry.chatId === chatId) {
+        const previous = entry.chatIds.at(-1)
+        if (previous) entry.chatId = previous
+        else delete entry.chatId
       }
-      dirty = true
-    }
-    // 同时清理旧 itemId 下指向同一失效 chatId 的条目，避免标题/链接兜底命中失效会话
-    if (chatId) {
-      for (const [key, botMap] of Object.entries(data.items)) {
-        if (botMap[bot]?.chatId === chatId) {
-          delete botMap[bot]
-          if (Object.keys(botMap).length === 0) delete data.items[key]
-          dirty = true
-        }
-      }
-    }
-    if (dirty) {
-      await write(ledgerPath, data)
-    }
+      return true
+    })
   }
 
   async function getBatchSyncChat(ledgerPath: string, bot: string): Promise<string> {
-    const data = await read(ledgerPath)
-    return data.batchSync[bot]?.chatId ?? ''
+    return (await read(ledgerPath)).batchSync[bot]?.chatId ?? ''
   }
 
   async function setBatchSyncChat(ledgerPath: string, bot: string, chatId: string): Promise<void> {
-    const clean = chatId.trim()
-    if (!bot || !clean) return
-    const data = await read(ledgerPath)
-    data.batchSync[bot] = { chatId: clean, updatedAt: Date.now() }
-    await write(ledgerPath, data)
-  }
-
-  async function clearBatchSyncChat(ledgerPath: string, bot: string): Promise<void> {
-    const data = await read(ledgerPath)
-    if (!data.batchSync[bot]) return
-    delete data.batchSync[bot]
-    await write(ledgerPath, data)
+    await update(ledgerPath, (data) => {
+      data.batchSync[bot] = { chatId, updatedAt: Date.now() }
+      return true
+    })
   }
 
   async function getVisibleItemChats(
     ledgerPath: string,
     items: TodoItem[],
     options: { useCache?: boolean } = {}
-  ): Promise<Record<string, Record<string, string>> | undefined> {
-    const data = await read(ledgerPath, options)
-    const out: Record<string, Record<string, string>> = {}
-    let count = 0
+  ): Promise<Pick<TodoBoard, 'itemChats' | 'lastDispatches'>> {
+    const data = await read(ledgerPath, options.useCache).catch(() => cache.get(chatStorageKey(ledgerPath)))
+    if (!data || !Object.keys(data.items).length) return {}
+    const anchors = uniqueAnchors(items)
+    const liveIds = new Set(items.map((i) => i.id))
+    const itemChats: NonNullable<TodoBoard['itemChats']> = {}
+    const lastDispatches: NonNullable<TodoBoard['lastDispatches']> = {}
     for (const item of items) {
-      const botMap = resolveEntriesForItem(data, item)
-      if (!botMap) continue
-      const flat: Record<string, string> = {}
-      // 按最近更新时间降序写入，前端取首个即最近活跃会话
-      const sorted = Object.entries(botMap).sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-      for (const [bot, entry] of sorted) {
-        flat[bot] = entry.chatId
-      }
-      if (Object.keys(flat).length > 0) {
-        out[item.id] = flat
-        count++
+      const entries = Object.entries(resolveEntriesForItem(data, item, anchors, liveIds))
+      if (!entries.length) continue
+      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      for (const [bot, entry] of entries) {
+        if (!entry.chatId) continue
+        itemChats[item.id] ??= {}
+        itemChats[item.id][bot] = entry.chatId
+        if (entry.lastDispatchedAt && !lastDispatches[item.id]) {
+          lastDispatches[item.id] = { bot, chatId: entry.chatId, at: entry.lastDispatchedAt }
+        }
       }
     }
-    return count > 0 ? out : undefined
+    return {
+      ...(Object.keys(itemChats).length ? { itemChats } : {}),
+      ...(Object.keys(lastDispatches).length ? { lastDispatches } : {})
+    }
   }
 
   return {
     invalidateCache,
-    getItemChat,
-    findBestItemChat,
+    getItemEntries,
     setItemChat,
     migrateItemChats,
     clearItemChat,
     getBatchSyncChat,
     setBatchSyncChat,
-    clearBatchSyncChat,
     getVisibleItemChats
   }
 }

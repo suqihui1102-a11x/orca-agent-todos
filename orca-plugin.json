@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "agent-todos",
   "name": "Agent Todos",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Global sidebar & status-bar task board synced bidirectionally with any Markdown TODO file: edit, prioritize, annotate, and dispatch tasks directly to your Orca bots.",
   "author": {
     "name": "suqihui1102-a11x",
@@ -78,7 +78,7 @@
       {
         "key": "defaultBot",
         "title": "Default Bot",
-        "description": "Default Orca bot name for edit-sync notifications and quick task dispatch (leave blank to auto-detect).",
+        "description": "Default Orca bot name for edit-sync notifications and fallback task dispatch (leave blank to auto-detect).",
         "type": "string",
         "default": ""
       },

@@ -1,4 +1,4 @@
-import type { DispatchChatMode, DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoSection } from '../protocol'
+import type { DispatchChatMode, DispatchIntent, LanguageMode, RelatedItemsResult, TodoBoard, TodoItem, TodoSection } from '../protocol'
 
 export type FilterTab = 'open' | 'urgent' | 'doing' | 'todo' | 'done'
 export type SemanticChip = 'all' | 'promised'
@@ -91,7 +91,13 @@ export interface AppState {
   dispatchChatMode: DispatchChatMode
   dispatchText: string
   dispatchMoveToDoing: boolean
-  dispatchManualEdited: boolean
+  dispatchMoveToDoingTouched: boolean
+  dispatchIntentTouched: boolean
+  dispatchModeTouched: boolean
+  dispatchSavedChatId: string
+  dispatchItemNumber?: number
+  relatedItems: RelatedItemsResult
+  relatedLoading: boolean
   dispatchTargetChangedNotice: boolean
   dispatchGen: number
   dispatching: boolean
@@ -164,7 +170,12 @@ export function createInitialState(): AppState {
     dispatchChatMode: 'new',
     dispatchText: '',
     dispatchMoveToDoing: false,
-    dispatchManualEdited: false,
+    dispatchMoveToDoingTouched: false,
+    dispatchIntentTouched: false,
+    dispatchModeTouched: false,
+    dispatchSavedChatId: '',
+    relatedItems: { items: [], partial: false, error: false },
+    relatedLoading: false,
     dispatchTargetChangedNotice: false,
     dispatchGen: 0,
     dispatching: false,

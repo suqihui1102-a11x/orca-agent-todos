@@ -1,5 +1,5 @@
 import type { Strings } from '../i18n'
-import type { DispatchChatMode, DispatchIntent, TodoItem, TodoLink, TodoSection } from '../protocol'
+import { canContinueItem, type DispatchChatMode, type DispatchIntent, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
 import { botColorClass, el, extractInlineUrls, ICONS, renderRichText, svgIcon } from './dom'
 import { buildEditorForm, type EditorHandlers } from './editor'
 import { resolveItemChatTarget, splitTimestampAndStatus } from './selectors'
@@ -23,7 +23,8 @@ export interface CardHandlers {
   onCancelDelete: () => void
   onDispatchTargetChange: (bot: string) => void
   onDispatchIntentChange: (intent: DispatchIntent) => void
-  onDispatchChatModeChange: (mode: DispatchChatMode) => void
+  onDispatchChatModeChange: (mode: DispatchChatMode, number?: number) => void
+  onRefreshRelated: () => void
   onDispatchCustomInput: (text: string) => void
   onDispatchClose: () => void
   onDispatchSend: (itemId: string) => void
@@ -36,6 +37,20 @@ export function getVisibleAttachmentLinks(item: TodoItem): TodoLink[] {
   const inlineUrls = extractInlineUrls(`${item.title}\n${item.detail}`)
   if (inlineUrls.size === 0) return source
   return source.filter((l) => !inlineUrls.has(l.url))
+}
+
+function buildDispatchPill(item: TodoItem, filePath: string, state: AppState, s: Strings, handlers: CardHandlers) {
+  const sent = state.board?.lastDispatches?.[item.id]
+  if (!sent) return null
+  const { bot, chatId, at } = sent
+  const pill = el('button', {
+    type: 'button', class: 'bot-pill dispatch-pill', title: s.openChatTip(bot, true), disabled: !!state.openingChatItemId
+  }, s.sentAt(bot, new Date(at).toTimeString().slice(0, 5)))
+  pill.addEventListener('click', (e) => {
+    e.stopPropagation()
+    handlers.onOpenChat(item, filePath, { bot, chatId })
+  })
+  return pill
 }
 
 function buildInlineNoteRow(
@@ -96,7 +111,7 @@ function buildInlineNoteRow(
   return wrap
 }
 
-/** 统一意图派发抽屉（默认收件人透明展示 + 1-click 直发建议 Bot + 只读/跟进/起草权限边界） */
+/** 统一意图派发抽屉（选择接收人、关联任务与指令范围） */
 export function buildDispatchDrawer(
   item: TodoItem,
   state: AppState,
@@ -107,7 +122,7 @@ export function buildDispatchDrawer(
   const drawer = el('div', { class: 'drawer' })
   drawer.addEventListener('click', (e) => e.stopPropagation())
 
-  // Row 1: 接收人下拉 + 一键「直发 <suggestedBot>」捷径（选项 3A）
+  // 仅给已验证的建议 Bot 显示徽章或直选按钮。
   const targetRow = el('div', { class: 'dispatch-target-row' })
   targetRow.append(el('span', { class: 'dispatch-label' }, s.sendTargetLabel))
 
@@ -121,8 +136,7 @@ export function buildDispatchDrawer(
       )
     }
     for (const b of verifiedBots) {
-      const label = item.suggestedBot === b ? `${b} ★` : b
-      select.append(el('option', { value: b, selected: state.dispatchTarget === b }, label))
+      select.append(el('option', { value: b, selected: state.dispatchTarget === b }, b))
     }
     select.addEventListener('change', () => {
       if (select.value) handlers.onDispatchTargetChange(select.value)
@@ -138,24 +152,64 @@ export function buildDispatchDrawer(
       )
       quickBtn.addEventListener('click', () => handlers.onDispatchTargetChange(item.suggestedBot))
       targetRow.append(quickBtn)
+    } else if (item.suggestedBot && verifiedBots.includes(item.suggestedBot)) {
+      targetRow.append(el('span', { class: 'bot-pill dispatch-pill' }, s.suggestedBotLabel))
     }
   }
   drawer.append(targetRow)
 
   if (item.suggestedBot && !verifiedBots.includes(item.suggestedBot)) {
-    drawer.append(el('div', { class: 'field-hint', style: 'margin-top:0;' }, `${s.unverifiedBotTag}: ${item.suggestedBot}`))
+    drawer.append(el('div', { class: 'dispatch-warn' }, `${s.unverifiedBotTag}: ${item.suggestedBot}`))
   }
 
-  // Row 2: 显式意图选择（核查进展 / 转交或直接跟进 / 起草回复）
-  const intentRow = el('div', { class: 'preset-row' })
-  const delegateLabel =
-    item.suggestedBot && item.suggestedBot !== state.dispatchTarget
-      ? s.presetDelegate(item.suggestedBot)
-      : s.presetDirectFollowup
+  const related = state.relatedItems
+  const savedChatId = state.dispatchSavedChatId
+  const canReuse = !!savedChatId && related.savedChatActive !== false
+  const modeRow = el('div', { class: 'preset-row' })
+  const modeChip = (mode: DispatchChatMode, label: string, number?: number) => {
+    const selected = state.dispatchChatMode === mode && state.dispatchItemNumber === number
+    const button = el('button', { class: `preset-chip${selected ? ' active' : ''}`, type: 'button' }, label)
+    button.addEventListener('click', () => handlers.onDispatchChatModeChange(mode, number))
+    return button
+  }
+  const openButton = (chatId: string, label: string) => {
+    const btn = el('button', {
+      class: 'preset-chip chat-open-chip', type: 'button', disabled: !!state.openingChatItemId
+    }, label)
+    btn.addEventListener('click', () => handlers.onOpenChat(item, state.dispatchFilePath, { bot: state.dispatchTarget, chatId }))
+    return btn
+  }
+  if (verifiedBots.includes(state.dispatchTarget)) {
+    const refresh = el('button', {
+      class: 'btn-icon', type: 'button', title: s.relatedRefresh, 'aria-label': s.relatedRefresh, disabled: state.relatedLoading
+    }, svgIcon(ICONS.refresh, 12))
+    refresh.addEventListener('click', handlers.onRefreshRelated)
+    targetRow.append(refresh)
+    if (state.relatedLoading || related.error || related.partial) {
+      drawer.append(el('div', { class: 'dispatch-empty-hint' },
+        state.relatedLoading ? s.relatedTitle + '…' : related.error ? s.relatedUnavailable : s.relatedPartial))
+    }
+    if (related.items.length) {
+      const block = el('div', { class: 'related-items' }, el('strong', {}, s.relatedTitle))
+      for (const linked of related.items) {
+        const row = el('div', { class: 'related-row' },
+          el('span', { title: linked.title }, `#${linked.number} · ${linked.title}`),
+          s.itemStatuses[linked.status] || linked.status)
+        if (linked.chatId) row.append(openButton(linked.chatId, s.openItem))
+        if (canContinueItem(linked)) row.append(modeChip('item', s.continueItem(linked.number), linked.number))
+        block.append(row)
+      }
+      drawer.append(block)
+    }
+  }
+  if (canReuse) modeRow.append(modeChip('reuse', s.chatModeReuse), openButton(savedChatId, s.openSavedChatBtn))
+  modeRow.append(modeChip('new', s.chatModeNew))
+  drawer.append(modeRow)
 
+  const intentRow = el('div', { class: 'preset-row' })
   const intents: [DispatchIntent, string][] = [
     ['check', s.presetCheck],
-    ['delegate', delegateLabel],
+    ['delegate', s.presetDirectFollowup],
     ['draft', s.presetDraft]
   ]
   for (const [intent, label] of intents) {
@@ -179,6 +233,7 @@ export function buildDispatchDrawer(
   ta.value = state.dispatchText
   ta.addEventListener('input', () => {
     handlers.onDispatchCustomInput(ta.value)
+    autoDoingChk.checked = state.dispatchMoveToDoing
     // 原位刷新边界徽章与意图高亮，绝不整板重绘打断光标/输入法
     boundaryEl.textContent = s.intentBoundary(state.dispatchIntent)
     boundaryEl.className = `dispatch-boundary intent-${state.dispatchIntent}`
@@ -197,63 +252,20 @@ export function buildDispatchDrawer(
   })
   drawer.append(ta, boundaryEl)
 
-  // 委派联动开关：默认在「转交/跟进」意图下勾选，发送成功后自动移入「进行中」并记时间戳备注
   const autoDoingChk = el('input', { type: 'checkbox', checked: state.dispatchMoveToDoing })
   autoDoingChk.addEventListener('change', () => {
     state.dispatchMoveToDoing = autoDoingChk.checked
+    state.dispatchMoveToDoingTouched = true
   })
-  const autoDoingRow = el(
-    'label',
-    { class: 'check-label dispatch-auto-doing' },
-    autoDoingChk,
-    item.section === 'doing' ? s.dispatchLogNoteOnlyLabel : s.dispatchAutoDoingLabel
-  )
-  drawer.append(autoDoingRow)
-
-  const savedChatId = state.dispatchTarget ? state.board?.itemChats?.[item.id]?.[state.dispatchTarget] || '' : ''
-  const effectiveChatMode: 'new' | 'reuse' = state.dispatchChatMode === 'reuse' && Boolean(savedChatId) ? 'reuse' : 'new'
-  if (savedChatId) {
-    const modeRow = el('div', { class: 'preset-row' })
-    const modes: ['reuse' | 'new', string][] = [
-      ['reuse', s.chatModeReuse],
-      ['new', s.chatModeNew]
-    ]
-    for (const [mode, label] of modes) {
-      const mb = el(
-        'button',
-        { class: `preset-chip${effectiveChatMode === mode ? ' active' : ''}`, type: 'button' },
-        label
-      )
-      mb.addEventListener('click', () => handlers.onDispatchChatModeChange(mode))
-      modeRow.append(mb)
-    }
-    const openingThis = state.openingChatItemId === item.id
-    const openSavedBtn = el(
-      'button',
-      {
-        class: 'preset-chip chat-open-chip',
-        type: 'button',
-        disabled: Boolean(state.openingChatItemId),
-        title: s.openChatTip(state.dispatchTarget, true)
-      },
-      svgIcon(ICONS.chat, 11),
-      openingThis ? s.openingChat : s.openSavedChatBtn
-    )
-    openSavedBtn.addEventListener('click', () =>
-      handlers.onOpenChat(item, state.dispatchFilePath || state.board?.filePath || '', {
-        bot: state.dispatchTarget,
-        chatId: savedChatId
-      })
-    )
-    modeRow.append(openSavedBtn)
-    drawer.append(modeRow)
+  if (item.section !== 'doing') {
+    drawer.append(el('label', { class: 'check-label dispatch-auto-doing' }, autoDoingChk, s.dispatchAutoDoingLabel))
   }
 
   const truncatedMeta = Boolean(state.board?.truncatedMeta)
   const dFooter = el(
     'div',
     { class: 'composer-footer' },
-    el('span', { class: 'dispatch-via' }, state.dispatchTarget ? s.dispatchViaMode(state.dispatchTarget, effectiveChatMode) : ''),
+    el('span', { class: 'dispatch-via' }, state.dispatchTarget ? s.dispatchVia(state.dispatchTarget) : ''),
     el(
       'div',
       { class: 'action-group' },
@@ -268,7 +280,7 @@ export function buildDispatchDrawer(
           {
             class: 'btn btn-primary btn-xs',
             type: 'button',
-            disabled: state.dispatching || !state.dispatchTarget || truncatedMeta
+            disabled: state.dispatching || state.relatedLoading || !state.dispatchTarget || truncatedMeta
           },
           svgIcon(ICONS.send, 11),
           state.dispatching ? s.sending : s.sendBtn(state.dispatchTarget || 'bot')
@@ -357,7 +369,8 @@ export function buildCard(
   body.append(headLine)
 
   // Line 2: 来源 + 建议 Bot + 折叠态备注提示
-  if (item.source || item.suggestedBot || (!isExpanded && item.note)) {
+  const lastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
+  if (item.source || item.suggestedBot || lastDispatch || (!isExpanded && item.note)) {
     const subMeta = el('div', { class: 'meta-row' })
     if (item.source) {
       const cleanSource = item.source.replace(/`([^`]+)`/g, '$1')
@@ -366,6 +379,7 @@ export function buildCard(
     if (item.suggestedBot) {
       subMeta.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
     }
+    if (lastDispatch) subMeta.append(lastDispatch)
     if (!isExpanded && item.note) {
       subMeta.append(el('span', { class: 'note-pill', title: item.note }, svgIcon(ICONS.note, 10), s.hasNoteTag))
     }
@@ -417,7 +431,7 @@ export function buildCard(
     }
 
     const rightSide = el('div', { class: 'row-hover-actions' })
-    if (chatTarget) {
+    if (chatTarget && !lastDispatch) {
       const chatBtn = el(
         'button',
         {
@@ -564,7 +578,7 @@ export function buildCard(
     })
     leftGroup.append(agentBtn)
 
-    if (chatTarget) {
+    if (chatTarget && !lastDispatch) {
       const chatBtn = el(
         'button',
         {
@@ -698,8 +712,6 @@ export function buildTriageView(
   const idx = ((state.triageIndex % openItems.length) + openItems.length) % openItems.length
   const item = openItems[idx]
   const attachments = getVisibleAttachmentLinks(item)
-  const chatTarget = resolveItemChatTarget(item, state.board)
-  const isOpeningChat = state.openingChatItemId === item.id
   const { time, statusTag } = splitTimestampAndStatus(item.timestamp)
 
   const progressBar = el(
@@ -732,6 +744,8 @@ export function buildTriageView(
   if (item.suggestedBot) {
     eyebrow.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
   }
+  const lastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
+  if (lastDispatch) eyebrow.append(lastDispatch)
   card.append(eyebrow)
 
   const titleEl = el('h2', { class: 'triage-title' })

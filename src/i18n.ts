@@ -88,9 +88,7 @@ export interface Strings {
   suggestedBotLabel: string
   presetCheck: string
   presetCheckText: string
-  presetDelegate: (bot: string) => string
   presetDirectFollowup: string
-  presetDelegateText: (bot: string) => string
   presetDirectFollowupText: string
   presetDraft: string
   presetDraftText: string
@@ -98,11 +96,18 @@ export interface Strings {
   targetChangedHint: (bot: string) => string
   dispatchPlaceholder: string
   dispatchVia: (bot: string) => string
-  dispatchViaMode: (bot: string, mode: 'new' | 'reuse') => string
   chatModeReuse: string
   chatModeNew: string
+  relatedTitle: string
+  relatedRefresh: string
+  relatedUnavailable: string
+  relatedPartial: string
+  routeUnavailable: string
+  openItem: string
+  continueItem: (n: number) => string
+  itemStatuses: Record<string, string>
+  sentAt: (bot: string, time: string) => string
   dispatchAutoDoingLabel: string
-  dispatchLogNoteOnlyLabel: string
   collapse: string
   expand: string
   sending: string
@@ -234,13 +239,11 @@ const ZH: Strings = {
   hasNoteTag: '有备注',
   suggestBadge: (bot) => `建议 ${bot}`,
   sendTargetLabel: '接收人',
-  quickPickBot: (bot) => `直发 ${bot}`,
+  quickPickBot: (bot) => `直选 ${bot}`,
   suggestedBotLabel: '建议处理人',
   presetCheck: '核查进展',
   presetCheckText: '请只读核查这条待办的最新进展，告诉我目前是否已解决以及还缺什么。',
-  presetDelegate: (bot) => `转交 ${bot}`,
   presetDirectFollowup: '跟进处理',
-  presetDelegateText: (bot) => `请把这条待办整理好上下文转交给 ${bot} 跟进排查并给出结论。`,
   presetDirectFollowupText: '请直接跟进排查这条待办，完成后给我核心结论和下一步建议。',
   presetDraft: '起草回复',
   presetDraftText: '请结合这条待办和原消息上下文，帮我起草一句简洁回复供我确认，不要直接外发。',
@@ -253,11 +256,18 @@ const ZH: Strings = {
   targetChangedHint: (bot) => `已切换接收人为 ${bot}，保留了你的手写指令，发送前请确认。`,
   dispatchPlaceholder: '写给 Agent 的指令…',
   dispatchVia: (bot) => `直达 bot:${bot}`,
-  dispatchViaMode: (bot, mode) => (mode === 'reuse' ? `续用上次会话 · bot:${bot}` : `新开独立会话 · bot:${bot}`),
   chatModeReuse: '续用上次会话',
-  chatModeNew: '新开独立会话',
-  dispatchAutoDoingLabel: '发送后移入「进行中」并记备注',
-  dispatchLogNoteOnlyLabel: '发送后在备注记录本次委派',
+  chatModeNew: '派发新子项',
+  relatedTitle: '关联任务',
+  relatedRefresh: '刷新关联任务',
+  relatedUnavailable: '关联状态未知',
+  relatedPartial: '结果不完整，其他关联状态未知',
+  routeUnavailable: '会话或任务不可用，请刷新或派发新子项。',
+  openItem: '打开',
+  continueItem: (n) => `继续 #${n}`,
+  itemStatuses: { working: '进行中', 'in-progress': '进行中', 'needs-you': '待验收', waiting: '等待中', planned: '计划中', done: '已完成', canceled: '已取消', closed: '已关闭' },
+  sentAt: (bot, time) => `已交 ${bot} · ${time}`,
+  dispatchAutoDoingLabel: '发送后移入「进行中」',
   collapse: '收起',
   expand: '展开',
   sending: '发送中…',
@@ -403,13 +413,11 @@ const EN: Strings = {
   hasNoteTag: 'Note',
   suggestBadge: (bot) => `Suggest ${bot}`,
   sendTargetLabel: 'Recipient',
-  quickPickBot: (bot) => `Direct to ${bot}`,
+  quickPickBot: (bot) => `Pick ${bot}`,
   suggestedBotLabel: 'Suggested',
   presetCheck: 'Check status',
   presetCheckText: 'Please check the latest status of this item (read-only) and summarize what is still pending.',
-  presetDelegate: (bot) => `Handoff to ${bot}`,
-  presetDirectFollowup: 'Investigate',
-  presetDelegateText: (bot) => `Please gather context for this item and hand it off to ${bot} for investigation.`,
+  presetDirectFollowup: 'Follow up',
   presetDirectFollowupText: 'Please investigate and follow up on this task directly, then share key findings and next steps.',
   presetDraft: 'Draft reply',
   presetDraftText: 'Based on this item and its source context, draft a concise reply for me to review (do not send externally).',
@@ -422,11 +430,18 @@ const EN: Strings = {
   targetChangedHint: (bot) => `Switched recipient to ${bot}. Your custom instruction was preserved—please review before sending.`,
   dispatchPlaceholder: 'Write an instruction for the agent…',
   dispatchVia: (bot) => `Direct to bot:${bot}`,
-  dispatchViaMode: (bot, mode) => (mode === 'reuse' ? `Continue chat · bot:${bot}` : `New chat · bot:${bot}`),
   chatModeReuse: 'Continue last chat',
-  chatModeNew: 'New chat',
-  dispatchAutoDoingLabel: 'Move to In Progress & log note after sending',
-  dispatchLogNoteOnlyLabel: 'Log dispatch timestamp in note after sending',
+  chatModeNew: 'New sub-task',
+  relatedTitle: 'Related Items',
+  relatedRefresh: 'Refresh related items',
+  relatedUnavailable: 'Status unavailable',
+  relatedPartial: 'Partial list. Other statuses unavailable.',
+  routeUnavailable: 'Item or chat unavailable. Refresh or start a new sub-task.',
+  openItem: 'Open',
+  continueItem: (n) => `Continue #${n}`,
+  itemStatuses: { working: 'In progress', 'in-progress': 'In progress', 'needs-you': 'Needs review', waiting: 'Waiting', planned: 'Planned', done: 'Done', canceled: 'Canceled', closed: 'Closed' },
+  sentAt: (bot, time) => `Sent to ${bot} · ${time}`,
+  dispatchAutoDoingLabel: 'Move to In Progress after sending',
   collapse: 'Close',
   expand: 'Expand',
   sending: 'Sending…',

@@ -21,7 +21,7 @@ function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
         title: 'Task 1',
         source: '#ops',
         detail: 'Detail 1',
-        suggestedBot: 'xiaoer',
+        suggestedBot: 'dev-bot',
         links: [],
         attachmentLinks: [],
         note: 'Original note'
@@ -30,7 +30,7 @@ function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
     totalItems: 1,
     truncated: false,
     pendingChanges: [],
-    availableBots: ['secretary', 'xiaoer'],
+    availableBots: ['secretary', 'dev-bot'],
     effectiveDefaultBot: 'secretary',
     config: {
       todoFilePath: '~/orca/TODO.md',
@@ -54,6 +54,7 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     plugin: {
       request: async (method: string, input?: unknown) => {
         requests.push({ method, input })
+        if (method === 'todos.listRelatedItems') return { items: [], partial: false, error: false }
         if (method === 'todos.notifyAgent' && deferredResolve === null) {
           return new Promise((resolve) => {
             deferredResolve = resolve
@@ -175,17 +176,17 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     assert.equal(state.dispatchMoveToDoing, false)
     actions.setDispatchIntent('delegate')
     assert.equal(state.dispatchMoveToDoing, true)
-    actions.setDispatchTarget('xiaoer')
+    actions.setDispatchTarget('dev-bot')
     assert.equal(renderBoardCount, rendersBeforeSwitch)
     assert.equal(updateDrawerCount, drawersBeforeSwitch + 3)
 
-    // 5. 发送中途关闭抽屉后，在途请求结束必须正常释放 state.dispatching 锁，且携带 moveToDoing/appendDelegationNote
+    // 5. 发送中途关闭抽屉后，在途请求结束必须正常释放 state.dispatching 锁，只携带 moveToDoing
     const sendPromise = actions.sendDispatch(state.board!.items[0].id)
     assert.equal(state.dispatching, true)
     const lastNotifyReq = requests[requests.length - 1]
     assert.equal(lastNotifyReq.method, 'todos.notifyAgent')
-    assert.equal((lastNotifyReq.input as { moveToDoing?: boolean; appendDelegationNote?: boolean }).moveToDoing, true)
-    assert.equal((lastNotifyReq.input as { moveToDoing?: boolean; appendDelegationNote?: boolean }).appendDelegationNote, true)
+    assert.equal((lastNotifyReq.input as { moveToDoing?: boolean }).moveToDoing, true)
+    assert.ok(!('appendDelegationNote' in (lastNotifyReq.input as object)))
     actions.closeDispatch()
     deferredResolve!({ ok: true, targetBot: 'secretary', message: 'sent' })
     await sendPromise
@@ -203,15 +204,15 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
       makeBoard({
         snapshotVersion: 20,
         filePath: '/tmp/ledger-A.md',
-        availableBots: ['secretary', 'xiaoer'],
+        availableBots: ['secretary', 'dev-bot'],
         effectiveDefaultBot: 'secretary',
-        itemChats: { item_1: { xiaoer: linkedChatId } }
+        itemChats: { item_1: { 'dev-bot': linkedChatId } }
       })
     )
     actions.startDispatch(state.board!.items[0])
-    assert.equal(state.dispatchTarget, 'secretary')
-    assert.equal(state.dispatchChatMode, 'new')
-    actions.setDispatchTarget('xiaoer')
+    assert.equal(state.dispatchTarget, 'dev-bot')
+    assert.equal(state.dispatchIntent, 'check')
+    await Promise.resolve()
     assert.equal(state.dispatchChatMode, 'reuse')
     const rendersBeforeChatSwitch = renderBoardCount
     actions.setDispatchChatMode('new')
@@ -222,7 +223,7 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     const reuseReq = requests[requests.length - 1].input as { chatMode?: string; chatId?: string }
     assert.equal(reuseReq.chatMode, 'reuse')
     assert.equal(reuseReq.chatId, linkedChatId)
-    deferredResolve!({ ok: true, targetBot: 'xiaoer', message: 'sent', chatId: linkedChatId })
+    deferredResolve!({ ok: true, targetBot: 'dev-bot', message: 'sent', chatId: linkedChatId })
     await pReuse
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
@@ -282,7 +283,7 @@ test('section collapse: defaults doing/todo collapsed, persists explicit boolean
       title: 'Doing task',
       source: '',
       detail: '',
-      suggestedBot: 'xiaoer',
+      suggestedBot: 'dev-bot',
       links: [],
       attachmentLinks: [],
       note: ''
@@ -399,7 +400,7 @@ test('section collapse: defaults doing/todo collapsed, persists explicit boolean
         }
       }
     }
-    const doingWithNote: TodoItem = { ...doingItem, note: '17:48 已派 xiaoer 跟进' }
+    const doingWithNote: TodoItem = { ...doingItem, note: '17:48 已派 dev-bot 跟进' }
     actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 35, items: [doingWithNote] }))
     const pOpen1 = actions.openItemChat(doingWithNote, state.board!.filePath)
     assert.equal(state.openingChatItemId, doingWithNote.id)
@@ -407,25 +408,260 @@ test('section collapse: defaults doing/todo collapsed, persists explicit boolean
     assert.equal(openReqs.length, 1)
     assert.deepEqual(openReqs[0], {
       itemId: doingWithNote.id,
-      bot: 'xiaoer',
+      bot: 'dev-bot',
       expectedFilePath: state.board!.filePath
     })
     releaseOpen({
       ok: true,
-      bot: 'xiaoer',
+      bot: 'dev-bot',
       chatId: 'chat-found-1',
-      message: '已跳转到 xiaoer 对应对话',
+      message: '已跳转到 dev-bot 对应对话',
       board: makeBoard({
         snapshotVersion: 36,
         items: [doingWithNote],
-        itemChats: { [doingWithNote.id]: { xiaoer: 'chat-found-1' } }
+        itemChats: { [doingWithNote.id]: { 'dev-bot': 'chat-found-1' } }
       })
     })
     await pOpen1
     assert.equal(state.openingChatItemId, null)
-    assert.equal(state.board?.itemChats?.[doingWithNote.id]?.xiaoer, 'chat-found-1')
+    assert.equal(state.board?.itemChats?.[doingWithNote.id]?.['dev-bot'], 'chat-found-1')
   } finally {
     if (prevOrca === undefined) delete (globalThis as Record<string, unknown>).orca
     else (globalThis as Record<string, unknown>).orca = prevOrca
+  }
+})
+
+function dispatchActions(state: ReturnType<typeof createInitialState>) {
+  const noop = () => undefined
+  return createPanelActions(state, {
+    renderBoard: noop, renderToast: noop, renderTopbar: noop, updateTopbar: noop, updateDispatchDrawer: noop,
+    syncQuickCapture: noop, invalidateTopbarLocale: noop, updateActiveAndDock: noop, focusDraftTitle: noop,
+    getVisibleItems: () => [], getTriageItems: () => [], hasMoreVisibleItems: () => false
+  })
+}
+
+test('v0.6: async discovery, explicit intent, stale related results, Home and sub-task routing', async () => {
+  const globals = globalThis as Record<string, unknown>
+  const prev = globals.orca
+  const state = createInitialState()
+  const queries: { input: unknown; resolve: (value: unknown) => void }[] = []
+  const sends: unknown[] = []
+  globals.orca = {
+    locale: 'en',
+    plugin: {
+      request(method: string, input: unknown) {
+        if (method === 'todos.listRelatedItems') {
+          return new Promise((resolve) => queries.push({ input, resolve }))
+        }
+        assert.equal(method, 'todos.notifyAgent')
+        sends.push(input)
+        return Promise.resolve({ ok: true, message: 'sent' })
+      }
+    }
+  }
+  const actions = dispatchActions(state)
+  const linked = { number: 50, status: 'working', chatId: 'chat-dev', chatKind: 'chat' }
+  const home = { number: 36, status: 'needs-you', chatId: 'chat-home', chatKind: 'home' }
+  const empty = { items: [], error: false, partial: false }
+  try {
+    const board = makeBoard({ availableBots: [] })
+    const [item] = board.items
+    actions.handleBoardBroadcast(board)
+    actions.startDispatch(item)
+    assert.equal(queries.length, 0)
+    assert.equal(state.dispatchIntent, 'check')
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2 }))
+    assert.equal(state.dispatchTarget, 'dev-bot')
+    assert.equal(state.dispatchIntent, 'delegate')
+    assert.equal(state.dispatchMoveToDoing, true)
+    assert.deepEqual(queries[0].input, { itemId: item.id, targetBot: 'dev-bot', expectedFilePath: board.filePath })
+    await actions.sendDispatch(item.id)
+    assert.equal(sends.length, 0)
+    actions.setDispatchCustomInput('Only write a summary')
+    assert.equal(state.dispatchIntent, 'custom')
+    assert.equal(state.dispatchMoveToDoing, false)
+    state.dispatchMoveToDoing = state.dispatchMoveToDoingTouched = true
+    actions.setDispatchCustomInput('Only write a summary here')
+    assert.equal(state.dispatchMoveToDoing, true)
+    actions.setDispatchTarget('secretary')
+    queries[1].resolve(empty)
+    queries[0].resolve({ ...empty, items: [linked] })
+    await Promise.resolve()
+    assert.equal(state.dispatchText, 'Only write a summary here')
+    assert.equal(state.dispatchChatMode, 'new')
+    assert.equal(state.dispatchTargetChangedNotice, true)
+    actions.setDispatchIntent('delegate')
+    assert.equal(state.dispatchText, actions.t().presetDirectFollowupText)
+    assert.ok(!state.dispatchText.includes('dev-bot'))
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3 }))
+    assert.equal(queries.length, 2)
+
+    actions.closeDispatch()
+    actions.startDispatch(item)
+    queries[2].resolve({ ...empty, items: [home] })
+    await Promise.resolve()
+    assert.equal(state.dispatchIntent, 'check')
+    assert.equal(state.dispatchChatMode, 'new')
+    const refresh = actions.refreshRelatedItems()
+    queries[3].resolve({ ...empty, items: [home, linked] })
+    await refresh
+    assert.equal(state.dispatchChatMode, 'item')
+    assert.equal(state.dispatchItemNumber, 50)
+    assert.equal(state.dispatchMoveToDoing, false)
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(sends[0], {
+      targetBot: 'dev-bot', itemId: item.id, expectedItemRev: item.rev, expectedFilePath: board.filePath,
+      intent: 'check', instruction: actions.t().presetCheckText, moveToDoing: false,
+      chatMode: 'item', chatId: linked.chatId, itemNumber: 50
+    })
+
+    actions.startDispatch(item)
+    actions.setDispatchChatMode('new')
+    queries[4].resolve({ ...empty, items: [linked] })
+    await Promise.resolve()
+    assert.equal(state.dispatchChatMode, 'new')
+    await actions.sendDispatch(item.id)
+    assert.equal((sends[1] as { chatMode: string }).chatMode, 'new')
+    assert.ok(!('chatId' in (sends[1] as object)))
+    actions.startDispatch(item)
+    queries[5].resolve({ ...empty, partial: true })
+    await Promise.resolve()
+    assert.equal(state.dispatchIntent, 'check')
+    assert.equal(state.relatedItems.partial, true)
+  } finally {
+    if (prev === undefined) delete globals.orca
+    else globals.orca = prev
+  }
+})
+
+function drawerTest(
+  name: string,
+  run: (actions: ReturnType<typeof createPanelActions>, state: ReturnType<typeof createInitialState>, calls: string[]) => Promise<void>
+) {
+  test(name, async () => {
+    const globals = globalThis as Record<string, unknown>
+    const prev = globals.orca
+    const state = createInitialState()
+    const calls: string[] = []
+    globals.orca = {
+      locale: 'en',
+      plugin: {
+        request: async (method: string) => {
+          calls.push(method)
+          if (method === 'todos.load') return makeBoard({ snapshotVersion: 3 })
+          return { items: [], partial: false, error: false }
+        }
+      }
+    }
+    try {
+      await run(dispatchActions(state), state, calls)
+    } finally {
+      if (prev === undefined) delete globals.orca
+      else globals.orca = prev
+    }
+  })
+}
+
+drawerTest('v0.6: same recipient discovery preserves an explicit new sub-task and custom text', async (actions, state, calls) => {
+  const board = makeBoard({
+    effectiveDefaultBot: 'dev-bot',
+    itemChats: { item_1: { 'dev-bot': 'chat-saved' } }
+  })
+  actions.handleBoardBroadcast({ ...board, availableBots: [] })
+  actions.startDispatch(board.items[0])
+  assert.equal(state.dispatchChatMode, 'reuse')
+  actions.setDispatchChatMode('new')
+  actions.setDispatchCustomInput('Start a separate deliverable')
+  actions.handleBoardBroadcast({ ...board, snapshotVersion: 2 })
+  await Promise.resolve()
+  assert.deepEqual(calls, ['todos.listRelatedItems'])
+  assert.equal(state.dispatchModeTouched, true)
+  assert.equal(state.dispatchChatMode, 'new')
+  assert.equal(state.dispatchIntent, 'custom')
+  assert.equal(state.dispatchText, 'Start a separate deliverable')
+  actions.closeDispatch()
+  actions.startDispatch(board.items[0])
+  assert.equal(state.dispatchChatMode, 'reuse')
+})
+
+drawerTest('v0.6: truncated discovery refreshes drawer from the full response', async (actions, state, calls) => {
+  const board = makeBoard({ availableBots: [] })
+  actions.handleBoardBroadcast(board)
+  actions.startDispatch(board.items[0])
+  assert.equal(state.dispatchTarget, 'secretary')
+  actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2, items: [], truncated: true }))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(state.board?.snapshotVersion, 3)
+  assert.equal(state.dispatchTarget, 'dev-bot')
+  assert.equal(state.dispatchIntent, 'delegate')
+  assert.deepEqual(calls, ['todos.load', 'todos.listRelatedItems'])
+})
+
+drawerTest('v0.6: a checked TODO defaults to read-only before and after discovery', async (actions, state) => {
+  const item: TodoItem = { ...makeBoard().items[0], checked: true, section: 'done' }
+  actions.handleBoardBroadcast(makeBoard({ items: [item] }))
+  actions.startDispatch(item)
+  assert.equal(state.dispatchTarget, 'dev-bot')
+  assert.equal(state.dispatchIntent, 'check')
+  assert.equal(state.dispatchMoveToDoing, false)
+  await Promise.resolve()
+  assert.equal(state.dispatchIntent, 'check')
+  assert.equal(state.dispatchMoveToDoing, false)
+  assert.equal(state.dispatchText, actions.t().presetCheckText)
+})
+
+drawerTest('v0.6: manual refresh discovers the recipient without resetting an explicit route or text', async (actions, state, calls) => {
+  const board = makeBoard({ availableBots: [], itemChats: { item_1: { secretary: 'chat-last' } } })
+  actions.handleBoardBroadcast(board)
+  actions.startDispatch(board.items[0])
+  assert.equal(state.dispatchTarget, 'secretary')
+  actions.setDispatchChatMode('new')
+  actions.setDispatchCustomInput('Separate task')
+  await actions.loadBoard(true)
+  assert.deepEqual(calls, ['todos.load', 'todos.listRelatedItems'])
+  assert.equal(state.dispatchTarget, 'dev-bot')
+  assert.equal(state.dispatchModeTouched, true)
+  assert.equal(state.dispatchChatMode, 'new')
+  assert.equal(state.dispatchText, 'Separate task')
+  assert.equal(state.dispatchIntent, 'custom')
+})
+
+test('v0.6: a closed item chat updates the open drawer without retrying or losing the instruction', async () => {
+  const globals = globalThis as Record<string, unknown>
+  const prev = globals.orca
+  const state = createInitialState()
+  const actions = dispatchActions(state)
+  const board = makeBoard({ itemChats: { item_1: { 'dev-bot': 'chat-current' } } })
+  const linked = { number: 42, status: 'working', chatId: 'chat-current', chatKind: 'chat' }
+  const sends: string[] = []
+  globals.orca = {
+    locale: 'en',
+    plugin: {
+      async request(method: string, input: { chatId: string }) {
+        if (method === 'todos.listRelatedItems') return { items: [linked], error: false, partial: false }
+        sends.push(input.chatId)
+        return {
+          ok: false, message: 'Closed', closedChatId: linked.chatId,
+          board: makeBoard({ snapshotVersion: 2, itemChats: { item_1: { 'dev-bot': 'chat-older' } } })
+        }
+      }
+    }
+  }
+  try {
+    actions.handleBoardBroadcast(board)
+    actions.startDispatch(board.items[0])
+    await Promise.resolve()
+    actions.setDispatchCustomInput('Keep this text')
+    await actions.sendDispatch(board.items[0].id)
+    assert.deepEqual(sends, ['chat-current'])
+    assert.equal(state.dispatchId, board.items[0].id)
+    assert.equal(state.dispatchSavedChatId, 'chat-older')
+    assert.equal(state.dispatchChatMode, 'reuse')
+    assert.equal(state.dispatchItemNumber, undefined)
+    assert.deepEqual(state.relatedItems.items, [])
+    assert.equal(state.dispatchText, 'Keep this text')
+  } finally {
+    if (prev === undefined) delete globals.orca
+    else globals.orca = prev
   }
 })

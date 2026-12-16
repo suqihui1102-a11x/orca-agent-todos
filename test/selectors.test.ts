@@ -3,6 +3,7 @@ import type { TodoBoard } from '../src/protocol'
 import {
   computeFilteredBoard,
   deriveBoardView,
+  initialDispatchTarget,
   isSectionCollapsedInView,
   parseQuickCapture,
   resolveItemChatTarget,
@@ -101,7 +102,7 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
     totalItems: 3,
     truncated: false,
     pendingChanges: [],
-    availableBots: ['secretary', 'xiaoer'],
+    availableBots: ['secretary', 'dev-bot'],
     effectiveDefaultBot: 'secretary',
     config: {
       todoFilePath: '~/orca/TODO.md',
@@ -118,10 +119,10 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
         section: 'urgent',
         checked: false,
         timestamp: '12-15 18:13 / 18:50 已承诺',
-        title: '回复夏佳昊',
+        title: '回复用户甲',
         source: '单聊',
         detail: '今晚完成验证',
-        suggestedBot: 'xiaoer',
+        suggestedBot: 'dev-bot',
         links: [],
         note: ''
       },
@@ -144,10 +145,10 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
         section: 'done',
         checked: true,
         timestamp: '12-15 09:00',
-        title: 'DR mindai 告警核查',
+        title: 'research-bot 告警核查',
         source: '#alert',
-        detail: 'mindai 已恢复',
-        suggestedBot: 'mindai',
+        detail: 'research-bot 已恢复',
+        suggestedBot: 'research-bot',
         links: [],
         note: ''
       }
@@ -156,11 +157,11 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
 
   const view = deriveBoardView(board)
   // 未验证的手工配置 defaultBot 绝不伪装进入 verifiedBots
-  assert.deepEqual(view.verifiedBots, ['secretary', 'xiaoer'])
+  assert.deepEqual(view.verifiedBots, ['secretary', 'dev-bot'])
   assert.ok(view.filterBots.includes('ghost-unverified-bot'))
 
-  // 搜 mindai：五个 Tab 实时命中数准确联动（未完成 0 · 已结项 1）
-  const filtered = computeFilteredBoard(view, 'mindai', 'all')
+  // 搜 research-bot：五个 Tab 实时命中数准确联动（未完成 0 · 已结项 1）
+  const filtered = computeFilteredBoard(view, 'research-bot', 'all')
   assert.deepEqual(filtered.counts, { open: 0, urgent: 0, doing: 0, todo: 0, done: 1 })
 
   // 各分区独立统计已承诺/催办数量，避免紧急/进行中/普通 Tab 计数串扰
@@ -179,12 +180,12 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
   assert.deepEqual(splitTimestampAndStatus('12-15 10:30'), { time: '10:30', statusTag: '' })
 
   // 自然语法速记解析
-  assert.deepEqual(parseQuickCapture('!紧急 核对发版清单 @xiaoer', ['secretary', 'xiaoer']), {
+  assert.deepEqual(parseQuickCapture('!紧急 核对发版清单 @dev-bot', ['secretary', 'dev-bot']), {
     title: '核对发版清单',
     urgent: true,
-    suggestedBot: 'xiaoer'
+    suggestedBot: 'dev-bot'
   })
-  assert.deepEqual(parseQuickCapture('!直接高优 @unknown', ['secretary', 'xiaoer']), {
+  assert.deepEqual(parseQuickCapture('!直接高优 @unknown', ['secretary', 'dev-bot']), {
     title: '直接高优 @unknown',
     urgent: true,
     suggestedBot: ''
@@ -202,11 +203,17 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
   const boundBoard: TodoBoard = {
     ...board,
     itemChats: {
-      '1': { xiaoer: 'chat-1' }
+      '1': { 'dev-bot': 'chat-1' }
     }
   }
+  const [item] = board.items
+  const verified = ['secretary', 'dev-bot', 'research-bot']
+  assert.equal(initialDispatchTarget({ ...item, suggestedBot: 'research-bot' }, boundBoard, verified), 'research-bot')
+  assert.equal(initialDispatchTarget({ ...item, suggestedBot: 'unknown' }, boundBoard, verified), 'dev-bot')
+  assert.equal(initialDispatchTarget({ ...item, suggestedBot: '' }, boundBoard, ['secretary']), 'secretary')
+  assert.equal(initialDispatchTarget({ ...item, suggestedBot: 'unknown' }, board, verified), board.effectiveDefaultBot)
   assert.deepEqual(resolveItemChatTarget(board.items[0], boundBoard), {
-    bot: 'xiaoer',
+    bot: 'dev-bot',
     chatId: 'chat-1',
     bound: true
   })
@@ -215,10 +222,10 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
     ...board.items[1],
     id: 'doing_1',
     section: 'doing' as const,
-    note: '14:00 已派 secretary 跟进\n15:24 已派 xiaoer 跟进'
+    note: '14:00 已派 secretary 跟进\n15:24 已派 dev-bot 跟进'
   }
   assert.deepEqual(resolveItemChatTarget(doingFromNote, boundBoard), {
-    bot: 'xiaoer',
+    bot: 'dev-bot',
     chatId: '',
     bound: false
   })
@@ -226,10 +233,10 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
     ...board.items[1],
     id: 'doing_2',
     section: 'doing' as const,
-    note: '16:00 Dispatched to mindai'
+    note: '16:00 Dispatched to research-bot'
   }
   assert.deepEqual(resolveItemChatTarget(doingEnNote, boundBoard), {
-    bot: 'mindai',
+    bot: 'research-bot',
     chatId: '',
     bound: false
   })

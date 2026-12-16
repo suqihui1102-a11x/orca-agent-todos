@@ -3,7 +3,34 @@ export type TodoSection = 'urgent' | 'doing' | 'todo' | 'done'
 export type LanguageMode = 'auto' | 'en' | 'zh-CN'
 export type ResolvedLocale = 'en' | 'zh-CN'
 export type DispatchIntent = 'check' | 'delegate' | 'draft' | 'custom'
-export type DispatchChatMode = 'new' | 'reuse' | 'home'
+export type DispatchChatMode = 'new' | 'reuse' | 'item'
+
+export type RelatedItem = {
+  number: number
+  title: string
+  status: string
+  chatId: string
+  chatKind: string
+  updatedAt: number
+  hasQuestion: boolean
+  activeWorkers: number
+}
+
+export function isOpenItem(item: RelatedItem): boolean {
+  return ['planned', 'working', 'waiting', 'needs-you', 'in-progress'].includes(item.status)
+}
+
+export function canContinueItem(item: RelatedItem): boolean {
+  return isOpenItem(item) && !!item.chatId && ['chat', 'thread', 'automation'].includes(item.chatKind)
+}
+
+export type ListRelatedItemsInput = { itemId: string; targetBot: string; expectedFilePath: string }
+export type RelatedItemsResult = {
+  items: RelatedItem[]
+  partial: boolean
+  error: boolean
+  savedChatActive?: boolean
+}
 
 export type TodoLink = {
   label: string
@@ -61,6 +88,7 @@ export type TodoBoard = {
   effectiveDefaultBot: string
   /** 已派发条目在各 Bot 下关联的独立会话 ID（itemId -> bot -> chatId），用于续办复用 */
   itemChats?: Record<string, Record<string, string>>
+  lastDispatches?: Record<string, { bot: string; chatId: string; at: number }>
   config: PluginConfig
   lastMutatedId?: string
   lastMutatedRev?: string
@@ -127,19 +155,20 @@ export type NotifyAgentInput = {
   expectedChangeIds?: string[]
   /** 委派发送成功后自动移入「进行中」分区 */
   moveToDoing?: boolean
-  /** 配合 moveToDoing，在老板备注中自动追加一条带时间戳的委派记录 */
-  appendDelegationNote?: boolean
-  /** 会话路由：new=新开独立会话，reuse=续用已关联会话，home=发往 Bot Home（默认单条 new / 批量专用同步会话） */
   chatMode?: DispatchChatMode
-  /** chatMode='reuse' 时可显式指定要续用的会话 ID */
+  /** 续办时锁定抽屉显示的会话，防止用户确认后路由改变 */
   chatId?: string
+  itemNumber?: number
+  boardTruncated?: boolean
 }
 
 export type NotifyAgentResult = {
   ok: boolean
   targetBot: string
+  warning?: boolean
   message: string
   chatId?: string
+  closedChatId?: string
   board?: TodoBoard
 }
 
@@ -175,6 +204,7 @@ declare module 'orca' {
     'todos.move': { input: TodoMoveInput; output: TodoBoard }
     'todos.delete': { input: TodoDeleteInput; output: TodoBoard }
     'todos.openFile': { output: { ok: boolean; error?: string } }
+    'todos.listRelatedItems': { input: ListRelatedItemsInput; output: RelatedItemsResult }
     'todos.openChat': { input: OpenChatInput; output: OpenChatResult }
     'todos.notifyAgent': { input: NotifyAgentInput; output: NotifyAgentResult }
     'todos.clearPending': {

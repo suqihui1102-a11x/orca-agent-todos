@@ -1210,6 +1210,33 @@ button {
   color: var(--fg);
 }
 
+.dispatch-pill {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.related-items {
+  background: var(--muted);
+  border-radius: 7px;
+  padding: 6px 8px;
+  max-height: 154px;
+  overflow-y: auto;
+  font-size: 11px;
+  color: var(--muted-fg);
+}
+.related-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  white-space: nowrap;
+}
+.related-row > span {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .preset-row {
   display: flex;
   gap: 4px;

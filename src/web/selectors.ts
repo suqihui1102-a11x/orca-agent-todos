@@ -111,7 +111,7 @@ export interface FilteredBoardSnapshot {
   promisedCounts: { open: number; urgent: number; doing: number; todo: number }
 }
 
-/** 单次过滤同时产出各分区结果与五个 Tab 的实时命中数（解决搜 mindai 顶栏不联动痛点） */
+/** 单次过滤同时产出各分区结果与五个 Tab 的实时命中数 */
 export function computeFilteredBoard(view: DerivedBoardView, search: string, botFilter: string): FilteredBoardSnapshot {
   const q = search.trim().toLowerCase()
   const active = Boolean(q || botFilter !== 'all')
@@ -190,6 +190,13 @@ export function isSectionCollapsedInView(
 ): boolean {
   if (tab !== 'open') return false
   return search.trim() ? Boolean(searchCollapsedOverrides[section]) : Boolean(collapsedSections[section])
+}
+
+export function initialDispatchTarget(item: TodoItem, board: TodoBoard | null, verifiedBots: string[]): string {
+  if (item.suggestedBot && verifiedBots.includes(item.suggestedBot)) return item.suggestedBot
+  const saved = board?.itemChats?.[item.id] ?? {}
+  return Object.keys(saved).find((bot) => saved[bot] && verifiedBots.includes(bot)) ||
+    board?.effectiveDefaultBot || verifiedBots[0] || ''
 }
 
 export interface ItemChatTarget {

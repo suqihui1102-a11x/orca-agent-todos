@@ -20,6 +20,9 @@ import type { CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
+import { createBotService } from '../src/worker/bots'
+import { createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
+import { hashText } from '../src/worker/disk'
 import { createPendingStore } from '../src/worker/pending'
 import { createStatusService } from '../src/worker/status'
 
@@ -79,7 +82,7 @@ test('worker supports dynamic settings, local-only bot discovery (spaces/CJK), e
 
 ## 🔴 Urgent / Needs Reply
 
-- [ ] \`[12-15 18:30]\` **Report** (#ops · Alex): Urgent report A · assign \`backend\` → [Thread](https://example.com/1)
+- [ ] \`[12-15 18:30]\` **Report** (#ops · Owner): Urgent report A · assign \`backend\` → [Thread](https://example.com/1)
 
 ## 🟡 Todo & Suggested Handoffs
 
@@ -100,7 +103,9 @@ test('worker supports dynamic settings, local-only bot discovery (spaces/CJK), e
             bots: [
               { name: 'secretary' },
               { name: 'New bot' },
-              { name: '研发助手' },
+              { name: '研发助手', server: { on: 'local' } },
+              { name: 'paired-object', server: { on: 'other-host' } },
+              { name: 'remote-host', hostId: 'other-host' },
               { name: 'remote-bot', remote: true },
               { name: 'paired-bot', server: 'paired-mac' }
             ]
@@ -710,7 +715,7 @@ test('STRESS: 500 items + 60 concurrent writes + 2,000-item IPC cap + truncated 
       checked: section === 'done',
       timestamp: `12-15 ${String(i % 24).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
       title: `Task #${i} — ${i % 2 === 0 ? '排查链路延迟问题' : 'Investigate pipeline throughput'}`,
-      source: i % 3 === 0 ? '#release-ops · Bot' : '项目干活群 · Alice',
+      source: i % 3 === 0 ? '#release-ops · Bot' : '测试群 · 用户甲',
       detail: `Detail for item ${i} with inline \`code_${i}\` and context payload.`,
       suggestedBot: ['secretary', 'backend', 'reviewer', ''][i % 4],
       links: [{ label: 'Source', url: `https://example.com/item/${i}` }],
@@ -964,7 +969,7 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
       return {
         ok: true,
         code: 0,
-        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'dev-bot' }] } }),
         stderr: ''
       }
     }
@@ -987,7 +992,7 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
 
     // 等待异步 Bot 发现完成，校验 snapshotVersion 单调递增与 clientLocale 驱动中文底栏
     const b1 = await ctrl.handleLoad({ force: true, clientLocale: 'zh-CN' })
-    assert.deepEqual(b1.availableBots, ['secretary', 'xiaoer'])
+    assert.deepEqual(b1.availableBots, ['secretary', 'dev-bot'])
     assert.ok((b1.snapshotVersion ?? 0) >= 1)
     assert.ok(statusCalls.some((s) => s.text?.includes('紧急 1 · 普通 1')))
 
@@ -1073,7 +1078,7 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     assert.ok(!lastSentCheck.includes('请同步更新'))
     assert.ok(!lastSentCheck.includes('please update'))
 
-    // 5b. v0.5.0 委派自动移入「进行中」并保留原备注追加时间戳记录，底栏不再报红色紧急
+    // 5b. v0.5.0 委派自动移入「进行中」并保留原备注，不追加派发日志，底栏不再报红色紧急
     const urgentToDelegate = (await ctrl.handleLoad({ force: true })).items.find((i) => i.title === '初始紧急项')!
     const notedUrgent = await ctrl.handleUpsert({
       id: urgentToDelegate.id,
@@ -1087,22 +1092,21 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     })
     const delegatedItem = notedUrgent.items.find((i) => i.id === notedUrgent.lastMutatedId)!
     const delegateRes = await ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: delegatedItem.id,
       expectedItemRev: delegatedItem.rev,
       expectedFilePath: fileA,
       instruction: '请直接跟进排查',
       intent: 'delegate',
-      moveToDoing: true,
-      appendDelegationNote: true
+      moveToDoing: true
     })
     assert.equal(delegateRes.ok, true)
     assert.ok(delegateRes.message.includes('进行中'))
     const movedInDoing = delegateRes.board?.items.find((i) => i.title === '初始紧急项')!
     assert.equal(movedInDoing.section, 'doing')
     assert.equal(movedInDoing.checked, false)
-    assert.ok(movedInDoing.note.includes('原备注第一行\n'))
-    assert.ok(movedInDoing.note.includes('已派 xiaoer 跟进'))
+    assert.equal(movedInDoing.note, '原备注第一行')
+    assert.deepEqual(delegateRes.board?.pendingChanges, notedUrgent.pendingChanges)
     assert.ok(statusCalls.some((s) => s.text?.includes('进行中 1') && !s.text?.includes('紧急')))
 
     // 6. 外部一次性新增 4 条紧急待办：首次弹窗失败不吞掉，恢复后聚合成 1 条汇总通知
@@ -1166,7 +1170,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
   const fileA = join(dir, 'TODO.md')
   writeFileSync(
     fileA,
-    ['# TODO', '', '## 🔴 需立即回复 / 拍板', '', '- [ ] `[12-16 15:00]` **排查路由任务**（测试群）：复现路由隔离 · 建议交 `xiaoer`', ''].join('\n'),
+    ['# TODO', '', '## 🔴 需立即回复 / 拍板', '', '- [ ] `[12-16 15:00]` **排查路由任务**（测试群）：复现路由隔离 · 建议交 `dev-bot`', ''].join('\n'),
     'utf8'
   )
 
@@ -1198,16 +1202,22 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
   let nextChatSeq = 1
   let failNextWithClosed = false
   let holdSendDeferred = false
-  let releaseDeferred: (() => void) | null = null
+  let releaseDeferred!: () => void
 
   const ctrl = createTodoController(fakeOrca, async (args) => {
     if (args[0] === 'bot' && args[1] === 'list') {
       return {
         ok: true,
         code: 0,
-        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'dev-bot' }] } }),
         stderr: ''
       }
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      const chats = Array.from({ length: nextChatSeq - 1 }, (_, i) => ({
+        id: `11111111-2222-3333-4444-${String(i + 1).padStart(12, '0')}`, home: false, closed: false
+      }))
+      return { ok: true, code: 0, stdout: JSON.stringify({ result: { chats } }), stderr: '' }
     }
     if (args[0] === 'orchestration' && args[1] === 'send') {
       sendCalls.push([...args])
@@ -1250,7 +1260,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
 
     // 1. 首次单条派发必须默认走 --chat new --full --json，并持久化新会话 ID 到 board.itemChats
     const first = await ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: item.id,
       expectedItemRev: item.rev,
       expectedFilePath: ledgerPath,
@@ -1259,14 +1269,14 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     })
     assert.equal(first.ok, true, first.message)
     assert.ok(first.chatId)
-    assert.equal(first.board?.itemChats?.[item.id]?.xiaoer, first.chatId)
+    assert.equal(first.board?.itemChats?.[item.id]?.['dev-bot'], first.chatId)
     const call1 = sendCalls[sendCalls.length - 1]
     assert.equal(call1[call1.indexOf('--chat') + 1], 'new')
     assert.ok(call1.includes('--full'))
 
     // 2. 续办（chatMode='reuse'）必须复用已保存的 chatId，不再新建会话
     const second = await ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: item.id,
       expectedItemRev: item.rev,
       expectedFilePath: ledgerPath,
@@ -1280,7 +1290,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
 
     // 3. 显式 chatMode='new' 强制新开会话并刷新绑定
     const third = await ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: item.id,
       expectedItemRev: item.rev,
       expectedFilePath: ledgerPath,
@@ -1290,12 +1300,12 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     })
     assert.equal(third.ok, true, third.message)
     assert.ok(third.chatId && third.chatId !== first.chatId)
-    assert.equal(third.board?.itemChats?.[item.id]?.xiaoer, third.chatId)
+    assert.equal(third.board?.itemChats?.[item.id]?.['dev-bot'], third.chatId)
 
-    // 4. 续用的单条会话已关闭：清除失效绑定并提示用户重发，绝不静默开重会话
+    // 4. 仅移除关闭的会话，恢复之前的绑定，不自动重发。
     failNextWithClosed = true
     const closedRes = await ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: item.id,
       expectedItemRev: item.rev,
       expectedFilePath: ledgerPath,
@@ -1305,7 +1315,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     })
     assert.equal(closedRes.ok, false)
     assert.ok(closedRes.message.includes('已关闭') || closedRes.message.includes('closed'))
-    assert.equal(closedRes.board?.itemChats?.[item.id]?.xiaoer, undefined)
+    assert.equal(closedRes.board?.itemChats?.[item.id]?.['dev-bot'], first.chatId)
 
     // 5. 批量同步：首次 --chat new，第二次复用专用同步会话，旧同步会话关闭时自动重开 1 次
     const bUp = await ctrl.handleUpsert({
@@ -1361,7 +1371,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     const callsBeforeItemRace = sendCalls.length
     holdSendDeferred = true
     const pItem1 = ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: targetItem.id,
       expectedItemRev: targetItem.rev,
       expectedFilePath: ledgerPath,
@@ -1370,7 +1380,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     })
     await new Promise((r) => setTimeout(r, 15))
     const pItem2 = ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: targetItem.id,
       expectedItemRev: targetItem.rev,
       expectedFilePath: ledgerPath,
@@ -1380,7 +1390,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     const resItem2 = await pItem2
     assert.equal(resItem2.ok, false)
     holdSendDeferred = false
-    releaseDeferred?.()
+    releaseDeferred()
     const resItem1 = await pItem1
     assert.equal(resItem1.ok, true, resItem1.message)
     assert.equal(sendCalls.length - callsBeforeItemRace, 1)
@@ -1405,7 +1415,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     })
     await new Promise((r) => setTimeout(r, 15))
     const pAck2 = ctrl.notifyAgent({
-      targetBot: 'xiaoer',
+      targetBot: 'dev-bot',
       itemId: ackItem.id,
       expectedItemRev: ackItem.rev,
       expectedFilePath: ledgerPath,
@@ -1416,7 +1426,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     const resAck2 = await pAck2
     assert.equal(resAck2.ok, false)
     holdSendDeferred = false
-    releaseDeferred?.()
+    releaseDeferred()
     const resAck1 = await pAck1
     assert.equal(resAck1.ok, true, resAck1.message)
     assert.equal(sendCalls.length - callsBeforeAckRace, 1)
@@ -1440,7 +1450,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     const resBatch2 = await pBatch2
     assert.equal(resBatch2.ok, false)
     holdSendDeferred = false
-    releaseDeferred?.()
+    releaseDeferred()
     const resBatch1 = await pBatch1
     assert.equal(resBatch1.ok, true, resBatch1.message)
     assert.equal(sendCalls.length - callsBeforeBatchRace, 1)
@@ -1452,7 +1462,7 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
   }
 })
 
-test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via title/url fallback, discovers by bot chats title, and falls back to Home chat', async () => {
+test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via unique URL, ignores title-only matches, and falls back to Home chat', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-todos-openchat-'))
   const fileA = join(dir, 'TODO.md')
   writeFileSync(
@@ -1462,9 +1472,9 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
       '',
       '## 🔵 进行中 / 跟进中',
       '',
-      '- [ ] `[12-16 16:24 已承诺]` **蔡晓洋单聊：核查「昨天没流量」原因**（蔡晓洋私聊）：待核查 · 建议交 `xiaoer` → [打开单聊](https://example.com/chat/1)',
-      '  - 📝 老板备注：17:48 已派 xiaoer 跟进',
-      '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（阎旭阳）：待确认',
+      '- [ ] `[12-16 16:24 已承诺]` **用户甲单聊：核查「昨天没流量」原因**（用户甲私聊）：待核查 · 建议交 `dev-bot` → [打开单聊](https://example.com/thread/1)',
+      '  - 📝 老板备注：17:48 已派 dev-bot 跟进',
+      '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（用户乙）：待确认',
       '  - 📝 老板备注：15:24 已派 secretary 跟进',
       ''
     ].join('\n'),
@@ -1502,7 +1512,7 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
       return {
         ok: true,
         code: 0,
-        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'xiaoer' }] } }),
+        stdout: JSON.stringify({ result: { bots: [{ name: 'secretary' }, { name: 'dev-bot' }] } }),
         stderr: ''
       }
     }
@@ -1522,24 +1532,25 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
       listChatCalls.push([...args])
       const botIdx = args.indexOf('--bot')
       const bot = botIdx >= 0 ? args[botIdx + 1] : ''
-      if (bot === 'xiaoer') {
+      if (bot === 'dev-bot') {
         return {
           ok: true,
           code: 0,
           stdout: JSON.stringify({
             ok: true,
             result: {
-              bot: 'xiaoer',
+              bot: 'dev-bot',
               chats: [
                 {
-                  id: 'aae0e01a-5510-415d-b99c-d3e282147566',
-                  title: 'plugin:agent-todos: 待办跟进：蔡晓洋单聊：核查「昨天没流量」原因',
+                  id: 'chat-test-001',
+                  lastAsked: 'See https://example.com/thread/1',
+                  title: 'plugin:agent-todos: 待办跟进：用户甲单聊：核查「昨天没流量」原因',
                   home: false,
                   closed: false,
                   lastActivityAt: 2000
                 },
                 {
-                  id: 'f7870165-715c-4b0b-9fc1-69f983d2c248',
+                  id: 'chat-home-001',
                   title: 'Home',
                   home: true,
                   closed: false,
@@ -1561,7 +1572,7 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
               bot: 'secretary',
               chats: [
                 {
-                  id: 'c07b0d5f-eae9-4916-9540-87f6a89e036c',
+                  id: 'chat-home-002',
                   title: 'Home',
                   home: true,
                   closed: false,
@@ -1580,28 +1591,33 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
   try {
     const initial = await ctrl.handleLoad({ force: true })
     const ledgerPath = initial.filePath
-    const itemXiaoer = initial.items.find((i) => i.title.includes('昨天没流量'))!
+    const itemDev = initial.items.find((i) => i.title.includes('昨天没流量'))!
     const itemSec = initial.items.find((i) => i.title.includes('历史双日会'))!
 
-    // 1. 尚无本地存储绑定：按备注「已派 xiaoer 跟进」查找同名独立会话，打开并持久化绑定
-    const r1 = await ctrl.openChat({ itemId: itemXiaoer.id, expectedFilePath: ledgerPath })
+    // 1. 历史备注指定 Bot，按唯一来源链接打开，单纯查看不写派发绑定。
+    const r1 = await ctrl.openChat({ itemId: itemDev.id, expectedFilePath: ledgerPath })
     assert.equal(r1.ok, true, r1.message)
-    assert.equal(r1.bot, 'xiaoer')
-    assert.equal(r1.chatId, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    assert.equal(r1.bot, 'dev-bot')
+    assert.equal(r1.chatId, 'chat-test-001')
     assert.equal(r1.isHome, undefined)
-    assert.equal(r1.board?.itemChats?.[itemXiaoer.id]?.xiaoer, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    assert.equal(store.size, 0)
     assert.deepEqual(openCalls[0], [
       'bot',
       'chats',
       'open',
-      'aae0e01a-5510-415d-b99c-d3e282147566',
+      'chat-test-001',
       '--bot',
-      'xiaoer',
+      'dev-bot',
       '--focus',
       '--json'
     ])
 
-    // 2. 外部修改该条目时间戳与详情导致 item.id 变化：仍能通过主链接/标题直接命中绑定，无需再查 orca bot chats
+    // 2. 旧版绑定在时间戳与详情变化后仍能按唯一链接命中。
+    store.set('dispatchChats:' + hashText(ledgerPath).slice(0, 16), {
+      items: { [itemDev.id]: { 'dev-bot': {
+        chatId: 'chat-test-001', updatedAt: 1, title: itemDev.title, primaryUrl: itemDev.links[0].url
+      } } }
+    })
     writeFileSync(
       fileA,
       [
@@ -1609,9 +1625,9 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
         '',
         '## 🔵 进行中 / 跟进中',
         '',
-        '- [ ] `[12-16 16:24 已承诺 · 18:42 暂回wait]` **蔡晓洋单聊：核查「昨天没流量」原因**（蔡晓洋私聊）：18:32 追问已暂回 · 建议交 `xiaoer` → [打开单聊](https://example.com/chat/1)',
-        '  - 📝 老板备注：17:48 已派 xiaoer 跟进',
-        '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（阎旭阳）：待确认',
+        '- [ ] `[12-16 16:24 已承诺 · 18:42 暂回wait]` **用户甲单聊：核查「昨天没流量」原因**（用户甲私聊）：18:32 追问已暂回 · 建议交 `dev-bot` → [打开单聊](https://example.com/thread/1)',
+        '  - 📝 老板备注：17:48 已派 dev-bot 跟进',
+        '- [ ] `[12-16 11:00 会议]` **历史双日会待查**（用户乙）：待确认',
         '  - 📝 老板备注：15:24 已派 secretary 跟进',
         ''
       ].join('\n'),
@@ -1619,8 +1635,8 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
     )
     const reloaded = await ctrl.handleLoad({ force: false })
     const renamedItem = reloaded.items.find((i) => i.title.includes('昨天没流量'))!
-    assert.notEqual(renamedItem.id, itemXiaoer.id)
-    assert.equal(reloaded.itemChats?.[renamedItem.id]?.xiaoer, 'aae0e01a-5510-415d-b99c-d3e282147566')
+    assert.notEqual(renamedItem.id, itemDev.id)
+    assert.equal(reloaded.itemChats?.[renamedItem.id]?.['dev-bot'], 'chat-test-001')
     const listCountBeforeDirect = listChatCalls.length
     const r2 = await ctrl.openChat({ itemId: renamedItem.id, expectedFilePath: ledgerPath })
     assert.equal(r2.ok, true, r2.message)
@@ -1630,20 +1646,19 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
     const r3 = await ctrl.openChat({ itemId: itemSec.id, expectedFilePath: ledgerPath })
     assert.equal(r3.ok, true, r3.message)
     assert.equal(r3.bot, 'secretary')
-    assert.equal(r3.chatId, 'c07b0d5f-eae9-4916-9540-87f6a89e036c')
+    assert.equal(r3.chatId, 'chat-home-002')
     assert.equal(r3.isHome, true)
 
-    // 4. 失效绑定自动清理并回退到 Home 会话
-    failOpenChatId = 'aae0e01a-5510-415d-b99c-d3e282147566'
+    // 4. 明确打开失效关联时不能跳去其他会话。
+    failOpenChatId = 'chat-test-001'
     const r4 = await ctrl.openChat({ itemId: renamedItem.id, expectedFilePath: ledgerPath })
-    // 命中同名 chat 仍尝试 open 该 id 返回 chat not found，应清晰返回错误而非静默假成功
     assert.equal(r4.ok, false)
 
     // 5. 拒绝异常 flag 注入 chatId
     failOpenChatId = ''
     const rBad = await ctrl.openChat({
       itemId: renamedItem.id,
-      bot: 'xiaoer',
+      bot: 'dev-bot',
       chatId: '--evil-flag',
       expectedFilePath: ledgerPath
     })
@@ -1714,7 +1729,7 @@ for (const language of ['zh-CN', 'en']) {
       // 同一项重复核查、缺省意图和显式意图都必须携带完整的回复指引。
       for (const intent of [undefined, 'check', 'check', 'draft', 'custom', 'delegate'] as const) {
         const move = intent === 'delegate'
-        const res = await ctrl.notifyAgent({ ...request, intent, moveToDoing: move, appendDelegationNote: move })
+        const res = await ctrl.notifyAgent({ ...request, intent, moveToDoing: move })
         assert.equal(res.ok, true)
         assert.ok(res.chatId)
         assert.equal(calls.length, 1)
@@ -1729,23 +1744,26 @@ for (const language of ['zh-CN', 'en']) {
         }
         const boundary = assertPluginReplyBoundary(body, zh)
         assert.match(boundary, zh ? /直接在(?:本|当前)对话中?回复|对话中?直接回复/ : /\breply directly\b.*\bthis (?:chat|thread)\b/i)
-        assert.match(boundary, /\bBot Item\b.*\bneeds-you\b(?!-)/)
-        assert.match(boundary, zh
-          ? /(?:如|若)需.*(?:确认|验收).*可将.*Bot Item.*needs-you/
-          : /\bor mark\b.*Bot Item.*needs-you.*\bif .*review\b/i)
+        if (intent !== 'delegate') assert.ok(!boundary.includes('needs-you'))
         if (intent === 'check') {
+          assert.match(boundary, zh ? /先看已有会话.*不要启动新 Worker.*重复创建 Bot Item/ : /existing chat.*do not spawn new Workers or duplicate Bot Items/i)
           assert.match(boundary, zh ? /只读核查/ : /\bread-only check\b/i)
           assert.match(boundary, zh
             ? /(?:请勿|不要|禁止)修改台账.*或对外发送/
             : /\bdo not modify (?:the )?TODO file\b.*\bor send external\b/i)
         } else if (intent === 'draft') {
+          assert.match(boundary, zh ? /请勿外发或修改台账、Bot Item/ : /do not send externally.*TODO file or any Bot Item/i)
           assert.match(boundary, zh ? /仅起草回复/ : /\bdraft only\b/i)
           assert.match(boundary, zh
             ? /(?:请勿|不要|禁止)(?:直接)?外发.*或修改台账/
             : /\bdo not send externally\b.*\bor modify (?:the )?TODO file\b/i)
         } else if (intent === 'delegate') {
+          assert.match(boundary, zh
+            ? /直接负责人.*其他子项仅作上下文.*未关闭.*复用.*独立交付物.*唯一.*needs-you.*升级规则.*不得转交.*请勿修改台账或对外发送/
+            : /direct owner.*context only.*open Bot Items.*Reuse.*independent deliverable.*single owning Bot Item needs-you.*Do not hand off.*escalation rules.*Do not modify the TODO file or send external/i)
           assert.match(boundary, zh ? /按.*范围推进/ : /\bproceed within .*scope\b/i)
         } else {
+          assert.match(boundary, zh ? /仅供参考.*不代表授权转交/ : /informational only.*does not authorize a handoff/)
           const writeBack = /(?:更新|修改|写回|同步).*(?:台账|TODO)|\b(?:update|modify|write back|sync)\b.*\b(?:TODO|ledger)\b/i
           assert.ok(!writeBack.test(body.replaceAll(file, '')), `${intent ?? 'default'}: ${body}`)
         }
@@ -1755,8 +1773,17 @@ for (const language of ['zh-CN', 'en']) {
       const [doing] = (await ctrl.handleLoad({ force: true })).items
       assert.equal(doing.section, 'doing')
       assert.equal(doing.checked, false)
-      assert.ok((zh ? /^Keep links\n\d\d:\d\d 已派 reviewer 跟进$/ : /^Keep links\n\d\d:\d\d Dispatched to reviewer$/).test(doing.note))
+      assert.equal(doing.note, 'Keep links')
+      const before = statSync(file)
+      const again = await ctrl.notifyAgent({ ...request, expectedItemRev: doing.rev, itemId: doing.id, moveToDoing: true })
+      assert.equal(again.ok, true)
+      assert.equal(statSync(file).mtimeMs, before.mtimeMs)
+      assert.equal(statSync(file).ino, before.ino)
+      assert.equal(again.board?.pendingChanges.length, 0)
+      assert.equal(again.board?.lastDispatches?.[doing.id]?.chatId, again.chatId)
+      calls.shift()
 
+      await ctrl.handleToggle({ expectedFilePath: file, id: doing.id, expectedRev: doing.rev, checked: true })
       const sync = await ctrl.notifyAgent({ targetBot, expectedFilePath: file, instruction: '', clearPendingChanges: true })
       assert.equal(sync.ok, true)
       assert.ok(sync.chatId)
@@ -1770,8 +1797,7 @@ for (const language of ['zh-CN', 'en']) {
       ])
       assert.ok(summary.includes('Review copy') && summary.includes(file))
       assertPluginReplyBoundary(summary, zh)
-
-      await ctrl.handleToggle({ expectedFilePath: file, id: doing.id, expectedRev: doing.rev, checked: true })
+      assert.match(summary, zh ? /仅同步状态.*不得创建 Bot Item.*启动 Worker.*派发或转交/ : /State awareness only.*Do not create Bot Items, spawn Workers, dispatch or relay/)
       const [done] = parseTodoMarkdown(readFileSync(file, 'utf8')).items
       assert.equal(done.section, 'done')
       assert.equal(done.checked, true)
@@ -1828,7 +1854,7 @@ test('v0.5.1: dispatch with no note preserves concurrent completion and rejects 
     const [item] = (await ctrl.handleLoad()).items
     const request = {
       targetBot: 'reviewer', expectedFilePath: file, itemId: item.id, expectedItemRev: item.rev,
-      intent: 'delegate' as const, instruction: 'Check copy', moveToDoing: true, appendDelegationNote: true
+      intent: 'delegate' as const, instruction: 'Check copy', moveToDoing: true
     }
     const res = await ctrl.notifyAgent(request)
     assert.equal(res.ok, true)
@@ -1848,5 +1874,474 @@ test('v0.5.1: dispatch with no note preserves concurrent completion and rejects 
   } finally {
     ctrl.stop()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.6: on-demand associations use only scoped bindings or unique anchors, with honest list status', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-related-')))
+  const file = join(dir, 'TODO.md')
+  const anchors = ['thread/42', 'message/2', 'chat?openChatId=sample&position=4', 'repo/merge_requests/5',
+    'repo/pull/6', 'repo/issues/7'].map((path) => 'https://example.com/' + path)
+  const rejected = ['chat?openChatId=sample', 'wiki/a', 'docx/b', 'base/c', 'sheets/d', 'chat/1', 'issues/88']
+    .map((path) => 'https://example.com/' + path)
+  const urls = [...anchors, ...rejected]
+  const links = urls.map((url) => '[ref](' + url + ')').join(' ')
+  writeFileSync(file, '## 🟡 Todo\n- [ ] **Same title**: ' + links + '\n- [ ] **Other**: [ref](' + rejected.at(-1) + ')\n')
+  const [item] = parseTodoMarkdown(readFileSync(file, 'utf8')).items
+  const store = new Map<string, unknown>()
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const old = { chatId: 'chat-current', updatedAt: 10, chatIds: ['chat-older'], itemNumbers: [36] }
+  store.set(key, { items: {
+    [item.id]: { 'dev-bot': old, secretary: { chatId: 'wrong-bot', updatedAt: 9 } },
+    stale: { 'research-bot': { ...old, title: item.title, primaryUrl: rejected[0] } }
+  } })
+  const calls: string[][] = []
+  const row = { number: 1, title: 'Same title', owner: { name: 'dev-bot' }, status: 'working',
+    chat: { id: 'chat-other', kind: 'chat' }, updatedAt: 10 }
+  const rows = [
+    row, { ...row, number: 2, chat: { ...row.chat, id: 'wrong-bot' } },
+    { ...row, number: 3, owner: { name: 'secretary' }, links: [anchors[0]] },
+    { ...row, number: 4, status: 'done', updatedAt: 99, chat: { ...row.chat, id: 'chat-older' } },
+    { ...row, number: 5, chat: { ...row.chat, id: 'chat-current' } },
+    { ...row, number: 36, status: 'needs-you', question: { text: 'private' }, updatedAt: 20,
+      chat: { id: 'chat-home', kind: 'home' }, links: [{ kind: 'dispatch', state: 'working' }] },
+    ...urls.map((ref, i) => ({ ...row, number: 50 + i, links: [{ kind: 'url', ref }] }))
+  ]
+  let result: unknown = { botName: 'dev-bot', items: rows }
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' }, storageMap: store })
+  const ctrl = createTodoController(host, async (args) => {
+    const success = (result: unknown) => ({ ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' })
+    if (args[1] === 'list') return success({ bots: [{ name: 'dev-bot' }] })
+    if (args[1] === 'chats') return success({ chats: [{ id: old.chatId, home: false }] })
+    calls.push(args)
+    if (result === null) throw new Error('timeout')
+    return success(result)
+  })
+  try {
+    const board = await ctrl.handleLoad({ force: true })
+    assert.deepEqual(board.itemChats?.[item.id], { 'dev-bot': old.chatId, secretary: 'wrong-bot' })
+    const input = { expectedFilePath: file, itemId: item.id, targetBot: 'dev-bot' }
+    assert.equal((await ctrl.listRelatedItems({ ...input, expectedFilePath: file + '.other' })).error, true)
+    assert.equal((await ctrl.listRelatedItems({ ...input, targetBot: 'unverified' })).error, true)
+    assert.equal(calls.length, 0)
+    const related = await ctrl.listRelatedItems(input)
+    assert.deepEqual(calls, [['bot', 'item', 'list', '--bot', 'dev-bot', '--limit', '100', '--json']])
+    assert.equal(related.error, false)
+    assert.equal(related.partial, false)
+    assert.equal(related.savedChatActive, true)
+    assert.deepEqual(related.items.map((i) => i.number), [36, 50, 51, 52, 53, 54, 55])
+    assert.deepEqual(related.items[0], { number: 36, title: row.title, status: 'needs-you', chatId: 'chat-home',
+      chatKind: 'home', updatedAt: 20, hasQuestion: true, activeWorkers: 1 })
+    result = { items: [{ ...row, links: [anchors[0]] }, { ...row, number: 9, description: anchors[0] }] }
+    const ambiguous = await ctrl.listRelatedItems(input)
+    assert.equal(ambiguous.partial, true)
+    assert.deepEqual(ambiguous.items, [])
+    result = { items: Array(100).fill(row) }
+    assert.equal((await ctrl.listRelatedItems(input)).partial, true)
+    result = { items: [], nextCursor: 'page-2' }
+    assert.equal((await ctrl.listRelatedItems(input)).partial, true)
+    for (result of [null, {}, { items: [{}] }, { botName: 'secretary', items: [] }]) {
+      assert.equal((await ctrl.listRelatedItems(input)).error, true)
+    }
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.6: continuation pins the verified chat, never routes to Home, and safely migrates legacy links', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-continue-')))
+  const file = join(dir, 'TODO.md')
+  const url = 'https://example.com/issues/10'
+  writeFileSync(file, '## 🟡 Todo\n- [ ] **First**: [issue](' + url + ')\n- [ ] **Second**\n- [ ] **Third**\n')
+  const [first, second, third] = parseTodoMarkdown(readFileSync(file, 'utf8')).items
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const chatId = 'chat-example'
+  const targetBot = 'dev-bot'
+  const legacy = { chatId, updatedAt: 1, title: 'First', primaryUrl: url }
+  const store = new Map<string, unknown>()
+  store.set(key, { items: {
+    stale: { [targetBot]: legacy, secretary: legacy },
+    [second.id]: { [targetBot]: { chatId, updatedAt: 1 } },
+    unrelated: { [targetBot]: { chatId: 'chat-unrelated', updatedAt: 1 } }
+  } })
+  const row = { number: 50, title: 'Follow up', status: 'working', owner: { name: targetBot },
+    chat: { id: chatId, kind: 'chat' }, links: [{ ref: url }] }
+  let current = row
+  let chat = { id: chatId, home: false, closed: false }
+  const sent: string[][] = []
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' }, storageMap: store })
+  const ctrl = createTodoController(host, async (args) => {
+    const success = (result: unknown) => ({ ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' })
+    if (args[1] === 'list') return success({ bots: [{ name: targetBot }, { name: 'secretary' }] })
+    if (args[1] === 'item' && args[2] === 'list') return success({ items: [current] })
+    if (args[1] === 'item') {
+      assert.deepEqual(args, ['bot', 'item', 'show', '50', '--json'])
+      return success({ item: current })
+    }
+    if (args[1] === 'chats') return success({ bot: targetBot, chats: [chat] })
+    sent.push(args)
+    return success({})
+  })
+  try {
+    await ctrl.handleLoad({ force: true })
+    const input = { targetBot, expectedFilePath: file, itemId: first.id, instruction: 'Scope', intent: 'check' as const,
+      chatMode: 'item' as const, itemNumber: 50, chatId }
+    for (current of [
+      { ...row, number: 99 }, { ...row, owner: { name: 'secretary' } },
+      { ...row, status: 'done' }, { ...row, status: 'canceled' },
+      { ...row, chat: { ...row.chat, kind: 'home' } }, { ...row, chat: { ...row.chat, id: 'another-chat' } }
+    ]) {
+      const blocked = await ctrl.notifyAgent(input)
+      assert.equal(blocked.ok, false)
+      assert.match(blocked.message, /new sub-task/)
+    }
+    current = row
+    for (chat of [{ ...chat, home: true }, { ...chat, closed: true }, { ...chat, id: 'another-chat' }]) {
+      assert.equal((await ctrl.notifyAgent(input)).ok, false)
+      assert.equal((await ctrl.notifyAgent({ ...input, chatMode: 'reuse' })).ok, false)
+    }
+    chat = { id: chatId, home: false, closed: false }
+    // 前面的关闭检查会移除失效会话，恢复旧绑定以独立验证后续迁移。
+    const bindings = () => (store.get(key) as LedgerChatBindings).items
+    assert.equal(bindings().stale[targetBot]?.chatId, undefined)
+    bindings().stale[targetBot] = legacy
+    assert.equal((await ctrl.notifyAgent({ ...input, itemId: third.id })).ok, false)
+    for (const extra of [{ itemId: third.id }, { chatId: 'another-chat' }, { targetBot: 'research-bot' }]) {
+      assert.equal((await ctrl.notifyAgent({ ...input, chatMode: 'reuse', ...extra })).ok, false)
+    }
+    assert.equal(sent.length, 0)
+    const truncated = await ctrl.notifyAgent({ ...input, boardTruncated: true })
+    assert.equal(truncated.ok, true, truncated.message)
+    assert.ok(bindings().stale[targetBot])
+    const result = await ctrl.notifyAgent(input)
+    assert.equal(result.ok, true, result.message)
+    assert.equal(sent.length, 2)
+    for (const args of sent) {
+      assert.equal(args.includes('--item'), false)
+      assert.equal(args[args.indexOf('--chat') + 1], chatId)
+      assert.match(args[args.indexOf('--body') + 1], /Continue Bot Item #50/)
+    }
+    assert.equal(bindings().stale[targetBot], undefined)
+    assert.ok(bindings().stale.secretary)
+    assert.ok(bindings()[second.id][targetBot])
+    assert.ok(bindings().unrelated[targetBot])
+    const entry = bindings()[first.id][targetBot]
+    assert.deepEqual(entry.itemNumbers, [50])
+    assert.deepEqual(entry.chatIds, [chatId])
+    assert.equal(entry.lastIntent, 'check')
+    assert.ok(entry.lastDispatchedAt)
+    assert.equal(result.board?.lastDispatches?.[first.id].at, entry.lastDispatchedAt)
+    const before = JSON.stringify(bindings())
+    const opened = await ctrl.openChat({ itemId: first.id, bot: targetBot, chatId: 'chat-home', expectedFilePath: file })
+    assert.ok(opened.ok && opened.chatId === 'chat-home')
+    assert.equal(JSON.stringify(bindings()), before)
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.6: concurrent sends preserve links and storage errors after delivery warn without resending', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-links-')))
+  const file = join(dir, 'TODO.md')
+  writeFileSync(file, '## 🟡 Todo\n- [ ] **First**\n- [ ] **Second**\n')
+  const store = new Map<string, unknown>()
+  let failRead = false
+  const host = makeFakeOrca({
+    settingsMap: { todoFilePath: file, language: 'en' }, storageMap: store,
+    storageGetError: () => failRead ? new Error('read failure') : null
+  })
+  const set = host.storage.set
+  let fail = false
+  host.storage.set = async (key, value) => {
+    if (key.startsWith('dispatchChats:')) {
+      if (fail) throw new Error('disk full')
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+    return set(key, value)
+  }
+  let sent = 0
+  const ctrl = createTodoController(host, async (args) => {
+    const result = args[0] === 'bot' ? { bots: [{ name: 'dev-bot' }] }
+      : { to_handle: 'orca_session_id:11111111-2222-3333-4444-' + String(++sent).padStart(12, '0') }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  })
+  try {
+    const { items } = await ctrl.handleLoad({ force: true })
+    const input = { expectedFilePath: file, targetBot: 'dev-bot', instruction: 'Review', intent: 'delegate' as const }
+    const [a, b, batch] = await Promise.all([
+      ...items.map((item) => ctrl.notifyAgent({ ...input, itemId: item.id })),
+      ctrl.notifyAgent({ ...input, targetBot: 'secretary' })
+    ])
+    const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+    const read = () => store.get(key) as LedgerChatBindings
+    assert.equal(read().items[items[0].id]['dev-bot'].chatId, a.chatId)
+    assert.equal(read().items[items[1].id]['dev-bot'].chatId, b.chatId)
+    assert.equal(read().batchSync.secretary.chatId, batch.chatId)
+    const before = JSON.stringify(read())
+    fail = true
+    const result = await ctrl.notifyAgent({ ...input, itemId: items[0].id })
+    assert.equal(result.ok, true)
+    assert.equal(result.warning, true)
+    assert.match(result.message, /Sent to dev-bot.*failed to save local link.*do not resend/i)
+    assert.equal(sent, 4)
+    assert.equal(JSON.stringify(read()), before)
+    fail = false
+    failRead = true
+    const failedRead = await ctrl.notifyAgent({ ...input, itemId: items[0].id })
+    assert.ok(failedRead.ok && failedRead.warning)
+    assert.equal(JSON.stringify(read()), before)
+    failRead = false
+    const next = await ctrl.notifyAgent({ ...input, itemId: items[0].id })
+    assert.deepEqual(read().items[items[0].id]['dev-bot'].chatIds, [a.chatId, next.chatId])
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.6: an explicit item number takes precedence over all shared chat IDs', async () => {
+  const bot = 'dev-bot'
+  const row = { owner: { name: bot }, title: 'Shared chat', chat: { id: 'chat-shared', kind: 'chat' }, status: 'working' }
+  const rows = [{ ...row, number: 20, updatedAt: 2 }, { ...row, number: 10, updatedAt: 1 }]
+  const service = createBotService(async (args) => {
+    const result = args[2] === 'list' ? { items: rows } : { item: rows.find((r) => r.number === Number(args[3])) }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  })
+  const saved = { chatId: 'chat-current', chatIds: ['chat-shared'], itemNumbers: [10], updatedAt: 1 }
+  const association = { saved, anchors: new Set<string>() }
+  const list = await service.listRelatedItems(bot, association)
+  assert.deepEqual(list.items.map((i) => i.number), [10])
+  assert.equal(await service.verifyItem(bot, 20, association), null)
+  assert.equal((await service.verifyItem(bot, 10, association))?.number, 10)
+  const legacy = { ...association, saved: { chatId: 'chat-shared', updatedAt: 1 } }
+  assert.equal(await service.verifyItem(bot, 10, legacy), null)
+})
+
+test('v0.6: URL continuation requires a complete, freshly unique item listing at send time', async () => {
+  const url = 'https://example.com/issues/42'
+  const bot = 'dev-bot'
+  const row = { owner: { name: bot }, number: 10, title: 'Follow up', links: [url], status: 'working',
+    chat: { id: 'chat-linked', kind: 'chat' } }
+  const bound = { ...row, number: 20, links: [] }
+  const association = { anchors: new Set([url]), saved: { chatId: 'chat-saved', itemNumbers: [20], updatedAt: 1 } }
+  let page: unknown = { items: [row, bound] }
+  const service = createBotService(async (args) => {
+    const result = args[2] === 'list' ? page : { item: args[3] === '10' ? row : bound }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  })
+  assert.equal((await service.listRelatedItems(bot, association)).items.length, 2)
+  assert.equal((await service.verifyItem(bot, 10, association))?.number, 10)
+  for (page of [
+    { items: [row, bound], nextCursor: 'more' },
+    { items: [row, bound], truncated: true },
+    { items: [row, bound, ...Array.from({ length: 98 }, (_, i) => ({ ...bound, number: 100 + i }))] },
+    { items: [row, bound, { ...row, number: 30 }] }
+  ]) {
+    const list = await service.listRelatedItems(bot, association)
+    assert.ok(list.partial)
+    assert.deepEqual(list.items.map((i) => i.number), [20])
+    assert.equal(await service.verifyItem(bot, 10, association), null)
+    assert.equal((await service.verifyItem(bot, 20, association))?.number, 20)
+  }
+  page = { items: [bound] }
+  assert.equal(await service.verifyItem(bot, 10, association), null)
+})
+
+test('v0.6: migrating to a new chat prunes only the uniquely matched dead alias', async () => {
+  const file = '/tmp/test-ledger.md'
+  const bot = 'dev-bot'
+  const url = 'https://example.com/thread/42'
+  const [item] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Test**: [thread](' + url + ')\n').items
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const legacy = { chatId: 'chat-old', primaryUrl: url, updatedAt: 1, itemNumbers: [10] }
+  const unrelated = { chatId: 'chat-new', updatedAt: 1, itemNumbers: [20] }
+  const storageMap = new Map<string, unknown>()
+  storageMap.set(key, { items: { old: { [bot]: legacy, secretary: legacy }, other: { [bot]: unrelated } } })
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+  const options = { anchors: uniqueAnchors([item]), liveIds: new Set([item.id]) }
+  await store.setItemChat(file, item, bot, 'chat-new', options)
+  const read = () => (storageMap.get(key) as LedgerChatBindings).items
+  assert.equal(read().old[bot], undefined)
+  assert.deepEqual(read().old.secretary, legacy)
+  assert.deepEqual(read().other[bot], unrelated)
+  assert.deepEqual(read()[item.id][bot].chatIds, ['chat-old', 'chat-new'])
+  assert.deepEqual(read()[item.id][bot].itemNumbers, [10])
+
+  storageMap.set(key, { items: { old: { [bot]: legacy }, duplicate: { [bot]: legacy } } })
+  await store.setItemChat(file, item, bot, 'chat-old', options)
+  assert.deepEqual(read().old[bot], legacy)
+  assert.deepEqual(read().duplicate[bot], legacy)
+
+  // 裁剪时只记录迁移来源，后续即使同链接、同会话出现另一个旧键，也不能替代原来源。
+  storageMap.set(key, { items: { old: { [bot]: legacy } } })
+  await store.setItemChat(file, item, bot, 'chat-new', { anchors: options.anchors })
+  const migrated = read()[item.id]
+  assert.deepEqual(read().old[bot], legacy)
+  storageMap.set(key, { items: { [item.id]: migrated, replacement: { [bot]: legacy } } })
+  await store.setItemChat(file, item, bot, 'chat-new', options)
+  assert.deepEqual(read().replacement[bot], legacy)
+})
+
+test('v0.6: closing one linked chat preserves other chats, item numbers and dispatch history across reloads', async () => {
+  const file = '/tmp/test-ledger.md'
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const [item] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Test**\n').items
+  const bot = 'dev-bot'
+  const history = { updatedAt: 2, lastDispatchedAt: 2, lastIntent: 'check', itemNumbers: [10, 11] }
+  const entry = { ...history, chatId: 'chat-c', chatIds: ['chat-a', 'chat-b', 'chat-c'] }
+  const storageMap = new Map<string, unknown>()
+  storageMap.set(key, { items: { [item.id]: { [bot]: entry } } })
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+  const read = async () => (await store.getItemEntries(file, item, new Set(), new Set([item.id])))[bot]
+  await store.clearItemChat(file, item.id, bot, 'chat-a')
+  assert.deepEqual(await read(), { ...entry, chatIds: ['chat-b', 'chat-c'] })
+  await store.clearItemChat(file, item.id, bot, 'chat-c')
+  assert.deepEqual(await read(), { ...history, chatId: 'chat-b', chatIds: ['chat-b'] })
+  await store.clearItemChat(file, item.id, bot, 'chat-b')
+  assert.deepEqual(await read(), { ...history, chatIds: [] })
+  assert.deepEqual(await store.getVisibleItemChats(file, [item]), {})
+})
+
+test('v0.6: chat-only continuation needs a single item in a complete listing', async () => {
+  const bot = 'dev-bot'
+  const url = 'https://example.com/issues/45'
+  const row = { number: 10, title: 'Shared chat', owner: { name: bot }, status: 'working',
+    chat: { id: 'chat-shared', kind: 'chat' }, links: [url] }
+  const second = { ...row, number: 20, links: [] }
+  const saved = { chatId: row.chat.id, updatedAt: 1, itemNumbers: [] }
+  const association = { saved, anchors: new Set<string>() }
+  let page: unknown = { items: [row] }
+  const service = createBotService(async (args) => {
+    const result = args[2] === 'list' ? page : { item: args[3] === '10' ? row : second }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  })
+  assert.equal((await service.listRelatedItems(bot, association)).items[0]?.number, 10)
+  assert.equal((await service.verifyItem(bot, 10, association))?.number, 10)
+  for (page of [{ items: [row], nextCursor: 'more' }, { items: [row, second] }]) {
+    assert.deepEqual((await service.listRelatedItems(bot, association)).items, [])
+    assert.equal(await service.verifyItem(bot, 10, association), null)
+  }
+  const withUrl = { saved, anchors: new Set([url]) }
+  assert.deepEqual((await service.listRelatedItems(bot, withUrl)).items.map((i) => i.number), [10])
+  assert.equal((await service.verifyItem(bot, 10, withUrl))?.number, 10)
+  assert.equal(await service.verifyItem(bot, 20, withUrl), null)
+})
+
+test('v0.6: a deferred alias must survive a source update after migration', async () => {
+  const file = '/tmp/test-ledger.md'
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const bot = 'dev-bot'
+  const url = 'https://example.com/issues/8'
+  const [item] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Pending**: [issue](' + url + ')\n').items
+  const old = { primaryUrl: url, chatId: 'chat-first', updatedAt: 1, itemNumbers: [8] }
+  const storageMap = new Map<string, unknown>([[key, { items: { old: { [bot]: old } } }]])
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+  const anchors = uniqueAnchors([item])
+  await store.setItemChat(file, item, bot, 'chat-second', { anchors, liveIds: new Set([item.id]), deferPrune: true })
+  const read = () => (storageMap.get(key) as LedgerChatBindings).items
+  const changed = { ...old, updatedAt: 2, itemNumbers: [8, 9], chatId: 'chat-third' }
+  read().old[bot] = changed
+  await store.setItemChat(file, item, bot, 'chat-second', { anchors, liveIds: new Set([item.id]) })
+  assert.deepEqual(read().old?.[bot], changed)
+  assert.deepEqual(read()[item.id][bot].itemNumbers, [8])
+})
+
+function continuationFixture() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-verify-')))
+  const file = join(dir, 'TODO.md')
+  const url = 'https://example.com/issues/42'
+  const bot = 'dev-bot'
+  const raw = '## 🟡 Todo\n- [ ] **First**\n- [ ] **Second**: [issue](' + url + ') [other](https://example.com/thread/23)\n'
+  writeFileSync(file, raw)
+  const [first, second] = parseTodoMarkdown(raw).items
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const data: LedgerChatBindings = { items: {}, batchSync: {} }
+  const storageMap = new Map<string, unknown>([[key, data]])
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' }, storageMap })
+  const row = { number: 42, title: 'Test', owner: { name: bot }, status: 'working',
+    chat: { id: 'chat-current', kind: 'chat' }, links: [] as string[] }
+  const input = { expectedFilePath: file, itemId: second.id, targetBot: bot, instruction: 'Review',
+    chatMode: 'item' as const, itemNumber: row.number, chatId: row.chat.id }
+  const sent: string[][] = []
+  const state = {
+    chats: () => [{ id: row.chat.id, home: false, closed: false }],
+    bindings: () => (storageMap.get(key) as LedgerChatBindings).items
+  }
+  const ctrl = createTodoController(host, async (args) => {
+    const success = (result: unknown) => ({ ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' })
+    if (args[1] === 'list') return success({ bots: [{ name: bot }] })
+    if (args[1] === 'item') return success(args[2] === 'show' ? { item: row } : { items: [row] })
+    if (args[1] === 'chats') return success({ bot, chats: state.chats() })
+    sent.push(args)
+    return success({})
+  })
+  const cleanup = () => {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return { ctrl, input, state, first, second, bot, sent, row, url, raw, file, cleanup }
+}
+
+test('v0.6: a live TODO with a stale primary URL cannot lend its binding to another TODO', async () => {
+  const { ctrl, input, state, first, second, bot, sent, url, cleanup } = continuationFixture()
+  try {
+    state.bindings()[first.id] = { [bot]: { chatId: input.chatId, primaryUrl: url, updatedAt: 1, itemNumbers: [42] } }
+    const board = await ctrl.handleLoad({ force: true })
+    assert.equal(board.itemChats?.[first.id][bot], input.chatId)
+    assert.equal(board.itemChats?.[second.id], undefined)
+    assert.deepEqual((await ctrl.listRelatedItems(input)).items, [])
+    assert.equal((await ctrl.notifyAgent(input)).ok, false)
+    assert.equal((await ctrl.notifyAgent({ ...input, chatMode: 'reuse' })).ok, false)
+    assert.equal(sent.length, 0)
+  } finally {
+    cleanup()
+  }
+})
+
+test('v0.6: pre-send ledger recheck rejects a newly shared URL despite another unique link', async () => {
+  const { ctrl, input, state, sent, row, raw, file, url, cleanup } = continuationFixture()
+  try {
+    row.links.push(url)
+    await ctrl.handleLoad({ force: true })
+    state.chats = () => {
+      writeFileSync(file, raw + '- [ ] **Third**: [copy](' + url + ')\n')
+      return [{ id: input.chatId, home: false, closed: false }]
+    }
+    assert.equal((await ctrl.notifyAgent(input)).ok, false)
+    assert.match(readFileSync(file, 'utf8'), /Third/)
+    assert.equal(sent.length, 0)
+    assert.deepEqual(state.bindings(), {})
+  } finally {
+    cleanup()
+  }
+})
+
+test('v0.6: preflight drops only confirmed missing chats and returns the prior chat without sending', async () => {
+  const { ctrl, input, state, second, bot, sent, cleanup } = continuationFixture()
+  try {
+    const entry = { chatId: input.chatId, updatedAt: 1, chatIds: ['chat-older', input.chatId], itemNumbers: [42] }
+    state.bindings()[second.id] = { [bot]: entry }
+    await ctrl.handleLoad({ force: true })
+    const reuse = { ...input, chatMode: 'reuse' as const }
+    state.chats = () => { throw new Error('timeout') }
+    assert.equal((await ctrl.notifyAgent(reuse)).ok, false)
+    assert.deepEqual(state.bindings()[second.id][bot], entry)
+    state.chats = () => [{ id: input.chatId, home: true, closed: false }]
+    assert.equal((await ctrl.notifyAgent(reuse)).ok, false)
+    assert.deepEqual(state.bindings()[second.id][bot], entry)
+    for (const chats of [[], [{ id: input.chatId, home: false, closed: true }]]) {
+      state.bindings()[second.id] = { [bot]: entry }
+      state.chats = () => chats
+      const result = await ctrl.notifyAgent(chats.length ? input : reuse)
+      assert.equal(result.ok, false)
+      assert.equal(result.closedChatId, input.chatId)
+      assert.equal(result.board?.itemChats?.[second.id][bot], 'chat-older')
+      assert.deepEqual(state.bindings()[second.id][bot].itemNumbers, [42])
+    }
+    assert.equal(sent.length, 0)
+  } finally {
+    cleanup()
   }
 })

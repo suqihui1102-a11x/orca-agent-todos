@@ -86,6 +86,10 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
     onDispatchTargetChange: actions.setDispatchTarget,
     onDispatchIntentChange: actions.setDispatchIntent,
     onDispatchChatModeChange: actions.setDispatchChatMode,
+    onRefreshRelated: () => {
+      void actions.refreshRelatedItems()
+      boardCtrl.updateDispatchDrawer(actions.t())
+    },
     onDispatchCustomInput: actions.setDispatchCustomInput,
     onDispatchClose: actions.closeDispatch,
     onDispatchSend: (itemId) => void actions.sendDispatch(itemId)

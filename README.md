@@ -31,7 +31,10 @@ When Orca bots run scheduled automations or `Look around` sweeps, their findings
 - **Bidirectional Markdown sync (0 tokens on routine edits)**: Every checkbox toggle, new task, priority/In-Progress shift, and owner note writes atomically to your configured Markdown file (default `~/orca/TODO.md`). When your bot updates the file on disk, the panel and status bar refresh in real time via `fs.watch`.
 - **Two-way agent awareness with explicit intent boundaries**:
   - **Passive (0 tokens)**: Bots read your latest checked items and `📝 Note:` lines on their next scheduled run.
-  - **Active (one click)**: Click **Notify `<bot>`** on the pending-edit banner to push a concise summary of your edits, or open **Send to Agent** on any card with explicit intents (**Check status** read-only, **Handoff / Investigate**, **Draft reply**, or **Custom**), transparent recipient selection, 1-click direct switch to the suggested bot, and optional **Move to In Progress & log dispatch note** (`HH:MM Dispatched to <bot>`) automatically on handoff via `orca orchestration send`.
+  - **Notify** shares manual edits with the default bot for awareness only. It asks the bot to avoid starting work or forwarding tasks.
+- **Direct dispatch and continuity (v0.6.0)**: Keep commitments in `TODO.md` and execution and review in Bot Inbox. **Send to Agent** selects the verified suggested bot, then a verified previous recipient, then the default. Fresh suggestions default to **Follow up**. Existing work defaults to a read-only **Check status**.
+  - The drawer checks up to 100 open items on demand for the selected bot. It uses saved bindings or unique message, thread, PR, MR or issue links. Continue an item, reuse the last chat or start a **New sub-task**. Home items are view-only. Refresh if the status is unavailable or incomplete.
+  - Click the **Sent to** badge to reopen the chat. Dispatch history stays in local plugin storage. An automatic move to **In Progress** leaves owner notes intact and adds no pending sync.
 - **Smart urgent desktop alerts**: Optional native notification whenever an external bot appends 🔴 Urgent items (individual alerts for 1–2 items, automatically aggregated into 1 summary for batches of 3+).
 - **Native Dark & Light themes + Bilingual UI**: Automatically matches Orca's color scheme (`--orca-*` CSS variables) and UI locale (`Auto` / `English` / `简体中文`, synced between panel and status bar).
 
@@ -71,7 +74,7 @@ All paths and bots are **100% configurable** — either from **Orca Settings →
 | Setting | Default | Description |
 | --- | --- | --- |
 | `todoFilePath` | `~/orca/TODO.md` | Path to your shared Markdown TODO file (`~` expands to your home directory; auto-created on first write). |
-| `defaultBot` | *(auto-detect)* | Default bot name for edit-sync notifications and quick dispatch. Leave blank to prefer `secretary` or your first Orca bot. |
+| `defaultBot` | *(auto-detect)* | Bot for edit notifications and fallback dispatch. Leave blank to prefer `secretary` or your first Orca bot. |
 | `language` | `auto` | `auto` (follow Orca locale), `en`, or `zh-CN`. |
 | `notifyOnUrgent` | `true` | Send a desktop notification when an external agent adds a new 🔴 Urgent task. |
 | `pollIntervalSec` | `5` | Safety fallback poll interval (2–120s) alongside `fs.watch`. |
@@ -89,13 +92,13 @@ Agent Todos reads and preserves standard GitHub-flavored task lists organized in
 
 ## 🔴 Urgent / Needs Reply
 
-- [ ] `[12-15 18:30]` **Investigate p99 latency spike** (#release-ops · Alex): Request `req_8f2a9c` retry loop · assign `backend` → [Thread](https://example.com/thread/1)
+- [ ] `[12-15 18:30]` **Investigate p99 latency spike** (#release-ops): Request `req_8f2a9c` retry loop · assign `backend` → [Thread](https://example.com/thread/1)
   - 📝 Note: Check dedupe key fix before tomorrow standup.
 
 ## 🔵 In Progress
 
-- [ ] `[12-15 14:20]` **Verify canary route fallback** (#ops · Sam): Dispatched for trace check · assign `backend`
-  - 📝 Note: 14:25 Dispatched to backend
+- [ ] `[12-15 14:20]` **Verify canary route fallback** (#ops): Dispatched for trace check · assign `backend`
+  - 📝 Note: Confirm the rollback plan before rollout.
 
 ## 🟡 Todo & Suggested Handoffs
 

@@ -192,7 +192,7 @@ export function createBoardController(
     const cacheable = !isEditing && !isDispatchingThis && !isMenuOpen && !isConfirmingThis
     const cacheKey = `${boundFilePath}:${item.id}`
     const chatTarget = resolveItemChatTarget(item, state.board)
-    const chatSig = `${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
+    const chatSig = `${state.board?.lastDispatches?.[item.id]?.at ?? ''}:${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
     const sig = `${locale}|${item.rev}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}|${chatSig}`
 
     if (cacheable) {
@@ -350,7 +350,13 @@ export function createBoardController(
     }
     const view = deriveBoardView(state.board)
     const nextDrawer = buildDispatchDrawer(item, state, view.verifiedBots, s, handlers.card)
+    const focused = existingDrawer.querySelector<HTMLTextAreaElement>('textarea:focus')
     existingDrawer.replaceWith(nextDrawer)
+    if (focused) {
+      const next = nextDrawer.querySelector('textarea')!
+      next.focus({ preventScroll: true })
+      next.setSelectionRange(focused.selectionStart, focused.selectionEnd)
+    }
   }
 
   function render(s: Strings): void {

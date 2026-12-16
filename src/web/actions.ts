@@ -1,6 +1,6 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import type { DispatchChatMode, DispatchIntent, LanguageMode, TodoBoard, TodoItem, TodoLink, TodoSection } from '../protocol'
-import { deriveBoardView, parseQuickCapture, resolveItemChatTarget } from './selectors'
+import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
+import { deriveBoardView, initialDispatchTarget, parseQuickCapture, resolveItemChatTarget } from './selectors'
 import {
   createDefaultCollapsedSections,
   createEmptyDraft,
@@ -30,14 +30,10 @@ const VALID_HTTP_URL_RE = /^https?:\/\/\S+$/i
 const COLLAPSED_SECTIONS_KEY = 'ui.collapsedSections'
 const COLLAPSIBLE_SECTIONS: readonly TodoSection[] = ['urgent', 'doing', 'todo']
 
-function computePresetText(item: TodoItem, targetBot: string, intent: DispatchIntent, s: Strings): string {
+function computePresetText(intent: DispatchIntent, s: Strings): string {
   if (intent === 'check') return s.presetCheckText
   if (intent === 'draft') return s.presetDraftText
-  if (intent === 'delegate') {
-    return item.suggestedBot && item.suggestedBot !== targetBot
-      ? s.presetDelegateText(item.suggestedBot)
-      : s.presetDirectFollowupText
-  }
+  if (intent === 'delegate') return s.presetDirectFollowupText
   return ''
 }
 
@@ -120,9 +116,54 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
-  function defaultChatModeFor(itemId: string | null, bot: string): DispatchChatMode {
-    if (!itemId || !bot) return 'new'
-    return state.board?.itemChats?.[itemId]?.[bot] ? 'reuse' : 'new'
+  let relatedRequest = 0
+
+  function applyDispatchDefaults(item: TodoItem): void {
+    const { items, savedChatActive, error, partial } = state.relatedItems
+    const canReuse = !!state.dispatchSavedChatId && savedChatActive !== false
+    if (!state.dispatchModeTouched) {
+      const linked = items.find(canContinueItem)
+      state.dispatchItemNumber = linked?.number
+      state.dispatchChatMode = linked ? 'item' : canReuse ? 'reuse' : 'new'
+    }
+    if (state.dispatchIntentTouched) return
+    const suggested = item.suggestedBot && item.suggestedBot === state.dispatchTarget &&
+      state.board?.availableBots.includes(item.suggestedBot)
+    const fresh = !item.checked && !canReuse && !items.some(isOpenItem) && !error && !partial
+    state.dispatchIntent = suggested && fresh ? 'delegate' : 'check'
+    if (!state.dispatchMoveToDoingTouched) state.dispatchMoveToDoing = state.dispatchIntent === 'delegate'
+    state.dispatchText = computePresetText(state.dispatchIntent, t())
+  }
+
+  async function refreshRelatedItems(): Promise<void> {
+    const request = ++relatedRequest
+    const { dispatchId: itemId, dispatchTarget: targetBot, dispatchFilePath: expectedFilePath, dispatchGen } = state
+    const item = state.board?.items.find((i) => i.id === itemId)
+    if (!itemId || !item || !targetBot || !state.board?.availableBots.includes(targetBot) || state.board.truncatedMeta) {
+      state.relatedLoading = false
+      return
+    }
+    state.relatedLoading = true
+    state.dispatchSavedChatId = state.board.itemChats?.[item.id]?.[targetBot] || ''
+    let result
+    try {
+      result = await orca.plugin.request('todos.listRelatedItems', { itemId, targetBot, expectedFilePath })
+    } catch {
+      result = { items: [], partial: false, error: true }
+    }
+    if (request !== relatedRequest || state.dispatchGen !== dispatchGen || state.dispatchId !== itemId) return
+    state.relatedLoading = false
+    state.relatedItems = result
+    applyDispatchDefaults(item)
+    ui.updateDispatchDrawer()
+  }
+
+  function initDispatchTarget(item: TodoItem, bot: string): void {
+    state.dispatchTarget = bot
+    state.dispatchSavedChatId = state.board?.itemChats?.[item.id]?.[bot] || ''
+    state.relatedItems = { items: [], partial: false, error: false }
+    applyDispatchDefaults(item)
+    void refreshRelatedItems()
   }
 
   function finishBusy(): void {
@@ -253,7 +294,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.renderToast()
     try {
       const next = await orca.plugin.request('todos.load', { force, clientLocale: currentClientLocale() })
-      acceptSnapshot(next, mySeq)
+      const prevBoard = state.board
+      if (acceptSnapshot(next, mySeq)) syncDispatchAfterDiscovery(prevBoard, next)
     } catch (e) {
       if (mySeq === state.loadReqSeq) {
         showToast({ message: `Load failed: ${e instanceof Error ? e.message : String(e)}` })
@@ -267,6 +309,22 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ui.renderToast()
       }
     }
+  }
+
+  // 手动刷新、普通广播与裁剪后的回拉共用发现逻辑，避免在后续台账刷新时重复查询。
+  function syncDispatchAfterDiscovery(prev: TodoBoard | null, next: TodoBoard): void {
+    if (!state.dispatchId || state.dispatchFilePath !== next.filePath || next.truncatedMeta || !next.availableBots.length) return
+    if (state.dispatchTarget && prev?.availableBots.length) return
+    const item = next.items.find((i) => i.id === state.dispatchId)
+    if (!item) return
+    const target = initialDispatchTarget(item, next, deriveBoardView(next).verifiedBots)
+    if (target !== state.dispatchTarget) {
+      state.dispatchTargetChangedNotice = state.dispatchIntent === 'custom'
+      // 新子项不绑定具体 Bot，发现完成后仍尊重用户的显式选择。
+      if (state.dispatchChatMode !== 'new') state.dispatchModeTouched = false
+    }
+    initDispatchTarget(item, target)
+    ui.updateDispatchDrawer()
   }
 
   function handleBoardBroadcast(nextBoard: TodoBoard): void {
@@ -303,6 +361,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         .request('todos.load', { force: false, clientLocale: currentClientLocale() })
         .then((fullResp) => {
           if (fullResp.filePath === expectedPath && acceptSnapshot(fullResp, mySeq)) {
+            syncDispatchAfterDiscovery(prevBoard, fullResp)
             if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
               ui.renderBoard()
             }
@@ -316,7 +375,6 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
 
     if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
-    const prevBotsLen = prevBoard?.availableBots.length ?? 0
     state.board = nextBoard
     state.loading = false
     syncQuickCaptureForPath(nextBoard.filePath)
@@ -347,26 +405,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       return
     }
 
-    // 异步 Bot 发现完成后，若派发抽屉正打开且尚未拿到默认收件人，补齐目标并刷新下拉选项（保留手写指令）
-    if (state.dispatchId && !nextBoard.truncatedMeta) {
-      const botsBecameAvailable = prevBotsLen === 0 && nextBoard.availableBots.length > 0
-      const resolved = nextBoard.effectiveDefaultBot || nextBoard.availableBots[0] || ''
-      if ((!state.dispatchTarget && resolved) || botsBecameAvailable) {
-        if (!state.dispatchTarget && resolved) {
-          state.dispatchTarget = resolved
-          state.dispatchChatMode = defaultChatModeFor(state.dispatchId, resolved)
-          const item = nextBoard.items.find((i) => i.id === state.dispatchId)
-          if (item && !state.dispatchManualEdited) {
-            const nextIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== resolved ? 'delegate' : state.dispatchIntent
-            state.dispatchIntent = nextIntent
-            state.dispatchMoveToDoing = nextIntent === 'delegate'
-            state.dispatchText = computePresetText(item, resolved, nextIntent, t())
-          }
-        }
-        ui.updateDispatchDrawer()
-        return
-      }
-    }
+    syncDispatchAfterDiscovery(prevBoard, nextBoard)
 
     const typingInlineNote =
       typeof document !== 'undefined' && Boolean(document.activeElement?.closest('.inline-note-wrap'))
@@ -534,11 +573,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       return
     }
     stashCurrentDraft()
-    const s = t()
-    const view = deriveBoardView(state.board)
-    // 选项 3A：默认选中配置的默认 Bot（如 secretary），旁边提供 1-click「直发 <suggestedBot>」
-    const defBot = state.board?.effectiveDefaultBot || view.verifiedBots[0] || ''
-    const initialIntent: DispatchIntent = item.suggestedBot && item.suggestedBot !== defBot ? 'delegate' : 'check'
+    const target = initialDispatchTarget(item, state.board, deriveBoardView(state.board).verifiedBots)
 
     state.dispatchGen++
     state.dispatchId = item.id
@@ -554,55 +589,46 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.settingsOpen = false
     state.menuOpenId = null
     state.confirmDelete = null
-    state.dispatchTarget = defBot
-    state.dispatchIntent = initialIntent
-    state.dispatchChatMode = defaultChatModeFor(item.id, defBot)
-    state.dispatchMoveToDoing = initialIntent === 'delegate'
-    state.dispatchText = computePresetText(item, defBot, initialIntent, s)
-    state.dispatchManualEdited = false
+    state.dispatchIntentTouched = false
+    state.dispatchModeTouched = false
+    state.dispatchMoveToDoingTouched = false
     state.dispatchTargetChangedNotice = false
+    initDispatchTarget(item, target)
     ui.syncQuickCapture()
     ui.renderBoard()
   }
 
   function setDispatchTarget(bot: string): void {
-    const s = t()
     const item = state.board?.items.find((i) => i.id === state.dispatchId)
-    state.dispatchTarget = bot
-    state.dispatchChatMode = defaultChatModeFor(state.dispatchId, bot)
-    if (item && !state.dispatchManualEdited) {
-      // 未手工修改指令时，切换接收人自动同步意图文案（杜绝“让 xiaoer 转交给 xiaoer”）
-      state.dispatchText = computePresetText(item, bot, state.dispatchIntent, s)
-      state.dispatchTargetChangedNotice = false
-    } else if (state.dispatchManualEdited) {
-      // 手工修改过则保留原文并显式提醒用户复核
-      state.dispatchTargetChangedNotice = true
-    }
+    if (!item || state.dispatchTarget === bot) return
+    state.dispatchTargetChangedNotice = state.dispatchIntent === 'custom'
+    state.dispatchModeTouched = false
+    initDispatchTarget(item, bot)
     ui.updateDispatchDrawer()
   }
 
   function setDispatchIntent(intent: DispatchIntent): void {
-    const s = t()
-    const item = state.board?.items.find((i) => i.id === state.dispatchId)
+    state.dispatchIntentTouched = true
     state.dispatchIntent = intent
+    state.dispatchMoveToDoingTouched = false
     state.dispatchMoveToDoing = intent === 'delegate'
-    state.dispatchManualEdited = false
     state.dispatchTargetChangedNotice = false
-    if (item) {
-      state.dispatchText = computePresetText(item, state.dispatchTarget, intent, s)
-    }
+    state.dispatchText = computePresetText(intent, t())
     ui.updateDispatchDrawer()
   }
 
-  function setDispatchChatMode(mode: DispatchChatMode): void {
+  function setDispatchChatMode(mode: DispatchChatMode, number?: number): void {
+    state.dispatchModeTouched = true
     state.dispatchChatMode = mode
+    state.dispatchItemNumber = number
     ui.updateDispatchDrawer()
   }
 
   function setDispatchCustomInput(text: string): void {
     state.dispatchText = text
-    state.dispatchManualEdited = true
+    state.dispatchIntentTouched = true
     state.dispatchIntent = 'custom'
+    if (!state.dispatchMoveToDoingTouched) state.dispatchMoveToDoing = false
     state.dispatchTargetChangedNotice = false
   }
 
@@ -773,10 +799,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
             intent: 'check',
             chatMode: 'new',
             // 仅销掉本次新建产生的单条变更 ID，保留其他未通知编辑
-            ackChangeId: nextBoard.lastMutatedChangeId
+            ackChangeId: nextBoard.lastMutatedChangeId,
+            ...(nextBoard.truncated ? { boardTruncated: true } : {})
           })
           if (res.board) acceptSnapshot(res.board)
-          showToast({ message: res.ok ? s.toastSynced(targetBot) : s.toastSavedNotifyFailed(res.message) }, 4500)
+          showToast({ message: res.warning ? res.message : res.ok ? s.toastSynced(targetBot) : s.toastSavedNotifyFailed(res.message) }, 4500)
         } catch (err) {
           showToast({ message: s.toastSavedNotifyFailed(err instanceof Error ? err.message : String(err)) }, 4500)
         }
@@ -995,7 +1022,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   async function sendDispatch(itemId: string): Promise<void> {
-    if (state.dispatching || !state.dispatchTarget) return
+    if (state.dispatching || state.relatedLoading || state.dispatchId !== itemId || !state.dispatchTarget) return
     if (state.board?.truncatedMeta) {
       showToast({ message: t().truncatedMetaHint }, 5000)
       return
@@ -1006,8 +1033,13 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const filePath = state.dispatchFilePath || state.board?.filePath
     const instruction = state.dispatchText.trim()
     const intent = state.dispatchIntent
-    const savedChatId = state.board?.itemChats?.[itemId]?.[targetBot] || ''
-    const chatMode: DispatchChatMode = state.dispatchChatMode === 'reuse' && savedChatId ? 'reuse' : 'new'
+    const chatMode = state.dispatchChatMode
+    const linked = state.relatedItems.items.find((i) => i.number === state.dispatchItemNumber && canContinueItem(i))
+    if ((chatMode === 'item' && !linked) || (chatMode === 'reuse' &&
+        (!state.dispatchSavedChatId || state.relatedItems.savedChatActive === false))) {
+      showToast({ message: t().routeUnavailable })
+      return
+    }
     const moveToDoing = state.dispatchMoveToDoing
 
     activeDispatchRequests++
@@ -1022,9 +1054,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         instruction,
         intent,
         chatMode,
-        ...(chatMode === 'reuse' && savedChatId ? { chatId: savedChatId } : {}),
-        moveToDoing,
-        appendDelegationNote: moveToDoing
+        ...(chatMode === 'reuse' ? { chatId: state.dispatchSavedChatId } : {}),
+        ...(chatMode === 'item' && linked ? { itemNumber: linked.number, chatId: linked.chatId } : {}),
+        ...(state.board?.truncated ? { boardTruncated: true } : {}),
+        moveToDoing
       })
       if (res.board) applyBoardResponse(res.board)
       if (res.ok) {
@@ -1041,8 +1074,19 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
             state.activeId = res.board.lastMutatedId
           }
         }
-        showToast({ message: `✓ ${res.message}` })
+        showToast({ message: res.warning ? res.message : `✓ ${res.message}` }, res.warning ? 6500 : undefined)
       } else {
+        if (res.closedChatId && state.dispatchGen === myGen && state.dispatchId === itemId &&
+            state.dispatchTarget === targetBot && state.board?.filePath === filePath) {
+          const saved = state.board?.itemChats?.[itemId]?.[targetBot]
+          if (saved !== state.dispatchSavedChatId) state.relatedItems.savedChatActive = undefined
+          state.dispatchSavedChatId = saved && saved !== res.closedChatId ? saved : ''
+          state.relatedItems.items = state.relatedItems.items.filter((i) => i.chatId !== res.closedChatId)
+          if (state.dispatchChatMode === chatMode && state.dispatchItemNumber === linked?.number) {
+            state.dispatchItemNumber = undefined
+            state.dispatchChatMode = state.dispatchSavedChatId && state.relatedItems.savedChatActive !== false ? 'reuse' : 'new'
+          }
+        }
         showToast({ message: res.message }, 5000)
       }
     } catch (e) {
@@ -1082,7 +1126,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedChangeIds
       })
       if (res.board) applyBoardResponse(res.board)
-      showToast({ message: res.ok ? s.toastSynced(boundBot) : res.message }, 4200)
+      showToast({ message: res.ok && !res.warning ? s.toastSynced(boundBot) : res.message }, 4200)
     } catch (e) {
       showToast({ message: `Sync failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
@@ -1366,6 +1410,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     setDispatchTarget,
     setDispatchIntent,
     setDispatchChatMode,
+    refreshRelatedItems,
     setDispatchCustomInput,
     closeDispatch,
     sendDispatch,

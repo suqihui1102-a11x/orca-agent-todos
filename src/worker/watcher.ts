@@ -15,7 +15,7 @@ export interface WatcherHooks {
  */
 export function createLedgerWatcher(hooks: WatcherHooks) {
   let watcher: FSWatcher | null = null
-  let watcherDir = ''
+  let watchedPath = ''
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let tickRunning = false
@@ -53,37 +53,45 @@ export function createLedgerWatcher(hooks: WatcherHooks) {
         // ignore
       }
       watcher = null
-      watcherDir = ''
+      watchedPath = ''
     }
   }
 
-  function ensureWatcher(): void {
+  function ensureWatcher(fileOnly = false): void {
     if (stopped || disposed) return
     const targetPath = hooks.getTargetPath()
     const dir = dirname(targetPath)
-    if (watcher && watcherDir === dir) return
+    if (watcher && (watchedPath === dir || watchedPath === targetPath)) return
     closeWatcher()
-    if (!existsSync(dir)) return
+    const path = fileOnly ? targetPath : dir
+    if (!existsSync(path)) return
     try {
-      watcher = watch(dir, (_eventType, filename) => {
-        if (stopped || disposed) return
-        if (filename) {
-          const expectedName = basename(hooks.getTargetPath())
-          if (String(filename) !== expectedName) return
-        }
+      const current = watch(path, (eventType, filename) => {
+        if (stopped || disposed || watcher !== current) return
+        if (!fileOnly && filename && String(filename) !== basename(hooks.getTargetPath())) return
+        if (fileOnly && eventType === 'rename') closeWatcher()
         if (debounceTimer) clearTimeout(debounceTimer)
         debounceTimer = setTimeout(() => {
           debounceTimer = null
+          // 文件被原子替换后，旧监听仍指向原 inode。
+          if (fileOnly) ensureWatcher(true)
           scheduleBackgroundTick()
         }, 220)
       })
-      watcher.on('error', () => {
-        // 清空失效句柄，使下一次保底轮询可自动重建监听而不是永久退化
+      current.on('error', () => {
+        if (watcher !== current) return
         closeWatcher()
+        if (!fileOnly) {
+          ensureWatcher(true)
+          // 异步报告目录监听失败之前可能已发生写入，补读一次。
+          scheduleBackgroundTick()
+        }
       })
-      watcherDir = dir
+      watcher = current
+      watchedPath = path
     } catch {
-      // 轮询兜底
+      // 目录事件不可用时监听单文件，两者均不可用则保留原轮询。
+      if (!fileOnly) ensureWatcher(true)
     }
   }
 

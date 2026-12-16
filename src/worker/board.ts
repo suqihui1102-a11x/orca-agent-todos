@@ -12,6 +12,7 @@ export interface BoardExtras {
   lastMutatedChangeId?: string
   legacyPendingCount?: number
   itemChats?: Record<string, Record<string, string>>
+  lastDispatches?: TodoBoard['lastDispatches']
   conflict?: string
   configWarning?: string
   storageError?: string
@@ -42,6 +43,7 @@ export function buildBoardObject(
     availableBots: bots,
     effectiveDefaultBot,
     ...(extra.itemChats && Object.keys(extra.itemChats).length > 0 ? { itemChats: extra.itemChats } : {}),
+    ...(extra.lastDispatches ? { lastDispatches: extra.lastDispatches } : {}),
     config: { ...config },
     ...(extra.lastMutatedId ? { lastMutatedId: extra.lastMutatedId } : {}),
     ...(extra.lastMutatedRev ? { lastMutatedRev: extra.lastMutatedRev } : {}),
@@ -63,6 +65,7 @@ export function observableFingerprint(b: TodoBoard): string {
     b.availableBots,
     b.effectiveDefaultBot,
     b.itemChats ?? null,
+    b.lastDispatches ?? null,
     b.config,
     b.error ?? '',
     b.configWarning ?? '',
@@ -98,6 +101,7 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     availableBots: candidate.availableBots.slice(0, 50).map((b) => b.slice(0, 64)),
     effectiveDefaultBot: candidate.effectiveDefaultBot.slice(0, 64),
     itemChats: undefined,
+    lastDispatches: undefined,
     config: clampConfigForFallback(candidate.config),
     ...(candidate.error ? { error: candidate.error.slice(0, 512) } : {}),
     ...(candidate.configWarning ? { configWarning: candidate.configWarning.slice(0, 512) } : {}),

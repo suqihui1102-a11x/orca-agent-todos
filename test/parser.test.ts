@@ -14,7 +14,7 @@ test('round-trips both English and Chinese TODO Markdown without losing links, b
 
 ## 🔴 Urgent / Needs Reply
 
-- [ ] \`[12-15 18:30]\` **Investigate p99 latency spike** (#ops · Alex): Request \`req_8f2a9c\` retry loop · assign \`backend\` → [Thread](https://example.com/t/1)
+- [ ] \`[12-15 18:30]\` **Investigate p99 latency spike** (#ops · Owner): Request \`req_8f2a9c\` retry loop · assign \`backend\` → [Thread](https://example.com/t/1)
   - 📝 Note: Check dedupe key before standup
 
 ## 🟡 Todo & Suggested Handoffs
@@ -44,7 +44,7 @@ test('round-trips both English and Chinese TODO Markdown without losing links, b
 
 ## 🔴 需立即回复 / 拍板
 
-- [ ] \`[12-15 18:33]\` **排查服务超时**（项目群 · 张三）：检查队列积压 · 建议交 \`backend\` → [原话题](https://example.com/t/2)
+- [ ] \`[12-15 18:33]\` **排查服务超时**（项目群 · 用户甲）：检查队列积压 · 建议交 \`backend\` → [原话题](https://example.com/t/2)
   - 📝 老板备注：明早会前给结论
 
 ## 🟡 待办与建议委派
@@ -65,7 +65,7 @@ test('round-trips both English and Chinese TODO Markdown without losing links, b
 })
 
 test('preserves custom sections, prose, tables, and fenced code blocks verbatim on write-back', () => {
-  const doc = `\uFEFF# Team Ledger\r\n\r\n> Last updated: 2026-12-15 10:00 (+00:00)\r\n\r\n## 🔴 Urgent / Needs Reply\r\n\r\n- [ ] **Real urgent task**: Fix lock\r\n\r\n\`\`\`markdown\r\n## 🔴 Urgent / Needs Reply\r\n- [ ] **Fenced example task**: Must not become real\r\n\`\`\`\r\n\r\n## Project Architecture Notes\r\n\r\n| Service | Owner |\r\n| --- | --- |\r\n| API | Alice |\r\n\r\n- [ ] Custom section checklist stays untouched\r\n\r\n~~~\r\n- [ ] Tilde fenced example\r\n~~~\r\n\r\n## 🟡 Todo & Suggested Handoffs\r\n\r\n- [ ] **Normal task**: Write tests\r\n`
+  const doc = `\uFEFF# Team Ledger\r\n\r\n> Last updated: 2026-12-15 10:00 (+00:00)\r\n\r\n## 🔴 Urgent / Needs Reply\r\n\r\n- [ ] **Real urgent task**: Fix lock\r\n\r\n\`\`\`markdown\r\n## 🔴 Urgent / Needs Reply\r\n- [ ] **Fenced example task**: Must not become real\r\n\`\`\`\r\n\r\n## Project Architecture Notes\r\n\r\n| Service | Owner |\r\n| --- | --- |\r\n| API | Owner |\r\n\r\n- [ ] Custom section checklist stays untouched\r\n\r\n~~~\r\n- [ ] Tilde fenced example\r\n~~~\r\n\r\n## 🟡 Todo & Suggested Handoffs\r\n\r\n- [ ] **Normal task**: Write tests\r\n`
   const parsed = parseTodoMarkdown(doc, 'en')
   assert.equal(parsed.items.length, 2)
   assert.equal(parsed.items[0].title, 'Real urgent task')
@@ -73,7 +73,7 @@ test('preserves custom sections, prose, tables, and fenced code blocks verbatim 
 
   const written = serializeTodoMarkdown(parsed.items, '2026-12-15 11:00 (+00:00)', 'en', parsed)
   assert.ok(written.includes('## Project Architecture Notes'))
-  assert.ok(written.includes('| API | Alice |'))
+  assert.ok(written.includes('| API | Owner |'))
   assert.ok(written.includes('- [ ] Custom section checklist stays untouched'))
   assert.ok(written.includes('**Fenced example task**'))
   assert.ok(written.includes('Tilde fenced example'))
@@ -395,7 +395,7 @@ test('v0.5.0: parses & serializes In Progress (doing) cleanly, omits empty doing
 
   // 将第一条移入 doing：自动生成 `## 🔵 进行中 / 跟进中` 且位于 `## 🟢` 之前
   const moved = p0.items.map((it, idx) =>
-    idx === 0 ? { ...it, section: 'doing' as const, note: '13:30 已派 xiaoer 跟进' } : it
+    idx === 0 ? { ...it, section: 'doing' as const, note: '13:30 已派 dev-bot 跟进' } : it
   )
   const withDoing = serializeTodoMarkdown(moved, '2026-12-16 13:31 (+08:00)', 'zh', p0)
   const idxDoing = withDoing.indexOf('## 🔵 进行中 / 跟进中')
@@ -406,7 +406,7 @@ test('v0.5.0: parses & serializes In Progress (doing) cleanly, omits empty doing
   const doingItem = reparsed.items.find((i) => i.title === '线上排查')!
   assert.equal(doingItem.section, 'doing')
   assert.equal(doingItem.checked, false)
-  assert.equal(doingItem.note, '13:30 已派 xiaoer 跟进')
+  assert.equal(doingItem.note, '13:30 已派 dev-bot 跟进')
 
   // 英文标题同样识别，且不误伤自定义普通标题（如 Things worth doing someday）
   const enDoc = `# Ledger\n\n## 🔵 In Progress\n\n- [ ] **Active rollout**\n\n## Things worth doing someday\n\n- [x] Custom prose checklist\n`

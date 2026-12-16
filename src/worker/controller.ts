@@ -16,6 +16,9 @@ import {
 } from '../parser'
 import type {
   LanguageMode,
+  ListRelatedItemsInput,
+  RelatedItemsResult,
+  TodoItem,
   NotifyAgentInput,
   NotifyAgentResult,
   OpenChatInput,
@@ -38,8 +41,9 @@ import {
   POST_MAX_BYTES,
   RESPONSE_MAX_BYTES
 } from './board'
+import { canContinueItem } from '../protocol'
 import { createBotService, extractDelegatedBotFromNote, findHomeBotChat, findMatchingBotChat, type BotChatSummary } from './bots'
-import { createDispatchChatStore } from './chats'
+import { createDispatchChatStore, isItemAnchor, uniqueAnchors } from './chats'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import {
   applyDeleteMutation,
@@ -268,7 +272,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       {
         snapshotVersion: nextVer,
         legacyPendingCount: legacyPending.length,
-        itemChats,
+        ...itemChats,
         configWarning,
         storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
       }
@@ -435,8 +439,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         const mutatedItem = reparsed.items.find((i) => i.id === lastMutatedId)
         await chatStore.migrateItemChats(ledgerPath, outcome.trackInputId, lastMutatedId, {
           title: mutatedItem?.title,
-          primaryUrl: mutatedItem?.links[0]?.url
-        })
+          primaryUrl: mutatedItem?.links.find((l) => isItemAnchor(l.url))?.url
+        }).catch((e) => orca.log('Failed to migrate chat binding: ' + String(e)))
       }
 
       const [pendingResult, legacyPending, itemChats] = await Promise.all([
@@ -463,7 +467,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           lastMutatedRev,
           lastMutatedChangeId: pendingResult.addedId,
           legacyPendingCount: legacyPending.length,
-          itemChats,
+          ...itemChats,
           configWarning,
           storageError: pendingResult.storageError
         }
@@ -592,6 +596,38 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     return { ok: false, error: 'Unsupported platform for opening file externally.' }
   }
 
+  async function itemAssociation(ledgerPath: string, items: TodoItem[], item: TodoItem, targetBot: string) {
+    const unique = uniqueAnchors(items)
+    const liveIds = new Set(items.map((i) => i.id))
+    const saved = (await chatStore.getItemEntries(ledgerPath, item, unique, liveIds))[targetBot]
+    const anchors = new Set(item.links.map((l) => l.url).filter((url) => unique.has(url)))
+    return { saved, anchors }
+  }
+
+  async function listRelatedItems(input: ListRelatedItemsInput): Promise<RelatedItemsResult> {
+    const unavailable = { items: [], partial: false, error: true }
+    try {
+      await ensureInitialized()
+      const { targetBot } = input
+      if (!targetBot || targetBot.startsWith('-') || !(await botsService.discover()).includes(targetBot)) return unavailable
+      const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+      if (snap.error || input.expectedFilePath !== snap.targetPath) return unavailable
+      const { items } = parseCached(snap)
+      const item = items.find((i) => i.id === input.itemId)
+      if (!item) return unavailable
+      const association = await itemAssociation(snap.targetPath, items, item, targetBot)
+      const [result, status] = await Promise.all([
+        botsService.listRelatedItems(targetBot, association),
+        association.saved?.chatId ? botsService.chatStatus(targetBot, association.saved.chatId) : undefined
+      ])
+      if (status === 'unknown') result.error = true
+      const savedChatActive = !status || status === 'unknown' ? undefined : status === 'active'
+      return { ...result, savedChatActive }
+    } catch {
+      return unavailable
+    }
+  }
+
   async function openChat(input: OpenChatInput): Promise<OpenChatResult> {
     await ensureInitialized()
     const bots = await botsService.discover(false)
@@ -621,49 +657,32 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           board: responseBoard
         }
       }
-      const saved = await chatStore.findBestItemChat(ledgerPath, item, input.bot?.trim() || undefined)
-      return { ok: true as const, ledgerPath, isZh, item, saved }
+      const unique = uniqueAnchors(parsed.items)
+      const anchors = new Set(item.links.map((l) => l.url).filter((url) => unique.has(url)))
+      const entries = input.chatId ? {} : await chatStore.getItemEntries(
+        ledgerPath, item, unique, new Set(parsed.items.map((i) => i.id))
+      )
+      const bot = input.bot || Object.keys(entries).filter((name) => entries[name].chatId).sort((a, b) => entries[b].updatedAt - entries[a].updatedAt)[0]
+      return { ok: true as const, isZh, item, anchors, bot, chatId: input.chatId || entries[bot]?.chatId }
     })
 
     if (!prep.ok) {
       return { ok: false, message: prep.message, ...(prep.board ? { board: prep.board } : {}) }
     }
 
-    const { ledgerPath, isZh, item, saved } = prep
-    const itemMeta = { title: item.title, primaryUrl: item.links[0]?.url }
-    let staleCleared = false
-
-    // 1. 优先打开显式传入或持久化绑定的精确独立会话
-    const directBot = (input.bot?.trim() && input.chatId?.trim() ? input.bot.trim() : saved?.bot) || ''
-    const directChatId = (input.bot?.trim() && input.chatId?.trim() ? input.chatId.trim() : saved?.chatId) || ''
-    if (directBot && directChatId) {
-      const openRes = await botsService.openBotChat(directBot, directChatId)
-      if (openRes.ok) {
-        // 若是通过标题/主链接兜底命中，顺手补写当前 item.id 绑定加速下次打开
-        await chatStore.setItemChat(ledgerPath, item.id, directBot, directChatId, itemMeta)
-        return {
-          ok: true,
-          bot: directBot,
-          chatId: directChatId,
-          message: isZh ? `已跳转到 ${directBot} 对应对话` : `Opened ${directBot} chat`
-        }
-      }
-      if (botsService.isMissingChatError(openRes.error || '')) {
-        await chatStore.clearItemChat(ledgerPath, item.id, directBot, directChatId)
-        staleCleared = true
-      } else {
-        return {
-          ok: false,
-          bot: directBot,
-          chatId: directChatId,
-          message: isZh
-            ? `打开 ${directBot} 对话失败：${openRes.error || '未知错误'}`
-            : `Failed to open ${directBot} chat: ${openRes.error || 'unknown error'}`
-        }
+    const { isZh, item, anchors, bot, chatId } = prep
+    // 查看关联任务（含 Home）不能改变最后一次派发的绑定或时间。
+    if (bot && chatId) {
+      const opened = await botsService.openBotChat(bot, chatId)
+      return {
+        ok: opened.ok, bot, chatId,
+        message: opened.ok
+          ? isZh ? `已跳转到 ${bot} 对应对话` : `Opened ${bot} chat`
+          : isZh ? `打开对话失败：${opened.error}` : `Failed to open chat: ${opened.error}`
       }
     }
 
-    // 2. 实时按备注委派 Bot / 建议 Bot / 默认 Bot 查找同名独立会话
+    // 历史条目只按唯一来源链接查找独立会话。
     const rawCandidates = [
       input.bot?.trim() || '',
       extractDelegatedBotFromNote(item.note),
@@ -675,10 +694,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       bots.length > 0 ? dedupCandidates.filter((b) => bots.includes(b)) : dedupCandidates
 
     if (candidates.length === 0) {
-      const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
       return {
         ok: false,
-        ...(board ? { board } : {}),
         message: isZh
           ? '未找到可用的本地 Bot，请先点「交给 Agent」发起对话。'
           : 'No local Orca bot found for this item. Use "Send to Agent" first.'
@@ -688,8 +705,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     const scanned: { bot: string; chats: BotChatSummary[] }[] = []
     for (const bot of candidates.slice(0, 2)) {
       const chats = await botsService.listBotChats(bot, true)
+      if (!chats) continue
       scanned.push({ bot, chats })
-      const matched = findMatchingBotChat(chats, item.title)
+      const matched = findMatchingBotChat(chats, anchors)
       if (matched) {
         const openRes = await botsService.openBotChat(bot, matched.id)
         if (!openRes.ok) {
@@ -702,13 +720,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
               : `Failed to open ${bot} chat: ${openRes.error || 'unknown error'}`
           }
         }
-        await chatStore.setItemChat(ledgerPath, item.id, bot, matched.id, itemMeta)
-        const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
         return {
           ok: true,
           bot,
           chatId: matched.id,
-          board: responseBoard,
           message: isZh ? `已跳转到 ${bot} 对应对话` : `Opened ${bot} chat`
         }
       }
@@ -729,24 +744,20 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             : `Failed to open ${entry.bot} Home chat: ${openRes.error || 'unknown error'}`
         }
       }
-      const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
       return {
         ok: true,
         bot: entry.bot,
         chatId: homeChat.id,
         isHome: true,
-        ...(board ? { board } : {}),
         message: isZh
           ? `未找到独立会话，已打开 ${entry.bot} 主对话`
           : `No dedicated chat found; opened ${entry.bot} Home chat`
       }
     }
 
-    const board = staleCleared ? (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard : undefined
     return {
       ok: false,
       bot: candidates[0],
-      ...(board ? { board } : {}),
       message: isZh
         ? `未找到 ${candidates[0]} 的关联对话，可先点「交给 Agent」发起新会话。`
         : `No linked chat found for ${candidates[0]}. Use "Send to Agent" to start one.`
@@ -761,22 +772,17 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
     type NotifyPrep =
       | { ok: false; error: string }
-      | {
+      | ({
           ok: true
-          kind: 'item' | 'batch'
           dispatchKey: string
           ledgerPath: string
           targetBot: string
-          itemId?: string
-          itemTitle?: string
-          itemPrimaryUrl?: string
           subject: string
           body: string
           sentChangeIds: string[]
-          chatArg?: string
-          reusedChatId?: string
+          chatArg: string
           isZh: boolean
-        }
+        } & ({ kind: 'item'; item: TodoItem; items: TodoItem[] } | { kind: 'batch' }))
 
     const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
       const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
@@ -840,25 +846,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           }
         }
 
-        // 单条待办显式路由：默认新开独立会话（--chat new）；显式 reuse 时优先续用已关联会话
-        const requestedMode = input.chatMode ?? 'new'
-        let chatArg: string | undefined
-        let reusedChatId: string | undefined
-        if (requestedMode === 'home') {
-          chatArg = undefined
-        } else if (requestedMode === 'reuse') {
-          const candidateChat =
-            (input.chatId || '').trim() || (await chatStore.getItemChat(ledgerPath, item.id, targetBot, item))
-          if (candidateChat) {
-            chatArg = candidateChat
-            reusedChatId = candidateChat
-          } else {
-            chatArg = 'new'
-          }
-        } else {
-          chatArg = 'new'
+        if (input.chatMode === 'item' && (!Number.isSafeInteger(input.itemNumber) || !input.itemNumber || input.itemNumber < 1)) {
+          return { ok: false, error: isZh ? '关联任务编号无效。' : 'Invalid related item number.' }
         }
-
+        if (input.chatMode !== undefined && !['new', 'reuse', 'item'].includes(input.chatMode)) {
+          return { ok: false, error: 'Invalid chat mode.' }
+        }
         inFlightDispatches.set(dispatchKey, Date.now())
         if (ackIds.length > 0) pendingStore.markInFlight(ledgerPath, ackIds)
         const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh, input.intent)
@@ -868,14 +861,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           dispatchKey,
           ledgerPath,
           targetBot,
-          itemId: item.id,
-          itemTitle: item.title,
-          itemPrimaryUrl: item.links[0]?.url || '',
+          item,
+          items: parsed.items,
           subject: msg.subject,
           body: msg.body,
           sentChangeIds: ackIds,
-          chatArg,
-          reusedChatId,
+          chatArg: 'new',
           isZh
         }
       }
@@ -913,20 +904,11 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       // 批量同步默认走目标 Bot 的专用同步会话（首次 --chat new，后续复用同一会话，避免持续污染 Home 也避免刷出空会话）
-      let chatArg: string | undefined
-      let reusedChatId: string | undefined
-      if (input.chatMode === 'home') {
-        chatArg = undefined
-      } else if (input.chatMode === 'new') {
-        chatArg = 'new'
-      } else {
-        const savedSync = (input.chatId || '').trim() || (await chatStore.getBatchSyncChat(ledgerPath, targetBot))
-        if (savedSync) {
-          chatArg = savedSync
-          reusedChatId = savedSync
-        } else {
-          chatArg = 'new'
-        }
+      if (input.chatMode === 'item') return { ok: false, error: 'Item routing requires a TODO.' }
+      const savedSync = input.chatMode === 'new' ? '' : await chatStore.getBatchSyncChat(ledgerPath, targetBot).catch(() => null)
+      if (savedSync === null) return { ok: false, error: isZh ? '读取同步会话失败。' : 'Cannot read the sync chat.' }
+      if (input.chatMode === 'reuse' && (!savedSync || (input.chatId && input.chatId !== savedSync))) {
+        return { ok: false, error: isZh ? '无法验证同步会话。' : 'Cannot verify the sync chat.' }
       }
 
       const sentChangeIds = eligible.map((c) => c.id)
@@ -942,8 +924,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         subject: msg.subject,
         body: msg.body,
         sentChangeIds,
-        chatArg,
-        reusedChatId,
+        chatArg: savedSync || 'new',
         isZh
       }
     })
@@ -955,28 +936,66 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
     try {
       let usedChatArg = prep.chatArg
-      let res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body, { chat: usedChatArg })
+      const { targetBot, ledgerPath, isZh } = prep
+      const unavailable = {
+        ok: false, targetBot,
+        message: isZh ? '任务或会话已关闭、归属不符或无法验证，请刷新或选择「派发新子项」。'
+          : 'Item or chat closed, mismatched or unverified. Refresh or start a new sub-task.'
+      }
+      let body = prep.body
+      let bindingId: string | undefined
+      let matchedAnchor: string | undefined
+      async function closedChat() {
+        if (bindingId) {
+          await chatStore.clearItemChat(ledgerPath, bindingId, targetBot, usedChatArg).catch((e) => {
+            orca.log('Failed to clear closed chat: ' + String(e))
+          })
+        }
+        const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
+        return { ...unavailable, board: responseBoard, closedChatId: usedChatArg }
+      }
 
-      if (!res.ok) {
-        const errDetail = (res.stderr || res.stdout || 'send failed').trim().slice(0, 220)
-        // 若复用的旧会话已被关闭或删除：批量同步安全回退新建一次；单条待办清除失效绑定并提示用户重发（避免静默开重会话）
-        if (prep.reusedChatId && botsService.isMissingChatError(errDetail)) {
-          if (prep.kind === 'batch') {
-            await chatStore.clearBatchSyncChat(prep.ledgerPath, prep.targetBot)
-            usedChatArg = 'new'
-            res = await botsService.sendHandoff(prep.targetBot, prep.subject, prep.body, { chat: 'new' })
-          } else if (prep.itemId) {
-            await chatStore.clearItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, prep.reusedChatId)
-            const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
-            return {
-              ok: false,
-              targetBot: prep.targetBot,
-              message: prep.isZh
-                ? `上次关联的 ${prep.targetBot} 会话已关闭或不存在，已重置为新开会话，请重新点击发送。`
-                : `Previous ${prep.targetBot} chat was closed; reset to New Chat—please send again.`,
-              board: responseBoard
-            }
+      if (input.chatMode === 'reuse' || input.chatMode === 'item') {
+        if (!bots.includes(targetBot) || targetBot.startsWith('-')) return unavailable
+        if (prep.kind === 'item') {
+          const association = await itemAssociation(ledgerPath, prep.items, prep.item, targetBot).catch(() => null)
+          if (!association) return unavailable
+          bindingId = association.saved?.sourceItemId ?? prep.item.id
+          if (association.saved?.sourceItemId) matchedAnchor = association.saved.primaryUrl
+          if (input.chatMode === 'item') {
+            const linked = await botsService.verifyItem(targetBot, input.itemNumber!, association)
+            if (!linked || !canContinueItem(linked)) return unavailable
+            // --item 在会话消失时会回落到 Home，固定已验证的 --chat，关闭后直接失败。
+            matchedAnchor = linked.matchedAnchor ?? matchedAnchor
+            usedChatArg = linked.chatId
+            body = (isZh ? `继续 Bot Item #${linked.number}\n` : `Continue Bot Item #${linked.number}\n`) + body
+          } else {
+            if (!association.saved?.chatId) return unavailable
+            usedChatArg = association.saved.chatId
           }
+        }
+        if (input.chatId && input.chatId !== usedChatArg) return unavailable
+        const status = await botsService.chatStatus(targetBot, usedChatArg)
+        if (status === 'missing' && bindingId) return await closedChat()
+        if (status !== 'active') return unavailable
+
+        // CLI 校验期间可能发生外部编辑，重新核对实际命中的链接和旧键归属。
+        const latest = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+        if (latest.error || latest.targetPath !== ledgerPath) return unavailable
+        if (prep.kind === 'item') {
+          const { items } = parseCached(latest)
+          if (!items.some((i) => i.id === prep.item.id && i.rev === prep.item.rev) ||
+              (bindingId !== prep.item.id && items.some((i) => i.id === bindingId)) ||
+              (matchedAnchor && !uniqueAnchors(items).has(matchedAnchor))) return unavailable
+        }
+      }
+      let res = await botsService.sendHandoff(targetBot, prep.subject, body, { chat: usedChatArg })
+      if (!res.ok && usedChatArg !== 'new' && botsService.isMissingChatError(res.stderr || res.stdout)) {
+        if (prep.kind === 'batch' && !input.chatMode) {
+          usedChatArg = 'new'
+          res = await botsService.sendHandoff(targetBot, prep.subject, body, { chat: 'new' })
+        } else {
+          return await closedChat()
         }
       }
 
@@ -991,31 +1010,32 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
       const resolvedChatId =
         botsService.extractChatId(res.stdout) || (usedChatArg && usedChatArg !== 'new' ? usedChatArg : '')
-      let chatBindingUpdated = false
+      let warning = !resolvedChatId
       if (resolvedChatId) {
-        if (prep.kind === 'item' && prep.itemId) {
-          await chatStore.setItemChat(prep.ledgerPath, prep.itemId, prep.targetBot, resolvedChatId, {
-            title: prep.itemTitle,
-            primaryUrl: prep.itemPrimaryUrl
-          })
-          chatBindingUpdated = true
-        } else if (prep.kind === 'batch') {
-          await chatStore.setBatchSyncChat(prep.ledgerPath, prep.targetBot, resolvedChatId)
+        try {
+          if (prep.kind === 'item') {
+            const latest = disk.readSync(ledgerPath, { useStatCache: false })
+            const parsed = latest.error ? undefined : parseCached(latest)
+            const items = parsed?.items ?? prep.items
+            await chatStore.setItemChat(ledgerPath, prep.item, targetBot, resolvedChatId, {
+              anchors: uniqueAnchors(items),
+              intent: input.intent,
+              itemNumber: input.chatMode === 'item' ? input.itemNumber : undefined,
+              liveIds: new Set(items.map((i) => i.id)),
+              deferPrune: input.boardTruncated || !parsed || parsed.hasUnclosedFence
+            })
+          } else {
+            await chatStore.setBatchSyncChat(ledgerPath, targetBot, resolvedChatId)
+          }
+        } catch {
+          warning = true
         }
       }
 
       let updatedBoard: TodoBoard | undefined
-      let finalMessage = prep.isZh
-        ? usedChatArg === 'new'
-          ? `已新开会话发送给 ${prep.targetBot}`
-          : usedChatArg
-            ? `已续用上次会话发送给 ${prep.targetBot}`
-            : `已发送给 ${prep.targetBot}`
-        : usedChatArg === 'new'
-          ? `Sent to ${prep.targetBot} (new chat)`
-          : usedChatArg
-            ? `Sent to ${prep.targetBot} (existing chat)`
-            : `Sent to ${prep.targetBot}`
+      let finalMessage = isZh
+        ? usedChatArg === 'new' ? `已新开会话发送给 ${targetBot}` : `已在原会话发送给 ${targetBot}`
+        : `Sent to ${targetBot} (${usedChatArg === 'new' ? 'new' : 'existing'} chat)`
 
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
@@ -1025,16 +1045,13 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         })
       }
 
-      // 委派发送成功后，按用户勾选自动原子移入「进行中」并补记委派时间戳备注；即使写盘异常也绝不误报“发送失败”引发重复派发
-      if (input.itemId && input.moveToDoing) {
+      // 发送已经成功，台账冲突与关联存储失败都不能触发重复派发。
+      if (prep.kind === 'item' && input.moveToDoing && prep.item.section !== 'doing') {
         try {
           const movedBoard = await mutateTodoLedger(prep.ledgerPath, (doc) =>
             applyDispatchDoingMutation(doc, {
-              id: input.itemId!,
-              expectedRev: input.expectedItemRev,
-              targetBot: prep.targetBot,
-              isZh: prep.isZh,
-              appendDelegationNote: Boolean(input.appendDelegationNote)
+              id: prep.item.id,
+              expectedRev: prep.item.rev
             })
           )
           updatedBoard = movedBoard
@@ -1053,14 +1070,15 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
             ? `已发送给 ${prep.targetBot}（但自动移入进行中写盘失败：${detail}）`
             : `Sent to ${prep.targetBot} (auto-move write failed: ${detail})`
         }
-      } else if (chatBindingUpdated && !updatedBoard) {
+      } else if (prep.kind === 'item' && !updatedBoard) {
         updatedBoard = (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard
       }
 
       return {
         ok: true,
         targetBot: prep.targetBot,
-        message: finalMessage,
+        ...(warning ? { warning: true } : {}),
+        message: warning ? finalMessage + (isZh ? '，但本地关联保存失败，请勿重复发送' : ' — failed to save local link, do not resend') : finalMessage,
         ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
         ...(updatedBoard ? { board: updatedBoard } : {})
       }
@@ -1245,6 +1263,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     handleClearPending,
     openPanel,
     openRawFile,
+    listRelatedItems,
     openChat,
     notifyAgent,
     onSettingsChangedExternal: async () => {
