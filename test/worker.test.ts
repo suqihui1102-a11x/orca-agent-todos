@@ -1066,9 +1066,10 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     assert.equal(ackRes.board?.pendingChanges.length, 1)
     assert.equal(ackRes.board?.pendingChanges[0].id, createdA.lastMutatedChangeId)
 
-    // 5. 只读/起草/自定义意图绝不隐式附加“请更新 TODO.md”回写指令
+    // 5. 只读/起草/自定义意图绝不隐式附加“请更新 TODO.md”回写指令，且显式禁止对插件调 orchestration reply
     const lastSentCheck = sentBodies[sentBodies.length - 1]
     assert.ok(lastSentCheck.includes('只读'))
+    assert.ok(lastSentCheck.includes('orca orchestration reply'))
     assert.ok(!lastSentCheck.includes('请同步更新'))
     assert.ok(!lastSentCheck.includes('please update'))
 

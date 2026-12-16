@@ -71,18 +71,20 @@ export function createBotService(runner: CliRunner) {
   ): { subject: string; body: string } {
     const subject = isZh ? `待办跟进：${item.title.slice(0, 40)}` : `Todo follow-up: ${item.title.slice(0, 40)}`
     const lines: string[] = []
-    // 按操作意图明确约束边界，严禁给「只读核查」「起草回复」「自定义指令」隐式追加写回台账要求
+    // 按操作意图明确约束边界，严禁给「只读核查」「起草回复」「自定义指令」隐式追加写回台账要求，并明示勿对插件调 orchestration reply
     const boundaryLine = (() => {
       if (isZh) {
-        if (intent === 'check') return `（参考台账：\`${ledgerPath}\`。本次仅限只读核查与结论汇报，请勿修改台账或对外发送消息。）`
-        if (intent === 'draft') return `（参考台账：\`${ledgerPath}\`。本次仅起草回复供确认，请勿直接外发或修改台账。）`
-        if (intent === 'delegate') return `（参考台账：\`${ledgerPath}\`。按上述明确范围推进，有结论后反馈。）`
-        return `（参考台账：\`${ledgerPath}\`。）`
+        const noReply = '注意：`plugin:agent-todos` 是侧栏插件而非终端，请勿调用 `orca orchestration reply` 回传；直接在本对话回复结论，如需老板确认/验收可将对应 Bot Item 设为 `needs-you`。'
+        if (intent === 'check') return `（参考台账：\`${ledgerPath}\`。本次仅限只读核查与结论汇报，请勿修改台账或对外发送消息。${noReply}）`
+        if (intent === 'draft') return `（参考台账：\`${ledgerPath}\`。本次仅起草回复供确认，请勿直接外发或修改台账。${noReply}）`
+        if (intent === 'delegate') return `（参考台账：\`${ledgerPath}\`。按上述明确范围推进，有结论后反馈。${noReply}）`
+        return `（参考台账：\`${ledgerPath}\`。${noReply}）`
       }
-      if (intent === 'check') return `(Reference TODO file: \`${ledgerPath}\`. Read-only check only—do not modify the TODO file or send external messages.)`
-      if (intent === 'draft') return `(Reference TODO file: \`${ledgerPath}\`. Draft only for review—do not send externally or modify the TODO file.)`
-      if (intent === 'delegate') return `(Reference TODO file: \`${ledgerPath}\`. Proceed within the instruction scope above and report back.)`
-      return `(Reference TODO file: \`${ledgerPath}\`.)`
+      const noReplyEn = 'Note: `plugin:agent-todos` is a sidebar plugin, not a terminal—do NOT call `orca orchestration reply`; reply directly in this chat (or mark your Bot Item `needs-you` if owner review is needed).'
+      if (intent === 'check') return `(Reference TODO file: \`${ledgerPath}\`. Read-only check only—do not modify the TODO file or send external messages. ${noReplyEn})`
+      if (intent === 'draft') return `(Reference TODO file: \`${ledgerPath}\`. Draft only for review—do not send externally or modify the TODO file. ${noReplyEn})`
+      if (intent === 'delegate') return `(Reference TODO file: \`${ledgerPath}\`. Proceed within the instruction scope above and report back. ${noReplyEn})`
+      return `(Reference TODO file: \`${ledgerPath}\`. ${noReplyEn})`
     })()
 
     if (isZh) {
@@ -131,7 +133,9 @@ export function createBotService(runner: CliRunner) {
         lines.push('')
       }
       if (instruction) lines.push(`**补充说明**：${instruction}`, '')
-      lines.push(`请读取最新 \`${ledgerPath}\`，尊重老板的勾选、优先级调整与备注，在后续巡视中按新状态跟进。`)
+      lines.push(
+        `请读取最新 \`${ledgerPath}\`，尊重老板的勾选、优先级调整与备注，在后续巡视中按新状态跟进。（注意：\`plugin:agent-todos\` 是侧栏插件而非终端，请勿调用 \`orca orchestration reply\` 回传。）`
+      )
     } else {
       lines.push(`Your owner updated \`${ledgerPath}\` from the Agent Todos panel:`, '')
       if (changes.length > 0) {
@@ -140,7 +144,9 @@ export function createBotService(runner: CliRunner) {
         lines.push('')
       }
       if (instruction) lines.push(`**Note**: ${instruction}`, '')
-      lines.push(`Please read \`${ledgerPath}\` and respect the updated checkboxes, priorities, and owner notes.`)
+      lines.push(
+        `Please read \`${ledgerPath}\` and respect the updated checkboxes, priorities, and owner notes. (Note: \`plugin:agent-todos\` is a sidebar plugin, not a terminal—do NOT call \`orca orchestration reply\`.)`
+      )
     }
     return { subject, body: lines.join('\n') }
   }
