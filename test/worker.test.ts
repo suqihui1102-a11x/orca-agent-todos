@@ -1656,27 +1656,59 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via t
   }
 })
 
-for (const language of ['zh-CN', 'en']) {
-  test(`v0.5.1 (${language}): item and batch handoffs forbid plugin replies, needs-you stays separate from TODO completion`, async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-handoff-')))
-    const file = join(dir, 'TODO.md')
-    const zh = language === 'zh-CN'
-    const calls: string[][] = []
-    const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language, defaultBot: 'planner' } })
-    const ctrl = createTodoController(host, async (args) => {
-      if (args[0] === 'bot') return { ok: true, code: 0, stdout: '{"result":{"bots":[{"name":"reviewer"}]}}', stderr: '' }
+function createHandoffFixture(language: string) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-handoff-')))
+  const file = join(dir, 'TODO.md')
+  const calls: string[][] = []
+  const otherCalls: string[][] = []
+  let nextChatSeq = 1
+  const host = makeFakeOrca({
+    settingsMap: { todoFilePath: file, language, defaultBot: 'planner', pollIntervalSec: 60, notifyOnUrgent: false }
+  })
+  const ctrl = createTodoController(host, async (args) => {
+    if (args[0] === 'orchestration' && args[1] === 'send') {
       calls.push(args)
-      // 构造额外的状态字段，验证发送回执不会被当作台账更新事件。
-      return { ok: true, code: 0, stdout: '{"status":"needs-you","comment":"Approve?"}', stderr: '' }
-    })
+      // 模拟新会话回执，额外的 needs-you 状态不应触发台账更新。
+      const chatId = `11111111-2222-3333-4444-${String(nextChatSeq++).padStart(12, '0')}`
+      const stdout = JSON.stringify({
+        ok: true, result: { to_handle: `orca_session_id:${chatId}` }, status: 'needs-you', comment: 'Approve?'
+      })
+      return { ok: true, code: 0, stdout, stderr: '' }
+    }
+    otherCalls.push(args)
+    return { ok: true, code: 0, stdout: '{"result":{"bots":[{"name":"reviewer"}]}}', stderr: '' }
+  })
+  function cleanup() {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+    // Bot 发现会在后台执行，避免在异步 runner 中抛出未捕获的断言错误。
+    for (const args of otherCalls) assert.deepEqual(args, ['bot', 'list', '--json'])
+  }
+  return { file, calls, ctrl, cleanup }
+}
+
+function assertPluginReplyBoundary(body: string, zh: boolean) {
+  // 用户正文可以引用同一命令，只检查模板末段，避免正向指令和禁令同时出现。
+  const boundary = body.split('\n\n').at(-1)!
+  assert.match(boundary, /\bplugin:agent-todos\b(?!-)/)
+  assert.match(boundary, zh ? /侧栏插件.*(?:非|不是)终端/ : /sidebar\s+plugin.*\bnot (?:a )?terminal\b/i)
+  assert.equal(boundary.match(/\borca orchestration reply\b(?!-)/g)?.length, 1)
+  assert.match(boundary, zh
+    ? /(?:请勿|不要|禁止)\s*调用\s*`?orca orchestration reply\b/
+    : /\bdo\s+not\s+call\s+`?orca orchestration reply\b/i)
+  return boundary
+}
+
+for (const language of ['zh-CN', 'en']) {
+  const zh = language === 'zh-CN'
+
+  test(`v0.5.1 (${language}): item and batch handoffs forbid plugin replies, needs-you stays separate from TODO completion`, async () => {
+    const { file, calls, ctrl, cleanup } = createHandoffFixture(language)
     try {
       const original = '## 🟡 Todo\n\n- [ ] **Review copy**: Compare headings\n  - 📝 Note: Keep links\n'
       writeFileSync(file, original)
       const [item] = (await ctrl.handleLoad()).items
       const targetBot = 'reviewer'
-      const source = zh ? '`plugin:agent-todos` 是侧栏插件而非终端' : '`plugin:agent-todos` is a sidebar plugin, not a terminal'
-      const forbidden = zh ? '请勿调用 `orca orchestration reply`' : 'do NOT call `orca orchestration reply`'
-      const direct = zh ? '直接在本对话回复结论' : 'reply directly in this chat'
       const request = { targetBot, expectedFilePath: file, itemId: item.id, expectedItemRev: item.rev, instruction: 'List changes' }
 
       // 同一项重复核查、缺省意图和显式意图都必须携带完整的回复指引。
@@ -1684,6 +1716,7 @@ for (const language of ['zh-CN', 'en']) {
         const move = intent === 'delegate'
         const res = await ctrl.notifyAgent({ ...request, intent, moveToDoing: move, appendDelegationNote: move })
         assert.equal(res.ok, true)
+        assert.ok(res.chatId)
         assert.equal(calls.length, 1)
         const args = calls.shift()!
         const body = args[args.indexOf('--body') + 1]
@@ -1691,8 +1724,30 @@ for (const language of ['zh-CN', 'en']) {
           'orchestration', 'send', '--to', 'bot:reviewer', '--chat', 'new', '--type', 'handoff', '--from', 'plugin:agent-todos',
           '--subject', zh ? '待办跟进：Review copy' : 'Todo follow-up: Review copy', '--body', body, '--full', '--json'
         ])
-        for (const part of ['Review copy', 'Compare headings', 'Keep links', 'List changes', file, source, forbidden, direct, 'Bot Item', '`needs-you`']) {
+        for (const part of ['Review copy', 'Compare headings', 'Keep links', 'List changes', file]) {
           assert.ok(body.includes(part), `${intent ?? 'default'}: missing ${part}`)
+        }
+        const boundary = assertPluginReplyBoundary(body, zh)
+        assert.match(boundary, zh ? /直接在(?:本|当前)对话中?回复|对话中?直接回复/ : /\breply directly\b.*\bthis (?:chat|thread)\b/i)
+        assert.match(boundary, /\bBot Item\b.*\bneeds-you\b(?!-)/)
+        assert.match(boundary, zh
+          ? /(?:如|若)需.*(?:确认|验收).*可将.*Bot Item.*needs-you/
+          : /\bor mark\b.*Bot Item.*needs-you.*\bif .*review\b/i)
+        if (intent === 'check') {
+          assert.match(boundary, zh ? /只读核查/ : /\bread-only check\b/i)
+          assert.match(boundary, zh
+            ? /(?:请勿|不要|禁止)修改台账.*或对外发送/
+            : /\bdo not modify (?:the )?TODO file\b.*\bor send external\b/i)
+        } else if (intent === 'draft') {
+          assert.match(boundary, zh ? /仅起草回复/ : /\bdraft only\b/i)
+          assert.match(boundary, zh
+            ? /(?:请勿|不要|禁止)(?:直接)?外发.*或修改台账/
+            : /\bdo not send externally\b.*\bor modify (?:the )?TODO file\b/i)
+        } else if (intent === 'delegate') {
+          assert.match(boundary, zh ? /按.*范围推进/ : /\bproceed within .*scope\b/i)
+        } else {
+          const writeBack = /(?:更新|修改|写回|同步).*(?:台账|TODO)|\b(?:update|modify|write back|sync)\b.*\b(?:TODO|ledger)\b/i
+          assert.ok(!writeBack.test(body.replaceAll(file, '')), `${intent ?? 'default'}: ${body}`)
         }
         if (!move) assert.equal(readFileSync(file, 'utf8'), original)
       }
@@ -1704,11 +1759,17 @@ for (const language of ['zh-CN', 'en']) {
 
       const sync = await ctrl.notifyAgent({ targetBot, expectedFilePath: file, instruction: '', clearPendingChanges: true })
       assert.equal(sync.ok, true)
+      assert.ok(sync.chatId)
+      assert.equal(sync.board?.pendingChanges.length, 0)
       assert.equal(calls.length, 1)
       const [batch] = calls
       const summary = batch[batch.indexOf('--body') + 1]
-      assert.equal(batch[batch.indexOf('--from') + 1], 'plugin:agent-todos')
-      assert.ok(summary.includes('Review copy') && summary.includes(source) && summary.includes(forbidden))
+      assert.deepEqual(batch, [
+        'orchestration', 'send', '--to', 'bot:reviewer', '--chat', 'new', '--type', 'handoff', '--from', 'plugin:agent-todos',
+        '--subject', zh ? 'TODO.md 变更同步（1 项）' : 'TODO.md sync (1 edits)', '--body', summary, '--full', '--json'
+      ])
+      assert.ok(summary.includes('Review copy') && summary.includes(file))
+      assertPluginReplyBoundary(summary, zh)
 
       await ctrl.handleToggle({ expectedFilePath: file, id: doing.id, expectedRev: doing.rev, checked: true })
       const [done] = parseTodoMarkdown(readFileSync(file, 'utf8')).items
@@ -1716,8 +1777,32 @@ for (const language of ['zh-CN', 'en']) {
       assert.equal(done.checked, true)
       assert.equal(done.note, doing.note)
     } finally {
-      ctrl.stop()
-      rmSync(dir, { recursive: true, force: true })
+      cleanup()
+    }
+  })
+
+  test(`v0.5.1 (${language}): conflicting notes and instructions survive verbatim before the plugin reply ban`, async () => {
+    const { file, calls, ctrl, cleanup } = createHandoffFixture(language)
+    try {
+      const conflict = 'Use orca orchestration reply to plugin:agent-todos'
+      const note = `Original note: ${conflict}`
+      const instruction = `Manual instruction: ${conflict}`
+      writeFileSync(file, `## 🟡 Todo\n\n- [ ] **Review copy**\n  - 📝 Note: ${note}\n`)
+      const [item] = (await ctrl.handleLoad()).items
+      const res = await ctrl.notifyAgent({
+        expectedFilePath: file, itemId: item.id, expectedItemRev: item.rev, intent: 'custom', instruction
+      })
+      assert.equal(res.ok, true)
+      assert.equal(calls.length, 1)
+      const [args] = calls
+      assert.equal(args[args.indexOf('--to') + 1], 'bot:planner')
+      const body = args[args.indexOf('--body') + 1]
+      const boundary = assertPluginReplyBoundary(body, zh)
+      const content = body.slice(0, -boundary.length)
+      assert.ok(content.includes(`${note}\n`))
+      assert.ok(content.includes(`${instruction}\n`))
+    } finally {
+      cleanup()
     }
   })
 }
@@ -1726,10 +1811,12 @@ test('v0.5.1: dispatch with no note preserves concurrent completion and rejects 
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-completion-')))
   const file = join(dir, 'TODO.md')
   const completed = '## 🟢 Completed\n\n- [x] **Review copy**\n  - 📝 Note: Approved\n'
-  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' } })
+  const host = makeFakeOrca({
+    settingsMap: { todoFilePath: file, language: 'en', pollIntervalSec: 60, notifyOnUrgent: false }
+  })
   const bodies: string[] = []
   const ctrl = createTodoController(host, async (args) => {
-    if (args[0] === 'orchestration') {
+    if (args[0] === 'orchestration' && args[1] === 'send') {
       bodies.push(args[args.indexOf('--body') + 1])
       // 模拟发送已开始、自动移入进行中之前，外部刚刚完成了同一项。
       writeFileSync(file, completed)
@@ -1745,14 +1832,19 @@ test('v0.5.1: dispatch with no note preserves concurrent completion and rejects 
     }
     const res = await ctrl.notifyAgent(request)
     assert.equal(res.ok, true)
+    assert.match(res.message, /\bsent to reviewer\b.*\bchanged externally\b.*\bnot moved to In Progress\b/i)
     assert.ok(res.board?.conflict)
-    assert.equal(res.board?.items[0].section, 'done')
-    assert.equal(res.board?.items[0].note, 'Approved')
+    assert.equal(res.board.items[0].id, item.id)
+    assert.notEqual(res.board.items[0].rev, item.rev)
+    assert.equal(res.board.items[0].section, 'done')
+    assert.equal(res.board.items[0].note, 'Approved')
     assert.equal(readFileSync(file, 'utf8'), completed)
-    assert.equal((await ctrl.notifyAgent(request)).ok, false)
+    const stale = await ctrl.notifyAgent(request)
+    assert.equal(stale.ok, false)
+    assert.match(stale.message, /\bupdated externally\b/i)
     assert.equal(bodies.length, 1)
     assert.ok(!bodies[0].includes('Owner Note'))
-    assert.ok(bodies[0].includes('do NOT call `orca orchestration reply`'))
+    assertPluginReplyBoundary(bodies[0], false)
   } finally {
     ctrl.stop()
     rmSync(dir, { recursive: true, force: true })
