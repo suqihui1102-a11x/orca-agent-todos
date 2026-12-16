@@ -695,6 +695,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         if (nextBoard.lastMutatedId) {
           state.expandedId = nextBoard.lastMutatedId
           state.activeId = nextBoard.lastMutatedId
+          if (state.dispatchId === item.id && state.dispatchFilePath === boundFilePath && nextBoard.lastMutatedRev) {
+            state.dispatchId = nextBoard.lastMutatedId
+            state.dispatchRev = nextBoard.lastMutatedRev
+          }
         }
         showToast({ message: s.toastNoteSaved })
       } else if (nextBoard.conflict && nextBoard.filePath === boundFilePath) {
@@ -1059,6 +1063,14 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         }
         showToast({ message: `✓ ${res.message}` })
       } else {
+        // 拒发后以面板实际展示的版本供下次人工确认，绝不自动重发。
+        if (
+          res.board && res.board.filePath === filePath && state.board?.filePath === filePath &&
+          state.dispatchGen === myGen && state.dispatchId === itemId
+        ) {
+          const latest = state.board.items.find((item) => item.id === itemId)
+          if (latest && latest.rev !== rev) state.dispatchRev = latest.rev
+        }
         showToast({ message: res.message }, 5000)
       }
     } catch (e) {

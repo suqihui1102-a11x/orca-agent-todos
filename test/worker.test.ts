@@ -1914,3 +1914,35 @@ test('v0.5.1: dispatch with no note preserves concurrent completion and rejects 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('upsert normalizes multiline notes and first-line detail whitespace while preserving continuation indentation', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-multiline-')))
+  const file = join(dir, 'TODO.md')
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, language: 'en' } })
+  const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+  try {
+    let previous: TodoItem | undefined
+    for (const step of ['Create', 'Edit']) {
+      const board: TodoBoard = await ctrl.handleUpsert({
+        expectedFilePath: file, id: previous?.id, expectedRev: previous?.rev,
+        title: 'Ticket', section: 'todo', source: 'Alice\r\nBob',
+        note: `${step}   \r\n\n  Second line\r  Last line  `,
+        detail: `${step}   \r\n  Indented\n\nLast line`
+      })
+      assert.equal(board.conflict, undefined)
+      assert.equal(board.error, undefined)
+      assert.equal(board.items.length, 1)
+      const parsed = parseTodoMarkdown(readFileSync(file, 'utf8'))
+      assert.deepEqual(parsed.items, board.items)
+      previous = parsed.items[0]
+      assert.equal(previous.id, board.lastMutatedId)
+      assert.equal(previous.rev, board.lastMutatedRev)
+      assert.equal(previous.note, `${step}\nSecond line\nLast line`)
+      assert.equal(previous.detail, `${step}\n  Indented\n\nLast line`)
+      assert.equal(previous.source, 'Alice Bob')
+    }
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

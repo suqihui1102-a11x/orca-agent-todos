@@ -575,3 +575,60 @@ test('inline note conflict keeps the multiline draft and original rev only in th
     restore()
   }
 })
+
+test('dispatch follows the saved note revision and keeps the instruction when the item ID changes', async () => {
+  const [item] = makeBoard().items
+  const saved = { ...item, id: 'saved-id', rev: 'saved-rev', note: 'New note' }
+  const sends: Record<string, unknown>[] = []
+  const { actions, state, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.upsert') {
+      return makeBoard({ snapshotVersion: 2, items: [saved], lastMutatedId: saved.id, lastMutatedRev: saved.rev })
+    }
+    sends.push(input)
+    return { ok: true, message: 'Sent' }
+  })
+  try {
+    actions.startDispatch(item)
+    actions.setDispatchCustomInput('Review my note')
+    await actions.saveInlineNote(item, saved.note, state.board!.filePath)
+    assert.equal(state.dispatchId, saved.id)
+    assert.equal(state.dispatchRev, saved.rev)
+    await actions.sendDispatch(saved.id)
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].itemId, saved.id)
+    assert.equal(sends[0].expectedItemRev, saved.rev)
+    assert.equal(sends[0].instruction, 'Review my note')
+    assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})
+
+test('dispatch rejects an external edit first and sends the displayed revision only after a second click', async () => {
+  const [item] = makeBoard().items
+  const external = { ...item, rev: 'external', note: 'New context' }
+  const board = makeBoard({ snapshotVersion: 2, items: [external] })
+  const revisions: unknown[] = []
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    revisions.push(input.expectedItemRev)
+    return input.expectedItemRev === external.rev
+      ? { ok: true, message: 'Sent' }
+      : { ok: false, board, message: 'Review latest' }
+  })
+  try {
+    actions.startDispatch(item)
+    actions.setDispatchCustomInput('Manual instruction')
+    actions.handleBoardBroadcast(board)
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(revisions, [item.rev])
+    assert.equal(state.toast?.message, 'Review latest')
+    assert.equal(state.board?.items[0].note, external.note)
+    assert.equal(state.dispatchId, item.id)
+    assert.equal(state.dispatchText, 'Manual instruction')
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(revisions, [item.rev, external.rev])
+    assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})

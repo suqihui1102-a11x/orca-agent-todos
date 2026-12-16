@@ -145,6 +145,17 @@ export function applyMoveMutation(doc: ParsedTodoDoc, input: TodoMoveInput): Mut
   }
 }
 
+// 与 Markdown 写入规则一致：备注逐行去空白，详情续行保留缩进与空行。
+function normalizeNoteForMarkdown(raw: string): string {
+  return raw.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean).join('\n')
+}
+
+function normalizeDetailForMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, '\n').trim().split('\n')
+  lines[0] = lines[0].trim()
+  return lines.join('\n')
+}
+
 export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput): MutationOutcome {
   const title = (input.title || '').replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim()
   if (!title) return {}
@@ -153,6 +164,10 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
     input.section === 'urgent' || input.section === 'doing' || input.section === 'done' ? input.section : 'todo'
   const checked = section === 'done'
   const suggestedBot = (input.suggestedBot || '').replace(/[\r\n`]/g, '').trim()
+
+  const source = input.source?.replace(/[\r\n]+/g, ' ').trim()
+  const detail = input.detail !== undefined ? normalizeDetailForMarkdown(input.detail) : undefined
+  const note = input.note !== undefined ? normalizeNoteForMarkdown(input.note) : undefined
 
   const rawLinkInput = input.attachmentLinks !== undefined ? input.attachmentLinks : input.links
   const linkCheck = validateAndNormalizeLinks(rawLinkInput)
@@ -170,9 +185,9 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
       return { conflict: 'This item was updated externally while you were editing; board refreshed.' }
     }
 
-    const nextSource = input.source !== undefined ? input.source.trim() : existing.source
-    const nextDetail = input.detail !== undefined ? input.detail.trim() : existing.detail
-    const nextNote = input.note !== undefined ? input.note.trim() : existing.note
+    const nextSource = source ?? existing.source
+    const nextDetail = detail ?? existing.detail
+    const nextNote = note ?? existing.note
     // 若调用方未显式传 links/attachmentLinks（如原位快捷写备注），完整保留原附件
     const baseAttachmentLinks = rawLinkInput !== undefined ? linkCheck.links : (existing.attachmentLinks ?? [])
     const inlineUrls = new Set([
@@ -198,7 +213,7 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
         note: nextNote
       }
     })
-    const noteSuffix = input.note?.trim() ? ` [note: ${input.note.trim().slice(0, 28)}]` : ''
+    const noteSuffix = note ? ` [note: ${note.slice(0, 28)}]` : ''
     return {
       items: next,
       summary: `✎ ${title}${noteSuffix}`,
@@ -217,9 +232,9 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
     }
   }
 
-  const newSource = (input.source || '').trim()
-  const newDetail = (input.detail || '').trim()
-  const newNote = (input.note || '').trim()
+  const newSource = source ?? ''
+  const newDetail = detail ?? ''
+  const newNote = note ?? ''
   const inlineUrls = new Set([
     ...scanMarkdownLinks(title).map((l) => l.url),
     ...scanMarkdownLinks(newDetail).map((l) => l.url)
