@@ -235,67 +235,101 @@ export function createBoardController(
 
     const right = el('div', { class: 'dock-actions' })
 
+    const expandLabel = isExpanded ? s.collapse : s.dockHints.expand
     const expandBtn = el(
       'button',
-      { class: 'dock-btn', type: 'button' },
+      {
+        class: 'dock-btn dock-btn-secondary',
+        type: 'button',
+        title: `${expandLabel} (↵)`,
+        'aria-label': `${expandLabel} (↵)`
+      },
       el('kbd', { class: 'kbd' }, '↵'),
-      isExpanded ? s.collapse : s.dockHints.expand
+      el('span', { class: 'dock-btn-label' }, expandLabel)
     )
     expandBtn.addEventListener('click', () => handlers.card.onToggleExpand(activeItem.id))
     right.append(expandBtn)
 
     const agentBtn = el(
       'button',
-      { class: 'dock-btn accent', type: 'button' },
+      {
+        class: 'dock-btn accent',
+        type: 'button',
+        title: `${s.sendToAgent} (A)`,
+        'aria-label': `${s.sendToAgent} (A)`
+      },
       el('kbd', { class: 'kbd' }, 'A'),
-      s.sendToAgent
+      el('span', { class: 'dock-btn-label' }, s.sendToAgent)
     )
     agentBtn.addEventListener('click', () => handlers.card.onStartDispatch(activeItem))
     right.append(agentBtn)
 
     const dockChatTarget = resolveItemChatTarget(activeItem, state.board)
     if (dockChatTarget) {
+      const chatTip = s.openChatTip(dockChatTarget.bot, dockChatTarget.bound)
       const chatBtn = el(
         'button',
         {
           class: 'dock-btn',
           type: 'button',
           disabled: Boolean(state.openingChatItemId),
-          title: s.openChatTip(dockChatTarget.bot, dockChatTarget.bound)
+          title: chatTip,
+          'aria-label': chatTip
         },
         el('kbd', { class: 'kbd' }, 'G'),
-        s.dockHints.chat
+        el('span', { class: 'dock-btn-label' }, s.dockHints.chat)
       )
       chatBtn.addEventListener('click', () => handlers.card.onOpenChat(activeItem, lastBoundFilePath))
       right.append(chatBtn)
     }
 
+    const doneLabel = activeItem.checked ? s.dockHints.reopen : s.dockHints.done
     const doneBtn = el(
       'button',
-      { class: 'dock-btn', type: 'button', disabled: state.busy },
+      {
+        class: 'dock-btn',
+        type: 'button',
+        disabled: state.busy,
+        title: `${doneLabel} (X)`,
+        'aria-label': `${doneLabel} (X)`
+      },
       el('kbd', { class: 'kbd' }, 'X'),
-      activeItem.checked ? s.dockHints.reopen : s.dockHints.done
+      el('span', { class: 'dock-btn-label' }, doneLabel)
     )
     doneBtn.addEventListener('click', () => handlers.card.onToggle(activeItem, lastBoundFilePath))
     right.append(doneBtn)
 
     if (!activeItem.checked) {
       const doingTarget: TodoSection = activeItem.section === 'doing' ? 'todo' : 'doing'
+      const doingLabel = doingTarget === 'doing' ? s.dockHints.doing : s.optTodo
       const doingBtn = el(
         'button',
-        { class: 'dock-btn', type: 'button', disabled: state.busy },
+        {
+          class: 'dock-btn dock-btn-secondary',
+          type: 'button',
+          disabled: state.busy,
+          title: `${doingLabel} (I)`,
+          'aria-label': `${doingLabel} (I)`
+        },
         el('kbd', { class: 'kbd' }, 'I'),
-        doingTarget === 'doing' ? s.dockHints.doing : s.optTodo
+        el('span', { class: 'dock-btn-label' }, doingLabel)
       )
       doingBtn.addEventListener('click', () => handlers.card.onMove(activeItem, doingTarget, lastBoundFilePath))
       right.append(doingBtn)
 
       const moveTarget: TodoSection = activeItem.section === 'urgent' ? 'todo' : 'urgent'
+      const priLabel = moveTarget === 'urgent' ? s.dockHints.priority : s.optTodo
       const priBtn = el(
         'button',
-        { class: 'dock-btn', type: 'button', disabled: state.busy },
+        {
+          class: 'dock-btn dock-btn-secondary',
+          type: 'button',
+          disabled: state.busy,
+          title: `${priLabel} (P)`,
+          'aria-label': `${priLabel} (P)`
+        },
         el('kbd', { class: 'kbd' }, 'P'),
-        moveTarget === 'urgent' ? s.dockHints.priority : s.optTodo
+        el('span', { class: 'dock-btn-label' }, priLabel)
       )
       priBtn.addEventListener('click', () => handlers.card.onMove(activeItem, moveTarget, lastBoundFilePath))
       right.append(priBtn)
@@ -305,7 +339,12 @@ export function createBoardController(
     if (primaryLink) {
       const linkBtn = el(
         'button',
-        { class: 'dock-btn dock-link', type: 'button', title: primaryLink.url },
+        {
+          class: 'dock-btn dock-link',
+          type: 'button',
+          title: primaryLink.url,
+          'aria-label': primaryLink.label || primaryLink.url
+        },
         svgIcon(ICONS.ext, 10)
       )
       linkBtn.addEventListener('click', () => handlers.card.onOpenExternal(primaryLink.url))

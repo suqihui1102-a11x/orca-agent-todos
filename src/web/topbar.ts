@@ -54,10 +54,17 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
     const triageBtn = mount.querySelector<HTMLButtonElement>('#triage-btn')
     if (triageBtn) {
       const labelEl = triageBtn.querySelector<HTMLElement>('.triage-btn-label')
+      const countEl = triageBtn.querySelector<HTMLElement>('.triage-btn-count')
+      const triageLabel = state.triageMode ? s.triageExit : s.triageEnter(triageCount)
       triageBtn.classList.toggle('active', state.triageMode)
       triageBtn.disabled = !state.triageMode && triageCount === 0
+      triageBtn.title = `${triageLabel} (F)`
+      triageBtn.setAttribute('aria-label', `${triageLabel} (F)`)
       if (labelEl) {
-        labelEl.textContent = state.triageMode ? s.triageExit : s.triageEnter(triageCount)
+        labelEl.textContent = triageLabel
+      }
+      if (countEl) {
+        countEl.textContent = String(triageCount)
       }
     }
 
@@ -169,15 +176,16 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
         'div',
         { class: 'brand-text' },
         el('h1', { class: 'brand-title' }, s.appTitle),
-        el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, el('span', { class: 'sync-dot' }), el('span', { id: 'sync-meta-text' }, '…'))
+        el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, el('span', { class: 'sync-dot' }), el('span', { class: 'sync-meta-text', id: 'sync-meta-text' }, '…'))
       )
     )
 
     const triageBtn = el(
       'button',
-      { id: 'triage-btn', class: 'btn btn-triage', type: 'button', title: 'Focus Triage (F)' },
+      { id: 'triage-btn', class: 'btn btn-triage', type: 'button', title: `${s.triageEnter(0)} (F)`, 'aria-label': `${s.triageEnter(0)} (F)` },
       svgIcon(ICONS.spark, 12),
-      el('span', { class: 'triage-btn-label' }, s.triageEnter(0))
+      el('span', { class: 'triage-btn-label' }, s.triageEnter(0)),
+      el('span', { class: 'triage-btn-count', 'aria-hidden': 'true' }, '0')
     )
     triageBtn.addEventListener('click', handlers.onToggleTriage)
 
@@ -216,7 +224,7 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       const btn = el(
         'button',
         { class: 'tab', 'data-tab': id, type: 'button', role: 'tab' },
-        el('span', undefined, label),
+        el('span', { class: 'tab-label' }, label),
         el('span', { class: 'tab-count', 'data-count': id }, '0')
       )
       btn.addEventListener('click', () => handlers.onTabChange(id))

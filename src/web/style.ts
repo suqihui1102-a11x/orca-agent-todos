@@ -33,6 +33,13 @@ export const STYLES = `
   --accent-bg: rgba(96, 165, 250, 0.14);
   --accent-border: rgba(96, 165, 250, 0.32);
 
+  /* 语义对比度令牌：确保深色主按钮、已结项对勾与反色 Toast 撤销均满足 WCAG AA */
+  --btn-primary-bg: #2563eb;
+  --btn-primary-fg: #ffffff;
+  --check-bg: var(--done);
+  --check-fg: #052e16;
+  --toast-action: #1d4ed8;
+
   --bot-0: #38bdf8;
   --bot-1: #c084fc;
   --bot-2: #34d399;
@@ -50,7 +57,7 @@ export const STYLES = `
 :root.light {
   --surface: var(--orca-card, #ffffff);
   --surface-elevated: color-mix(in srgb, var(--orca-muted, #f6f7f9) 70%, var(--surface));
-  --surface-raised: #ffffff;
+  --surface-raised: var(--orca-popover, color-mix(in srgb, #ffffff 82%, var(--surface)));
   --fg: var(--orca-card-foreground, var(--orca-foreground, #14171f));
   --muted-fg: var(--orca-muted-foreground, #616977);
   --subtle-fg: color-mix(in srgb, var(--muted-fg) 84%, transparent);
@@ -58,7 +65,7 @@ export const STYLES = `
   --border: var(--orca-border, rgba(15, 23, 42, 0.09));
   --border-strong: rgba(15, 23, 42, 0.18);
   --hover: color-mix(in srgb, var(--orca-accent, #e7ebf2) 56%, transparent);
-  --input-bg: #f8f9fb;
+  --input-bg: color-mix(in srgb, var(--orca-input, #f8f9fb) 72%, var(--surface));
 
   --urgent: #dc2626;
   --urgent-bg: rgba(220, 38, 38, 0.08);
@@ -79,6 +86,12 @@ export const STYLES = `
   --accent: #2563eb;
   --accent-bg: rgba(37, 99, 235, 0.09);
   --accent-border: rgba(37, 99, 235, 0.24);
+
+  --btn-primary-bg: #2563eb;
+  --btn-primary-fg: #ffffff;
+  --check-bg: #15803d;
+  --check-fg: #ffffff;
+  --toast-action: #60a5fa;
 
   --bot-0: #0284c7;
   --bot-1: #7c3aed;
@@ -146,10 +159,14 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
   min-width: 0;
 }
 
-.brand-text { min-width: 0; }
+.brand-text {
+  flex: 1;
+  min-width: 0;
+}
 
 .brand-icon {
   width: 24px;
@@ -169,6 +186,8 @@ html, body {
   letter-spacing: -0.015em;
   margin: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sync-meta {
@@ -178,7 +197,12 @@ html, body {
   font-size: 10.5px;
   color: var(--muted-fg);
   margin-top: 1px;
-  max-width: 155px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sync-meta-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -225,13 +249,13 @@ button {
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--btn-primary-bg);
   border-color: transparent;
-  color: #ffffff;
+  color: var(--btn-primary-fg);
   font-weight: 600;
 }
 .btn-primary:hover {
-  background: color-mix(in srgb, var(--accent) 88%, #000000);
+  background: color-mix(in srgb, var(--btn-primary-bg) 88%, #000000);
   border-color: transparent;
 }
 
@@ -242,7 +266,8 @@ button {
   font-weight: 600;
 }
 .btn-soft:hover {
-  background: color-mix(in srgb, var(--accent-bg) 145%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: var(--accent);
 }
 
 .btn-triage {
@@ -250,6 +275,10 @@ button {
   border-color: var(--border);
   color: var(--fg);
   padding: 0 8px;
+}
+.triage-btn-count {
+  display: none;
+  font-variant-numeric: tabular-nums;
 }
 .btn-triage.active {
   background: var(--accent-bg);
@@ -291,7 +320,7 @@ button {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 2px;
   margin-top: 8px;
   padding: 2.5px;
@@ -304,6 +333,8 @@ button {
   align-items: center;
   justify-content: center;
   gap: 4px;
+  min-width: 0;
+  overflow: hidden;
   height: 25px;
   padding: 0 4px;
   border: none;
@@ -315,6 +346,11 @@ button {
   transition: background 0.14s ease, color 0.14s ease;
   white-space: nowrap;
 }
+.tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .tab:hover { color: var(--fg); }
 .tab.active {
   background: var(--surface);
@@ -323,6 +359,7 @@ button {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 .tab-count {
+  flex: none;
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   padding: 0 5px;
@@ -388,6 +425,10 @@ button {
   font-size: 11.5px;
   outline: none;
   max-width: 110px;
+}
+.bot-select:focus,
+.dispatch-select:focus {
+  border-color: var(--ring);
 }
 
 .semantic-bar {
@@ -805,7 +846,7 @@ button {
   flex: none;
   padding: 0;
   transition: all 0.14s ease;
-  color: #ffffff;
+  color: var(--check-fg);
 }
 .chk.urgent-ring {
   border-color: var(--urgent);
@@ -820,8 +861,9 @@ button {
 .chk.urgent-ring:hover { border-color: var(--urgent); background: var(--urgent-bg); }
 .chk.doing-ring:hover { border-color: var(--doing); background: var(--doing-bg); }
 .chk.checked {
-  background: var(--done);
-  border-color: var(--done);
+  background: var(--check-bg);
+  border-color: var(--check-bg);
+  color: var(--check-fg);
 }
 
 .card-body {
@@ -966,12 +1008,16 @@ button {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex: 1;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 .more-links-tag {
   font-size: 10.5px;
   color: var(--muted-fg);
+  flex: none;
+  white-space: nowrap;
 }
 
 .row-hover-actions {
@@ -1033,6 +1079,8 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  max-width: min(190px, 100%);
+  min-width: 0;
   padding: 1.5px 7px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -1041,6 +1089,18 @@ button {
   font-size: 11px;
   font-weight: 500;
   transition: background 0.12s ease, border-color 0.12s ease;
+}
+.links-row .link-chip {
+  max-width: 100%;
+}
+.link-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.link-chip svg {
+  flex: none;
 }
 .link-chip:hover {
   background: var(--accent-bg);
@@ -1413,12 +1473,19 @@ button {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dock-actions::-webkit-scrollbar {
+  display: none;
 }
 .dock-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: none;
   height: 23px;
   padding: 0 6px;
   border-radius: 5px;
@@ -1453,7 +1520,7 @@ button {
 }
 .kbd.on-primary {
   background: rgba(255, 255, 255, 0.22);
-  color: #ffffff;
+  color: var(--btn-primary-fg);
 }
 
 .show-more-btn {
@@ -1513,17 +1580,82 @@ button {
 .toast-undo {
   border: none;
   background: transparent;
-  color: #60a5fa;
+  color: var(--toast-action);
   font-weight: 650;
   font-size: 12px;
   padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex: none;
+}
+.toast-undo:hover {
+  text-decoration: underline;
+}
+
+/* 统一键盘焦点环：鼠标点击不触发，键盘导航清晰可见 */
+.btn:focus-visible,
+.btn-icon:focus-visible,
+.tab:focus-visible,
+.sem-chip:focus-visible,
+.pri-pill:focus-visible,
+.chk:focus-visible,
+.ghost-btn:focus-visible,
+.link-chip:focus-visible,
+.preset-chip:focus-visible,
+.dock-btn:focus-visible,
+.menu-item:focus-visible,
+.show-more-btn:focus-visible,
+.toast-undo:focus-visible,
+.bot-select:focus-visible,
+.dispatch-select:focus-visible,
+button.dispatch-pill:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ring) 70%, transparent);
+  outline-offset: 1px;
+}
+
+@media (max-width: 460px) {
+  .action-dock { padding: 0 10px; gap: 6px; }
+  .dock-actions { gap: 3px; }
+  .dock-btn { padding: 0 5px; gap: 3px; }
+  .dock-btn-secondary {
+    padding: 0 5px;
+    gap: 0;
+  }
+  .dock-btn-secondary .dock-btn-label {
+    display: none;
+  }
 }
 
 @media (max-width: 450px) {
   .topbar { padding: 9px 10px 8px; }
   .btn, .btn-triage { padding: 0 7px; font-size: 11px; }
-  .sync-meta { max-width: 124px; }
   .tab { font-size: 11px; gap: 2.5px; padding: 0 2px; }
   .tab-count { padding: 0 4px; font-size: 10px; }
+}
+
+@media (max-width: 400px) {
+  .brand { gap: 6px; }
+  .brand-title { font-size: 13px; }
+  .topbar-actions { gap: 3px; }
+  .topbar-actions .btn-icon { width: 25px; height: 25px; }
+  .topbar-actions .btn { height: 25px; padding: 0 6px; }
+  .btn-triage:not(.active) .triage-btn-label { display: none; }
+  .btn-triage:not(.active) .triage-btn-count { display: inline; }
+}
+
+@media (max-width: 390px) {
+  .tab { font-size: 10.5px; gap: 2px; padding: 0 2px; }
+  .tab-count { font-size: 9.5px; padding: 0 3.5px; height: 14px; line-height: 14px; }
+}
+
+@media (max-width: 360px) {
+  .tabs { gap: 1px; padding: 2px; }
+  .tab { font-size: 10px; gap: 1.5px; padding: 0 1px; }
+  .tab-count { font-size: 9px; padding: 0 3px; height: 13.5px; line-height: 13.5px; }
+  .action-dock { padding: 0 8px; gap: 0; }
+  .dock-left { display: none; }
+  .dock-actions { flex: 1; gap: 3px; }
+  .dock-btn { padding: 0 5px; gap: 3px; }
+  .dock-btn-secondary { padding: 0 4px; gap: 0; }
 }
 `
