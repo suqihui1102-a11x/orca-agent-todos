@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
+import { createQuickCaptureController } from '../src/web/board'
 import { buildCard, type CardHandlers } from '../src/web/card'
 import { buildEditorForm, type EditorHandlers } from '../src/web/editor'
 import { createInitialState } from '../src/web/state'
@@ -845,5 +846,149 @@ test('inline note: conflict retains multiline note and original rev only on same
     } finally {
       restore()
     }
+  }
+})
+
+function quickFixture(request: (method: string, input: Record<string, unknown>) => Promise<unknown>) {
+  let controller: ReturnType<typeof createQuickCaptureController>
+  const panel = panelFixture(request, { syncQuickCapture: () => controller?.sync() })
+  const { state, actions, controls } = panel
+  const mount = document.createElement('div')
+  let pending: Promise<void> | undefined
+  controller = createQuickCaptureController(mount, state, {
+    onInput: actions.setQuickCaptureText,
+    onSubmit: () => { pending = actions.quickCreate() }
+  })
+  controller.sync()
+  const input = () => controls.filter((node) => node.className === 'quick-capture-input').at(-1)!
+  return { ...panel, input, submitted: () => pending }
+}
+
+test('focused quick capture follows ledger, ignores detached events', async () => {
+  for (const cached of ['', 'B-only']) {
+    const requests: Record<string, unknown>[] = []
+    const { actions, state, input, doc, submitted, restore } = quickFixture(async (_, payload) => {
+      requests.push(payload)
+      return makeBoard({ filePath: 'B.md', snapshotVersion: 5 })
+    })
+    try {
+      const pathA = state.board!.filePath
+      if (cached) state.quickCaptureByPath['B.md'] = cached
+      const old = input()
+      doc.activeElement = old
+      old.value = 'A-only'
+      old.dispatchEvent(new Event('input'))
+      old.dispatchEvent(new Event('compositionstart'))
+      old.value += '中'
+      actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2, filePath: 'B.md' }))
+      const b = input()
+      assert.ok(b !== old)
+      assert.equal(b.value, cached)
+      old.dispatchEvent(new Event('compositionend'))
+      old.key('Enter')
+      assert.equal(state.quickCaptureText, cached)
+      doc.activeElement = b
+      b.value += 'z'
+      b.dispatchEvent(new Event('input'))
+      actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3 }))
+      assert.ok(input() !== old)
+      assert.equal(input().value, 'A-only')
+      old.dispatchEvent(new Event('input'))
+      old.dispatchEvent(new Event('compositionend'))
+      old.key('Enter')
+      assert.equal(requests.length, 0)
+      assert.equal(state.quickCaptureByPath[pathA], 'A-only')
+      assert.equal(state.quickCaptureByPath['B.md'], cached + 'z')
+      actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 4, filePath: 'B.md' }))
+      assert.equal(input().value, cached + 'z')
+      input().key('Enter')
+      await submitted()
+      assert.deepEqual(requests, [{ expectedFilePath: 'B.md', section: 'todo', title: cached + 'z', suggestedBot: '' }])
+      assert.equal(state.quickCaptureByPath['B.md'], '')
+      assert.equal(state.quickCaptureByPath[pathA], 'A-only')
+    } finally {
+      restore()
+    }
+  }
+})
+
+test('late create clears only the originating draft on success', async () => {
+  for (const outcome of ['success', 'conflict', 'error', 'rejected', 'wrong path']) {
+    const calls: Record<string, unknown>[] = []
+    const { actions, state, doc, input, submitted, restore } = quickFixture(async (_, payload) => {
+      calls.push(payload)
+      if (outcome === 'rejected') throw new Error('Failed')
+      return makeBoard({
+        snapshotVersion: 2, lastMutatedId: 'new-A',
+        ...(outcome === 'conflict' ? { conflict: 'Conflict' } : {}),
+        ...(outcome === 'error' ? { error: 'Failed' } : {}),
+        ...(outcome === 'wrong path' ? { filePath: 'B.md' } : {})
+      })
+    })
+    try {
+      const pathA = state.board!.filePath
+      state.quickCaptureByPath['B.md'] = 'B-only'
+      input().value = 'A-only'
+      input().dispatchEvent(new Event('input'))
+      input().key('Enter')
+      assert.equal(state.busy, true)
+      actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, filePath: 'B.md' }))
+      const b = input()
+      doc.activeElement = b
+      state.tab = 'done'
+      state.activeId = 'item_1'
+      state.toast = { message: 'Current ledger' }
+      await submitted()
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].expectedFilePath, pathA)
+      assert.equal(calls[0].title, 'A-only')
+      assert.equal(state.busy, false)
+      assert.equal(state.tab, 'done')
+      assert.equal(state.activeId, 'item_1')
+      assert.equal(state.toast.message, 'Current ledger')
+      assert.equal(input(), b)
+      assert.equal(doc.activeElement, b)
+      assert.equal(b.value, 'B-only')
+      assert.equal(state.quickCaptureText, 'B-only')
+      assert.equal(state.quickCaptureByPath['B.md'], 'B-only')
+      assert.equal(state.quickCaptureByPath[pathA], outcome === 'success' ? '' : 'A-only')
+    } finally {
+      restore()
+    }
+  }
+})
+
+test('same-path broadcast preserves composition', async () => {
+  const calls: Record<string, unknown>[] = []
+  const { actions, state, doc, input, submitted, restore } = quickFixture(async (_, payload) => {
+    calls.push(payload)
+    return makeBoard({ snapshotVersion: 4 })
+  })
+  try {
+    const board = state.board!
+    const a = input()
+    const placeholder = a.placeholder
+    doc.activeElement = a
+    a.value = '!urgent @secretary A'
+    a.dispatchEvent(new Event('input'))
+    a.dispatchEvent(new Event('compositionstart'))
+    a.value += '中'
+    a.dispatchEvent(new Event('input'))
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2 }))
+    assert.equal(input(), a)
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, config: { ...board.config, language: 'en' } }))
+    assert.equal(input(), a)
+    assert.equal(doc.activeElement, a)
+    assert.ok(a.placeholder !== placeholder)
+    assert.equal(a.value, '!urgent @secretary A中')
+    a.key('Enter', { isComposing: true })
+    a.key('Enter')
+    assert.equal(calls.length, 0)
+    a.dispatchEvent(new Event('compositionend'))
+    a.key('Enter')
+    await submitted()
+    assert.deepEqual(calls, [{ expectedFilePath: board.filePath, section: 'urgent', title: 'A中', suggestedBot: 'secretary' }])
+  } finally {
+    restore()
   }
 })

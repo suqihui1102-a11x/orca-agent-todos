@@ -678,6 +678,12 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         title: parsed.title,
         suggestedBot: parsed.suggestedBot
       })
+      if (state.board?.filePath !== expectedPath) {
+        if (nextBoard.filePath === expectedPath && !nextBoard.conflict && !nextBoard.error) {
+          state.quickCaptureByPath[expectedPath] = ''
+        }
+        return
+      }
       if (applyBoardResponse(nextBoard)) {
         state.quickCaptureText = ''
         if (expectedPath) state.quickCaptureByPath[expectedPath] = ''
@@ -692,7 +698,9 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         showToast({ message: s.toastSaved })
       }
     } catch (e) {
-      showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+      if (state.board?.filePath === expectedPath) {
+        showToast({ message: `Save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
+      }
     } finally {
       finishBusy()
     }

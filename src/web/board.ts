@@ -21,8 +21,7 @@ export interface QuickCaptureHandlers {
 
 /** 持久顶部自然语法速记栏：不随面板重绘销毁，保障中文 IME 连续录入 */
 export function createQuickCaptureController(mount: HTMLElement, state: AppState, handlers: QuickCaptureHandlers) {
-  let built = false
-  let builtLocale = ''
+  let builtPath = ''
   let inputEl: HTMLInputElement | null = null
   let previewEl: HTMLElement | null = null
   let wrapEl: HTMLElement | null = null
@@ -44,9 +43,8 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
 
   function syncVisibilityAndValue(): void {
     const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
-    if (!built || builtLocale !== locale) {
-      ensure()
-      return
+    if (!inputEl || builtPath !== state.quickCaptureFilePath) {
+      buildInput(state.quickCaptureFilePath)
     }
     if (wrapEl) {
       wrapEl.hidden = state.settingsOpen || state.triageMode || state.creating || state.loading
@@ -55,58 +53,58 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
       inputEl.value = state.quickCaptureText
     }
     if (inputEl) {
+      inputEl.placeholder = getStrings(locale).quickCapturePlaceholder
       inputEl.disabled = state.busy
     }
     updatePreview()
   }
 
-  function ensure(): void {
-    const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
-    built = true
-    builtLocale = locale
-    const s = getStrings(locale)
+  function buildInput(path: string): void {
+    builtPath = path
 
     wrapEl = el('div', { class: 'quick-capture-wrap' })
     const box = el('div', { class: 'quick-capture' })
     box.append(el('span', { class: 'quick-capture-icon' }, svgIcon(ICONS.plus, 13)))
 
-    inputEl = el('input', {
+    const input = el('input', {
       id: 'quick-capture-input',
       class: 'quick-capture-input',
       type: 'text',
-      placeholder: s.quickCapturePlaceholder,
       value: state.quickCaptureText
     })
+    inputEl = input
+    // A → B → A 后路径相同，仍须拒绝旧节点迟到的组合输入事件。
+    const isCurrent = () => input === inputEl && path === state.quickCaptureFilePath
     let composing = false
-    inputEl.addEventListener('compositionstart', () => {
-      composing = true
+    input.addEventListener('compositionstart', () => {
+      if (isCurrent()) composing = true
     })
-    inputEl.addEventListener('compositionend', () => {
+    input.addEventListener('compositionend', () => {
+      if (!isCurrent()) return
       composing = false
-      handlers.onInput(inputEl?.value ?? '')
+      handlers.onInput(input.value)
       updatePreview()
     })
-    inputEl.addEventListener('input', () => {
-      if (composing) return
-      handlers.onInput(inputEl?.value ?? '')
+    input.addEventListener('input', () => {
+      if (!isCurrent() || composing) return
+      handlers.onInput(input.value)
       updatePreview()
     })
-    inputEl.addEventListener('keydown', (e) => {
-      if (e.isComposing) return
+    input.addEventListener('keydown', (e) => {
+      if (!isCurrent() || composing || e.isComposing) return
       if (e.key === 'Enter') {
         e.preventDefault()
         handlers.onSubmit()
       } else if (e.key === 'Escape') {
         e.preventDefault()
-        inputEl?.blur()
+        input.blur()
       }
     })
 
     previewEl = el('div', { class: 'qc-preview' })
-    box.append(inputEl, previewEl)
+    box.append(input, previewEl)
     wrapEl.append(box)
     mount.replaceChildren(wrapEl)
-    syncVisibilityAndValue()
   }
 
   function focus(): void {
@@ -114,7 +112,7 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
     inputEl.focus()
   }
 
-  return { ensure, sync: syncVisibilityAndValue, focus }
+  return { ensure: syncVisibilityAndValue, sync: syncVisibilityAndValue, focus }
 }
 
 export interface BoardHandlers {
