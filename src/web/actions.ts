@@ -709,6 +709,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   async function saveInlineNote(item: TodoItem, nextNote: string, boundFilePath: string): Promise<void> {
     if (state.busy) return
     const s = t()
+    const dispatchGen = state.dispatchGen
     state.busy = true
     try {
       const nextBoard = await orca.plugin.request('todos.upsert', {
@@ -726,9 +727,16 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (state.board?.filePath !== boundFilePath) return
       if (applyBoardResponse(nextBoard)) {
-        if (nextBoard.lastMutatedId) {
-          state.expandedId = nextBoard.lastMutatedId
-          state.activeId = nextBoard.lastMutatedId
+        const { lastMutatedId, lastMutatedRev } = nextBoard
+        if (lastMutatedId && state.dispatchGen === dispatchGen && nextBoard.filePath === boundFilePath) {
+          state.expandedId = lastMutatedId
+          state.activeId = lastMutatedId
+          // 只认本次写回且仍在展示的版本，不能替用户确认更晚的外部更新。
+          if (state.dispatchId === item.id && state.dispatchFilePath === boundFilePath &&
+              lastMutatedId === item.id && lastMutatedRev &&
+              state.board.items.some((i) => i.id === item.id && i.rev === lastMutatedRev)) {
+            state.dispatchRev = lastMutatedRev
+          }
         }
         showToast({ message: s.toastNoteSaved })
       } else if (nextBoard.conflict && nextBoard.filePath === boundFilePath) {
@@ -1083,7 +1091,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ...(state.board?.truncated ? { boardTruncated: true } : {}),
         moveToDoing
       })
-      if (res.board) applyBoardResponse(res.board)
+      if (res.board && state.board?.filePath === filePath) applyBoardResponse(res.board)
       if (res.ok) {
         // 仅当抽屉未切换至新条目/新会话代次时才关闭并更新焦点，防止异步竞态误关新抽屉或抢占新条目焦点
         if (state.dispatchGen === myGen && state.dispatchId === itemId) {
@@ -1100,6 +1108,12 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         }
         showToast({ message: res.warning ? res.message : `✓ ${res.message}` }, res.warning ? 6500 : undefined)
       } else {
+        // 首次拒发后展示已通过快照门禁的当前版本，等待用户再次确认发送。
+        if (res.board && res.board.filePath === filePath && state.board?.filePath === filePath &&
+            state.dispatchGen === myGen && state.dispatchId === itemId) {
+          const latest = state.board.items.find((i) => i.id === itemId)
+          if (latest?.rev) state.dispatchRev = latest.rev
+        }
         if (res.closedChatId && state.dispatchGen === myGen && state.dispatchId === itemId &&
             state.dispatchTarget === targetBot && state.board?.filePath === filePath) {
           const saved = state.board?.itemChats?.[itemId]?.[targetBot]

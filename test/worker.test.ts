@@ -2345,3 +2345,52 @@ test('v0.6: preflight drops only confirmed missing chats and returns the prior c
     cleanup()
   }
 })
+
+test('upsert round-trips note paragraphs and detail indentation on create/edit', async () => {
+  const { file, ctrl, cleanup } = createHandoffFixture('en')
+  try {
+    const base = { expectedFilePath: file, section: 'todo' as const }
+    for (const [index, fields] of [
+      { note: 'L1\n\nL2', detail: 'D1  \n  D2', source: 'Alice\nBob' },
+      { note: 'L1\n  L2', detail: 'D1\n\n  D2', source: 'Alice\n\nBob' },
+      { note: 'L1\nL2', detail: 'D1\n\n  D2', source: 'Alice Bob' },
+      { note: ' L1 \r\n \r\n  L2 ', detail: ' D1  \r\n\r\n  D2 ', source: ' Alice\r\n\r\nBob ' },
+      { note: 'L1\r  L2', detail: 'D1  \r\r  D2', source: 'Alice\rBob' }
+    ].entries()) {
+      for (const mode of ['create', 'edit']) {
+        const title = mode + ' task ' + index
+        const seed = mode === 'edit' ? await ctrl.handleUpsert({ ...base, title }) : undefined
+        if (seed) assert.ok(seed.lastMutatedId && seed.lastMutatedRev)
+        const result = await ctrl.handleUpsert({
+          ...base, title, ...fields, id: seed?.lastMutatedId, expectedRev: seed?.lastMutatedRev
+        })
+        assert.ok(!result.conflict && !result.error, result.conflict ?? result.error)
+        const markdown = readFileSync(file, 'utf8')
+        const detail = index === 0 ? 'D1\n  D2' : 'D1\n\n  D2'
+        const lines = index === 0 ? 'D1\n  >   D2' : 'D1\n  > \n  >   D2'
+        assert.ok(markdown.includes(`**${title}** (Alice Bob): ${lines}\n  - 📝 Note: L1\n  - 📝 Note: L2\n`))
+        const parsed = parseTodoMarkdown(markdown).items.find((i) => i.id === result.lastMutatedId)!
+        assert.equal(parsed.title, title)
+        assert.equal(parsed.rev, result.lastMutatedRev)
+        assert.equal(parsed.note, 'L1\nL2')
+        assert.equal(parsed.detail, detail)
+        assert.equal(parsed.source, 'Alice Bob')
+        assert.deepEqual(result.items.find((i) => i.id === parsed.id), parsed)
+      }
+    }
+
+    // 未传字段须沿用旧值，无法无损回读的来源仍应拒写。
+    const [item] = (await ctrl.handleLoad()).items
+    const edited = await ctrl.handleUpsert({ ...base, id: item.id, expectedRev: item.rev, title: 'Renamed' })
+    const renamed = edited.items.find((i) => i.id === edited.lastMutatedId)!
+    assert.equal(renamed.note, item.note)
+    assert.equal(renamed.detail, item.detail)
+    assert.equal(renamed.source, item.source)
+    const before = readFileSync(file, 'utf8')
+    const invalid = await ctrl.handleUpsert({ ...base, title: 'Invalid source', source: 'unbalanced (' })
+    assert.ok(invalid.conflict?.includes('round-trip'))
+    assert.equal(readFileSync(file, 'utf8'), before)
+  } finally {
+    cleanup()
+  }
+})

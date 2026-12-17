@@ -724,6 +724,134 @@ function panelFixture(
   }
 }
 
+test('own note save advances drawer rev', async () => {
+  const sends: Record<string, unknown>[] = []
+  const board = makeBoard({ itemChats: { item_1: { 'dev-bot': 'chat-current' } } })
+  const [item] = board.items
+  const updated = { ...item, rev: 'r2', note: 'New note' }
+  const saved = { ...board, items: [updated], snapshotVersion: 2, lastMutatedId: item.id, lastMutatedRev: updated.rev }
+  const { actions, state, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.listRelatedItems') return { items: [], partial: false, error: false }
+    if (method === 'todos.upsert') return saved
+    sends.push(input)
+    return { ok: true, message: 'Sent' }
+  })
+  try {
+    actions.handleBoardBroadcast(board)
+    actions.startDispatch(item)
+    const gen = state.dispatchGen
+    await Promise.resolve()
+    assert.equal(state.dispatchChatMode, 'reuse')
+    actions.setDispatchChatMode('new')
+    actions.setDispatchIntent('draft')
+    const preset = state.dispatchText
+    const pending = actions.saveInlineNote(item, updated.note, board.filePath)
+    actions.handleBoardBroadcast(saved)
+    assert.equal(state.dispatchRev, item.rev)
+    await pending
+    assert.equal(state.dispatchRev, updated.rev)
+    assert.equal(state.dispatchGen, gen)
+    assert.equal(state.dispatchIntent, 'draft')
+    assert.equal(state.dispatchText, preset)
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(sends.map((s) => s.expectedItemRev), ['r2'])
+    assert.equal(sends[0].chatMode, 'new')
+    assert.equal(sends[0].instruction, preset)
+    assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})
+
+test('external rev requires one rejection and manual retry', async () => {
+  const board = makeBoard({ itemChats: { item_1: { 'dev-bot': 'chat-current' } } })
+  const [item] = board.items
+  const latest = { ...board, snapshotVersion: 3, items: [{ ...item, rev: 'r2', note: 'External note' }] }
+  const sends: Record<string, unknown>[] = []
+  const { actions, state, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.listRelatedItems') return { items: [], partial: false, error: false }
+    sends.push(input)
+    if (sends.length === 1) return { ok: false, message: 'Review changes', board: latest }
+    return { ok: true, message: 'Sent' }
+  })
+  try {
+    actions.handleBoardBroadcast(board)
+    actions.startDispatch(item)
+    const gen = state.dispatchGen
+    await Promise.resolve()
+    actions.setDispatchChatMode('new')
+    actions.setDispatchCustomInput('Keep this instruction')
+    actions.handleBoardBroadcast(latest)
+    assert.equal(state.dispatchRev, item.rev)
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(sends.map((s) => s.expectedItemRev), [item.rev])
+    assert.equal(state.dispatching, false)
+    assert.equal(state.dispatchGen, gen)
+    assert.equal(state.dispatchId, item.id)
+    assert.equal(state.dispatchRev, 'r2')
+    assert.equal(state.board?.items[0].note, 'External note')
+    assert.equal(state.dispatchChatMode, 'new')
+    assert.equal(state.dispatchIntent, 'custom')
+    assert.equal(state.dispatchText, 'Keep this instruction')
+    await actions.sendDispatch(item.id)
+    assert.deepEqual(sends.map((s) => s.expectedItemRev), [item.rev, 'r2'])
+    assert.equal(sends[1].instruction, 'Keep this instruction')
+    assert.equal(sends[1].chatMode, 'new')
+    assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})
+
+test('late note and dispatch responses cannot authorize another drawer or a different item', async () => {
+  const board = makeBoard()
+  const [item] = board.items
+  for (const operation of ['note', 'dispatch']) {
+    for (const change of ['reopen', 'ledger', 'different id', 'missing', 'newer snapshot', 'missing rev']) {
+      const updated = {
+        ...item,
+        id: change === 'different id' ? 'item_2' : item.id,
+        rev: change === 'missing rev' ? '' : 'r2'
+      }
+      const response = makeBoard({
+        snapshotVersion: 2, items: change === 'missing' ? [] : [updated],
+        lastMutatedId: updated.id, lastMutatedRev: updated.rev
+      })
+      const { actions, state, restore } = panelFixture(async (method) => {
+        if (method === 'todos.listRelatedItems') return { items: [], partial: false, error: false }
+        if (method === 'todos.upsert') return response
+        return { ok: false, message: 'Review changes', board: response }
+      })
+      try {
+        actions.startDispatch(item)
+        await Promise.resolve()
+        const pending = operation === 'note'
+          ? actions.saveInlineNote(item, 'Draft', board.filePath)
+          : actions.sendDispatch(item.id)
+        if (change === 'ledger') {
+          actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, filePath: 'B.md' }))
+          actions.startDispatch(item)
+        } else if (change === 'reopen') {
+          actions.closeDispatch()
+          actions.startDispatch(item)
+        } else if (change === 'newer snapshot') {
+          actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 3, items: [{ ...item, rev: 'r3' }] }))
+        }
+        actions.setDispatchCustomInput('Current instruction')
+        await pending
+        assert.equal(state.dispatchRev, operation === 'dispatch' && change === 'newer snapshot' ? 'r3' : item.rev)
+        assert.equal(state.dispatchFilePath, change === 'ledger' ? 'B.md' : board.filePath)
+        assert.equal(state.dispatchId, item.id)
+        assert.equal(state.dispatchText, 'Current instruction')
+        assert.equal(state.dispatching, false)
+        assert.equal(state.busy, false)
+      } finally {
+        restore()
+      }
+    }
+  }
+})
+
 test('inline note: broadcast before response never re-enters render', async () => {
   const requests: Record<string, unknown>[] = []
   let respond!: (board: TodoBoard) => void
