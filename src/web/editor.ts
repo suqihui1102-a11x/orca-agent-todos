@@ -196,16 +196,14 @@ export function buildEditorForm(
     detailInput.addEventListener('keydown', submitShortcut)
     form.append(detailInput)
 
-    const noteInput = el('input', {
-      class: 'input',
-      type: 'text',
-      placeholder: s.notePlaceholder,
-      value: state.draft.note
-    })
+    const noteInput = state.draft.note.includes('\n')
+      ? el('textarea', { class: 'textarea', placeholder: s.notePlaceholder })
+      : el('input', { class: 'input', type: 'text', placeholder: s.notePlaceholder })
+    noteInput.value = state.draft.note
     noteInput.addEventListener('input', () => {
       state.draft.note = noteInput.value
     })
-    noteInput.addEventListener('keydown', submitShortcut)
+    noteInput.onkeydown = submitShortcut
     form.append(noteInput)
 
     const linkRow = el('div', { class: 'field-row' })

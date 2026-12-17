@@ -167,6 +167,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   function finishBusy(): void {
+    deferredBoardRender = false
     state.busy = false
     ui.syncQuickCapture()
     ui.renderBoard()
@@ -421,10 +422,14 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   function flushDeferredBoardRender(): void {
     if (!deferredBoardRender) return
-    deferredBoardRender = false
-    if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
-      ui.renderBoard()
-    }
+    // 移动缓存卡片也会同步触发失焦，等 DOM 更新完成再检查焦点和刷新标志。
+    queueMicrotask(() => {
+      if (!deferredBoardRender || state.busy || document.activeElement?.closest('.inline-note-wrap')) return
+      deferredBoardRender = false
+      if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
+        ui.renderBoard()
+      }
+    })
   }
 
   function openCreateComposer(): void {
@@ -499,7 +504,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.renderBoard()
   }
 
-  function startEdit(item: TodoItem, ignoreCache = false): void {
+  function prepareEdit(item: TodoItem, ignoreCache: boolean): void {
     if (state.editingId !== item.id) {
       stashCurrentDraft()
     }
@@ -543,6 +548,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         notifyDefaultBot: false
       }
     }
+  }
+
+  function startEdit(item: TodoItem, ignoreCache = false): void {
+    prepareEdit(item, ignoreCache)
     ui.updateTopbar()
     ui.syncQuickCapture()
     ui.renderBoard()
@@ -707,12 +716,19 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         attachmentLinks: item.attachmentLinks ?? item.links,
         note: nextNote
       })
+      if (state.board?.filePath !== boundFilePath) return
       if (applyBoardResponse(nextBoard)) {
         if (nextBoard.lastMutatedId) {
           state.expandedId = nextBoard.lastMutatedId
           state.activeId = nextBoard.lastMutatedId
         }
         showToast({ message: s.toastNoteSaved })
+      } else if (nextBoard.conflict && nextBoard.filePath === boundFilePath) {
+        // 保留起草时的快照和版本，覆盖最新内容仍需人工确认。
+        prepareEdit(item, true)
+        state.draft.note = nextNote
+        state.editConflict = nextBoard.conflict
+        ui.updateTopbar()
       }
     } catch (e) {
       showToast({ message: `Note save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
