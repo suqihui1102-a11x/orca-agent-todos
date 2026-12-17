@@ -93,7 +93,10 @@ function buildInlineNoteRow(
   }
 
   input.addEventListener('input', syncDirty)
-  input.addEventListener('blur', () => handlers.onInlineNoteBlur())
+  wrap.addEventListener('focusout', (e) => {
+    if (e.relatedTarget instanceof Node && wrap.contains(e.relatedTarget)) return
+    handlers.onInlineNoteBlur()
+  })
   input.addEventListener('keydown', (e) => {
     if (e.isComposing) return
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -106,6 +109,7 @@ function buildInlineNoteRow(
       input.blur()
     }
   })
+  saveBtn.addEventListener('mousedown', (e) => e.preventDefault())
   saveBtn.addEventListener('click', commit)
   wrap.append(input, saveBtn)
   return wrap
