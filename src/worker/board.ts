@@ -15,6 +15,7 @@ export interface BoardExtras {
   lastDispatches?: TodoBoard['lastDispatches']
   conflict?: string
   configWarning?: string
+  mcpWarning?: string
   storageError?: string
 }
 
@@ -39,6 +40,8 @@ export function buildBoardObject(
     totalItems: parsed.items.length,
     truncated: false,
     pendingChanges: pendingItems,
+    ...(pendingItems[0]?.overflow ? { pendingOverflow: true } : {}),
+    ...(extra.mcpWarning ? { mcpWarning: extra.mcpWarning } : {}),
     ...(extra.legacyPendingCount ? { legacyPendingCount: extra.legacyPendingCount } : {}),
     availableBots: bots,
     effectiveDefaultBot,
@@ -68,6 +71,7 @@ export function observableFingerprint(b: TodoBoard): string {
     b.lastDispatches ?? null,
     b.config,
     b.error ?? '',
+    b.mcpWarning ?? '',
     b.configWarning ?? '',
     b.storageError ?? ''
   ])
@@ -79,6 +83,7 @@ function clampConfigForFallback(cfg: PluginConfig): PluginConfig {
     resolvedFilePath: cfg.resolvedFilePath.slice(0, 256),
     defaultBot: cfg.defaultBot.slice(0, 64),
     language: cfg.language,
+    agentAccess: cfg.agentAccess,
     notifyOnUrgent: cfg.notifyOnUrgent,
     pollIntervalSec: cfg.pollIntervalSec
   }

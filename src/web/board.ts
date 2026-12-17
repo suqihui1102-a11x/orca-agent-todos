@@ -445,6 +445,9 @@ export function createBoardController(
       frag.append(el('div', { class: 'error-banner' }, board.error))
     }
 
+    if (board?.mcpWarning) {
+      frag.append(el('div', { class: 'sync-banner is-warn' }, el('div', { class: 'sync-banner-text' }, board.mcpWarning)))
+    }
     if (board?.configWarning) {
       frag.append(
         el('div', { class: 'sync-banner is-warn' }, el('div', { class: 'sync-banner-text' }, board.configWarning))
@@ -531,6 +534,7 @@ export function createBoardController(
           'div',
           { class: 'sync-banner-text' },
           el('div', { style: 'font-weight:600;' }, s.pendingTitle(pending.length)),
+          board?.pendingOverflow ? el('div', { class: 'sync-banner-sub' }, s.pendingOverflow) : null,
           el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary))
         ),
         el(

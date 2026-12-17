@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DispatchIntent, TodoBoard, TodoItem } from '../protocol'
+import { canonicalAnchor } from './dedupe'
 import { hashText } from './disk'
 
 const MAX_TRACKED_ITEMS = 120
@@ -26,7 +27,7 @@ export interface ItemChatMeta {
 
 export type LedgerChatBindings = {
   items: Record<string, Record<string, SavedChatEntry>>
-  batchSync: Record<string, SavedChatEntry>
+  batchSync: Record<string, { chatId: string; createdAt?: number; updatedAt: number; sendCount?: number }>
 }
 
 function chatStorageKey(ledgerPath: string): string {
@@ -77,8 +78,13 @@ function normalizeBindings(raw: unknown): LedgerChatBindings {
 
   if (rec.batchSync && typeof rec.batchSync === 'object' && !Array.isArray(rec.batchSync)) {
     for (const [bot, entry] of Object.entries(rec.batchSync as Record<string, unknown>)) {
-      if (bot && isSavedChatEntry(entry)) {
-        out.batchSync[bot] = normalizeEntry(entry)
+      if (bot && isSavedChatEntry(entry) && entry.chatId) {
+        const { createdAt, sendCount } = entry as LedgerChatBindings['batchSync'][string]
+        out.batchSync[bot] = {
+          chatId: entry.chatId.trim(), updatedAt: entry.updatedAt,
+          createdAt: typeof createdAt === 'number' ? createdAt : entry.updatedAt,
+          sendCount: typeof sendCount === 'number' && Number.isSafeInteger(sendCount) && sendCount > 0 ? sendCount : 1
+        }
       }
     }
   }
@@ -87,16 +93,7 @@ function normalizeBindings(raw: unknown): LedgerChatBindings {
 
 // 只允许指向具体消息、讨论或代码事项的永久链接，拒绝共享页面与整段私聊。
 export function isItemAnchor(value: string): boolean {
-  try {
-    const { protocol, pathname, searchParams } = new URL(value)
-    if (!['https:', 'http:'].includes(protocol) || /\/(?:wiki|docs?|docx|base|sheets?)(?:\/|$)/i.test(pathname)) return false
-    if (searchParams.has('openChatId')) return !!searchParams.get('openChatId') && !!searchParams.get('position')
-    return !!(searchParams.get('messageId') || searchParams.get('threadId')) ||
-      /\/(?:messages?|threads?)\/[^/]+\/?$/i.test(pathname) ||
-      /\/(?:pulls?|pull_requests|merge_requests|mr|pr|issues?)\/(?:[A-Za-z0-9]+-)?\d+\/?$/i.test(pathname)
-  } catch {
-    return false
-  }
+  return canonicalAnchor(value) !== undefined
 }
 
 export function uniqueAnchors(items: TodoItem[]): Set<string> {
@@ -266,12 +263,23 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
   }
 
   async function getBatchSyncChat(ledgerPath: string, bot: string): Promise<string> {
-    return (await read(ledgerPath)).batchSync[bot]?.chatId ?? ''
+    const entry = (await read(ledgerPath)).batchSync[bot]
+    const now = Date.now()
+    if (!entry || new Date(entry.createdAt ?? entry.updatedAt).toDateString() !== new Date(now).toDateString() ||
+        (entry.sendCount ?? 1) >= 5 || now - entry.updatedAt >= 2 * 60 * 60 * 1000) return ''
+    return entry.chatId
   }
 
-  async function setBatchSyncChat(ledgerPath: string, bot: string, chatId: string): Promise<void> {
+  async function setBatchSyncChat(ledgerPath: string, bot: string, chatId: string, fresh = false): Promise<void> {
     await update(ledgerPath, (data) => {
-      data.batchSync[bot] = { chatId, updatedAt: Date.now() }
+      const now = Date.now()
+      const prev = data.batchSync[bot]
+      const reuse = !fresh && prev?.chatId === chatId
+      data.batchSync[bot] = {
+        chatId, updatedAt: now,
+        createdAt: reuse ? prev.createdAt ?? prev.updatedAt : now,
+        sendCount: reuse ? (prev.sendCount ?? 1) + 1 : 1
+      }
       return true
     })
   }

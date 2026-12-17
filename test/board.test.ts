@@ -33,6 +33,7 @@ function makeSampleBoard(count: number, overrides: Partial<TodoBoard> = {}): Tod
       resolvedFilePath: '/tmp/TODO.md',
       defaultBot: '',
       language: 'auto',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     },
@@ -67,6 +68,7 @@ test('extreme metadata fallback clamps oversized config.defaultBot and updatedAt
       resolvedFilePath: '/tmp/TODO.md',
       defaultBot: hugeBot,
       language: 'auto',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     }

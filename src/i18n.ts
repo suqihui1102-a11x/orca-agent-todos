@@ -1,4 +1,4 @@
-import type { DispatchIntent, LanguageMode, ResolvedLocale } from './protocol'
+import type { AgentAccess, DispatchIntent, LanguageMode, ResolvedLocale } from './protocol'
 
 export function resolveLocale(setting: unknown, hostLocale?: string): ResolvedLocale {
   if (setting === 'en' || setting === 'zh-CN') return setting
@@ -139,6 +139,9 @@ export interface Strings {
   settingsBotLabel: string
   settingsBotAuto: string
   settingsLangLabel: string
+  pendingOverflow: string
+  settingsAccessLabel: string
+  settingsAccessModes: Record<AgentAccess, string>
   settingsPollLabel: string
   settingsNotifyLabel: string
   settingsSave: string
@@ -299,6 +302,9 @@ const ZH: Strings = {
   settingsBotLabel: '默认协作 Bot',
   settingsBotAuto: '自动检测（优先 secretary 或首个 Bot）',
   settingsLangLabel: '界面语言',
+  pendingOverflow: '较早的编辑已截断，通知时会提示 Bot 按需查阅原文件。',
+  settingsAccessLabel: '本机 Agent 访问权限（MCP）',
+  settingsAccessModes: { 'read-write': '读写', read: '只读', off: '关闭' },
   settingsPollLabel: '后台检查间隔（秒）',
   settingsNotifyLabel: '外部新增紧急待办时弹窗提醒',
   settingsSave: '保存设置',
@@ -473,6 +479,9 @@ const EN: Strings = {
   settingsBotLabel: 'Default Bot',
   settingsBotAuto: 'Auto-detect (secretary or first bot)',
   settingsLangLabel: 'Language',
+  pendingOverflow: 'Earlier edits were truncated. The bot may check the file when notified.',
+  settingsAccessLabel: 'Local agent access (MCP)',
+  settingsAccessModes: { 'read-write': 'Read and write', read: 'Read only', off: 'Off' },
   settingsPollLabel: 'Background Check (sec)',
   settingsNotifyLabel: 'Desktop notification on new Urgent todos',
   settingsSave: 'Save Settings',

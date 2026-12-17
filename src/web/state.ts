@@ -1,4 +1,4 @@
-import type { DispatchChatMode, DispatchIntent, LanguageMode, RelatedItemsResult, TodoBoard, TodoItem, TodoSection } from '../protocol'
+import type { AgentAccess, DispatchChatMode, DispatchIntent, LanguageMode, RelatedItemsResult, TodoBoard, TodoItem, TodoSection } from '../protocol'
 
 export type FilterTab = 'open' | 'urgent' | 'doing' | 'todo' | 'done'
 export type SemanticChip = 'all' | 'promised'
@@ -41,6 +41,7 @@ export interface SettingsDraft {
   todoFilePath: string
   defaultBot: string
   language: LanguageMode
+  agentAccess: AgentAccess
   notifyOnUrgent: boolean
   pollIntervalSec: number
 }
@@ -188,6 +189,7 @@ export function createInitialState(): AppState {
       todoFilePath: '~/orca/TODO.md',
       defaultBot: '',
       language: 'auto',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     },

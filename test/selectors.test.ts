@@ -28,6 +28,7 @@ test('deriveBoardView groups items in a single pass and caches view per board sn
       resolvedFilePath: '/tmp/TODO.md',
       defaultBot: '',
       language: 'auto',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     },
@@ -109,6 +110,7 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
       resolvedFilePath: '/tmp/TODO.md',
       defaultBot: 'ghost-unverified-bot',
       language: 'zh-CN',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     },

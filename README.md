@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img alt="Orca Plugin" src="https://img.shields.io/badge/Orca%20Plugin-%3E%3D1.4.265-2563EB?style=flat-square" />
+  <img alt="Orca Plugin" src="https://img.shields.io/badge/Orca%20Plugin-%3E%3D1.4.276-2563EB?style=flat-square" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-0-16A34A?style=flat-square" />
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" />
   <img alt="Local First" src="https://img.shields.io/badge/Telemetry-Zero-0F172A?style=flat-square" />
@@ -31,7 +31,7 @@ When Orca bots run scheduled automations or `Look around` sweeps, their findings
 - **Bidirectional Markdown sync (0 tokens on routine edits)**: Every checkbox toggle, new task, priority/In-Progress shift, and owner note writes atomically to your configured Markdown file (default `~/orca/TODO.md`). When your bot updates the file on disk, the panel and status bar refresh in real time via `fs.watch`.
 - **Two-way agent awareness with explicit intent boundaries**:
   - **Passive (0 tokens)**: Bots read your latest checked items and `📝 Note:` lines on their next scheduled run.
-  - **Notify** shares manual edits with the default bot for awareness only. It asks the bot to avoid starting work or forwarding tasks.
+  - **Notify** groups consecutive edits to the same task into a status-only digest. The bot may reread the file only if the 25-entry queue overflowed. Each bot gets a fresh sync chat after five sends, two idle hours or a local date change.
 - **Direct dispatch and continuity (v0.6.0)**: Keep commitments in `TODO.md` and execution and review in Bot Inbox. **Send to Agent** selects the verified suggested bot, then a verified previous recipient, then the default. Fresh suggestions default to **Follow up**. Existing work defaults to a read-only **Check status**.
   - The drawer checks up to 100 open items on demand for the selected bot. It uses saved bindings or unique message, thread, PR, MR or issue links. Continue an item, reuse the last chat or start a **New sub-task**. Home items are view-only. Refresh if the status is unavailable or incomplete.
   - Click the **Sent to** badge to reopen the chat. Dispatch history stays in local plugin storage. An automatic move to **In Progress** leaves owner notes intact and adds no pending sync.
@@ -76,10 +76,19 @@ All paths and bots are **100% configurable** — either from **Orca Settings →
 | `todoFilePath` | `~/orca/TODO.md` | Path to your shared Markdown TODO file (`~` expands to your home directory; auto-created on first write). |
 | `defaultBot` | *(auto-detect)* | Bot for edit notifications and fallback dispatch. Leave blank to prefer `secretary` or your first Orca bot. |
 | `language` | `auto` | `auto` (follow Orca locale), `en`, or `zh-CN`. |
+| `agentAccess` | `read-write` | Local MCP tool access. Choose `read-write`, `read` or `off`. Health checks remain available. |
 | `notifyOnUrgent` | `true` | Send a desktop notification when an external agent adds a new 🔴 Urgent task. |
 | `pollIntervalSec` | `5` | Safety fallback poll interval (2–120s) alongside `fs.watch`. |
 
 ---
+
+## Talk to Agent Todos (v0.7.0)
+
+Orca 1.4.276+ offers the built-in `agent-todos` Streamable HTTP MCP server to agents it launches. No separate install is needed. Try “Add two Agent Todos for the release, then mark the checklist in progress.”
+
+The six tools (`list`, `search`, `get`, `add`, `update`, `set_status`, all prefixed with `agent_todos_`) work only on the configured ledger. List or search first for `ledgerId`. Edits require the current `expectedRev`. Reuse a write's `requestId` only for identical retries (last 50 receipts). Adds check up to 20 tasks per call against the entire ledger and the batch. Completed matches stay closed. Owner notes are read-only. Agent edits never enter the manual sync queue.
+
+The endpoint `http://127.0.0.1:47921/mcp` rejects browser origins and checks the Host header. Other local processes can also call it without a token. Set `agentAccess` to `read` or `off` to restrict access. If the port is busy, the panel shows a warning and continues working.
 
 ## Shared Markdown Contract (`TODO.md`)
 
@@ -124,9 +133,9 @@ Drop this snippet into your secretary / triage bot's `SOUL.md` or scheduled auto
 
 ## Architecture & Security
 
-- **Zero runtime npm dependencies**: Pure TypeScript (`src/worker.ts`, `src/parser.ts`, `src/web/main.ts`) transpiled natively by Orca (`>=1.4.265`), with localized card DOM reuse, in-place cursor updates, non-blocking async bot discovery, and zero-storage-read idle polling.
+- **Zero runtime npm dependencies**: Pure TypeScript (`src/worker.ts`, `src/parser.ts`, `src/web/main.ts`) transpiled natively by Orca (`>=1.4.276`), with localized card DOM reuse, in-place cursor updates, non-blocking async bot discovery, and zero-storage-read idle polling.
 - **Atomic writes + serialized write queue**: Concurrent edits in the panel are serialized in-process, verified for full-field Markdown round-trip fidelity + monotonic snapshot versioning, and written via temp-file + `renameSync` — preventing torn reads or race conditions with active bots.
-- **Minimal permissions & zero telemetry**: Declares only `storage:own`, `settings:own`, and `notifications:show`. Never sends data over the network; all bot dispatches run locally via `orca orchestration send`.
+- **Minimal permissions & zero telemetry**: Declares only `storage:own`, `settings:own`, and `notifications:show`. MCP listens only on loopback. Bot dispatches run locally via `orca orchestration send`.
 - **XSS-safe & ReDoS-safe rendering**: Single-pass `O(n)` link scanning and DOM text-node rendering with strict `http(s)://` URL validation — never `innerHTML`.
 
 ---

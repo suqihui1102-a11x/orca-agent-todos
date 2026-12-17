@@ -58,9 +58,21 @@ export type PendingChange = {
   id: string
   at: string
   summary: string
+  itemId?: string
+  previousItemId?: string
+  kind?: 'add' | 'update' | 'move' | 'complete' | 'reopen' | 'delete'
+  section?: TodoSection
+  title?: string
+  changedFields?: string[]
+  notePreview?: string
+  /** 队首之前有因容量限制丢弃的编辑，随批量回执一起清除。 */
+  overflow?: boolean
 }
 
+export type AgentAccess = 'read-write' | 'read' | 'off'
+
 export type PluginConfig = {
+  agentAccess: AgentAccess
   todoFilePath: string
   resolvedFilePath: string
   defaultBot: string
@@ -83,6 +95,8 @@ export type TodoBoard = {
   /** 当极端情况下元数据/Bot 名称被 IPC 预算截断时为 true，前端需禁用高危操作 */
   truncatedMeta?: boolean
   pendingChanges: PendingChange[]
+  pendingOverflow?: boolean
+  mcpWarning?: string
   legacyPendingCount?: number
   availableBots: string[]
   effectiveDefaultBot: string
@@ -189,6 +203,7 @@ export type OpenChatResult = {
 }
 
 export type SaveSettingsInput = {
+  agentAccess?: AgentAccess
   todoFilePath?: string
   defaultBot?: string
   language?: LanguageMode

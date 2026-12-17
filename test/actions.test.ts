@@ -40,6 +40,7 @@ function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
       resolvedFilePath: '/tmp/ledger-A.md',
       defaultBot: '',
       language: 'zh-CN',
+      agentAccess: 'read-write',
       notifyOnUrgent: true,
       pollIntervalSec: 5
     },

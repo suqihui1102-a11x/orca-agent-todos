@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "agent-todos",
   "name": "Agent Todos",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Global sidebar & status-bar task board synced bidirectionally with any Markdown TODO file: edit, prioritize, annotate, and dispatch tasks directly to your Orca bots.",
   "author": {
     "name": "suqihui1102-a11x",
@@ -32,12 +32,15 @@
     }
   ],
   "engines": {
-    "orca": ">=1.4.265"
+    "orca": ">=1.4.276"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "mcpServers": [
+      { "name": "agent-todos", "url": "http://127.0.0.1:47921/mcp" }
+    ],
     "panels": [
       {
         "id": "todos",
@@ -90,6 +93,15 @@
         "default": "auto",
         "enum": ["auto", "en", "zh-CN"],
         "enumLabels": ["Auto (follow Orca)", "English", "简体中文"]
+      },
+      {
+        "key": "agentAccess",
+        "title": "Local Agent Access / 本机 Agent 访问权限",
+        "description": "Allow local MCP clients to access this TODO file. 允许本机 MCP 客户端访问当前待办文件。",
+        "type": "string",
+        "default": "read-write",
+        "enum": ["read-write", "read", "off"],
+        "enumLabels": ["Read and write / 读写", "Read only / 只读", "Off / 关闭"]
       },
       {
         "key": "notifyOnUrgent",

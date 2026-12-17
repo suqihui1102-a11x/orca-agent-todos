@@ -13,18 +13,6 @@ export interface MutationOutcome {
   items?: TodoItem[]
   summary?: string
   trackInputId?: string
-  /** 本次操作实际新增或修改的目标条目，用于写入前全字段往返校验与精准更新紧急基线 */
-  mutatedExpected?: {
-    title: string
-    section: TodoSection
-    checked: boolean
-    note: string
-    detail: string
-    source: string
-    suggestedBot: string
-    attachmentLinks: TodoLink[]
-    isNewUrgent: boolean
-  }
   conflict?: string
   error?: string
 }
@@ -99,18 +87,7 @@ export function applyToggleMutation(doc: ParsedTodoDoc, input: TodoToggleInput):
   return {
     items: next,
     summary,
-    trackInputId: input.id,
-    mutatedExpected: {
-      title: existing.title,
-      section,
-      checked,
-      note: existing.note,
-      detail: existing.detail,
-      source: existing.source,
-      suggestedBot: existing.suggestedBot,
-      attachmentLinks: expectedAttachments,
-      isNewUrgent: section === 'urgent' && !checked
-    }
+    trackInputId: input.id
   }
 }
 
@@ -130,22 +107,11 @@ export function applyMoveMutation(doc: ParsedTodoDoc, input: TodoMoveInput): Mut
   return {
     items: next,
     summary,
-    trackInputId: input.id,
-    mutatedExpected: {
-      title: existing.title,
-      section: input.section,
-      checked,
-      note: existing.note,
-      detail: existing.detail,
-      source: existing.source,
-      suggestedBot: existing.suggestedBot,
-      attachmentLinks: expectedAttachments,
-      isNewUrgent: input.section === 'urgent' && !checked
-    }
+    trackInputId: input.id
   }
 }
 
-export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput): MutationOutcome {
+export function applyUpsertMutation(doc: Pick<ParsedTodoDoc, 'items'>, input: TodoUpsertInput): MutationOutcome {
   const title = (input.title || '').replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim()
   if (!title) return {}
 
@@ -209,18 +175,7 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
     return {
       items: next,
       summary: `✎ ${title}${noteSuffix}`,
-      trackInputId: input.id,
-      mutatedExpected: {
-        title,
-        section,
-        checked,
-        note: nextNote,
-        detail: nextDetail,
-        source: nextSource,
-        suggestedBot,
-        attachmentLinks,
-        isNewUrgent: section === 'urgent' && !checked
-      }
+      trackInputId: input.id
     }
   }
 
@@ -251,18 +206,7 @@ export function applyUpsertMutation(doc: ParsedTodoDoc, input: TodoUpsertInput):
   return {
     items: [newItem, ...doc.items],
     summary: `+ ${title}`,
-    trackInputId: newItem.id,
-    mutatedExpected: {
-      title,
-      section,
-      checked,
-      note: newNote,
-      detail: newDetail,
-      source: newSource,
-      suggestedBot,
-      attachmentLinks,
-      isNewUrgent: section === 'urgent' && !checked
-    }
+    trackInputId: newItem.id
   }
 }
 
@@ -273,7 +217,7 @@ export function applyDeleteMutation(doc: ParsedTodoDoc, input: TodoDeleteInput):
     return { conflict: 'Todo item was modified externally; please review before deleting.' }
   }
   const next = doc.items.filter((i) => i.id !== input.id)
-  return { items: next, summary: `✕ ${target.title}` }
+  return { items: next, summary: `✕ ${target.title}`, trackInputId: target.id }
 }
 
 // 派发只改变分区，不写老板备注，也不生成批量同步摘要。

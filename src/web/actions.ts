@@ -495,6 +495,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         todoFilePath: state.board.config.todoFilePath,
         defaultBot: state.board.config.defaultBot,
         language: state.board.config.language,
+        agentAccess: state.board.config.agentAccess,
         notifyOnUrgent: state.board.config.notifyOnUrgent,
         pollIntervalSec: state.board.config.pollIntervalSec
       }
@@ -1195,6 +1196,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         todoFilePath: state.settingsDraft.todoFilePath,
         defaultBot: state.settingsDraft.defaultBot,
         language: state.settingsDraft.language,
+        agentAccess: state.settingsDraft.agentAccess,
         notifyOnUrgent: state.settingsDraft.notifyOnUrgent,
         pollIntervalSec: state.settingsDraft.pollIntervalSec
       })

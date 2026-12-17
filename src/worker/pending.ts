@@ -5,6 +5,32 @@ import { hashText } from './disk'
 
 export const MAX_PENDING_CHANGES = 25
 
+// 只合并连续且有明确 ID 链的编辑。正在发送的记录必须保留原 ID，供回执单独确认。
+export function coalesceChanges(changes: PendingChange[], inFlight?: Set<string>): PendingChange[] {
+  const out: PendingChange[] = []
+  for (const change of changes) {
+    const prev = out.at(-1)
+    if (!prev?.itemId || !prev.kind || prev.kind === 'delete' || !change.itemId || !change.kind ||
+        change.kind === 'add' || prev.itemId !== (change.previousItemId ?? change.itemId) ||
+        inFlight?.has(prev.id) || inFlight?.has(change.id)) {
+      out.push(change)
+      continue
+    }
+    out.pop()
+    if (prev.kind === 'add' && change.kind === 'delete') continue
+    out.push({
+      ...change,
+      previousItemId: prev.previousItemId ?? prev.itemId,
+      kind: prev.kind === 'add' ? 'add' : change.kind === 'update' ? prev.kind : change.kind,
+      title: change.title ?? prev.title,
+      section: change.section ?? prev.section,
+      changedFields: [...new Set([...(prev.changedFields ?? []), ...(change.changedFields ?? [])])],
+      notePreview: change.notePreview ?? prev.notePreview
+    })
+  }
+  return out
+}
+
 function pendingStorageKey(ledgerPath: string): string {
   return `pending:${hashText(ledgerPath).slice(0, 16)}`
 }
@@ -70,7 +96,7 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     }
     try {
       const raw = await orca.storage.get(key)
-      const items = raw == null || !Array.isArray(raw) ? [] : raw.filter(isPendingChangeRecord)
+      const items = Array.isArray(raw) ? raw.filter(isPendingChangeRecord) : []
       pendingCache.set(key, items.map((c) => ({ ...c })))
       return { ok: true, items }
     } catch (e) {
@@ -79,22 +105,32 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     }
   }
 
-  async function write(ledgerPath: string, changes: PendingChange[]): Promise<{ ok: boolean; error?: string }> {
+  async function write(ledgerPath: string, changes: PendingChange[]) {
     const key = pendingStorageKey(ledgerPath)
     try {
-      const payload = changes.slice(-MAX_PENDING_CHANGES).map((c) => ({ id: c.id, at: c.at, summary: c.summary }))
+      // Orca storage 只接收 JSON 值，不能带显式 undefined。
+      const compact = changes.length >= MAX_PENDING_CHANGES
+        ? coalesceChanges(changes, inFlightByLedger.get(ledgerPath)) : changes
+      const payload = compact.slice(-MAX_PENDING_CHANGES).map((change) =>
+        Object.fromEntries(Object.entries(change).filter(([, value]) => value !== undefined)) as PendingChange
+      )
+      if (payload.length && (compact.length > MAX_PENDING_CHANGES || changes.some((c) => c.overflow))) {
+        for (const change of payload) delete change.overflow
+        payload[0].overflow = true
+      }
       await orca.storage.set(key, payload)
       pendingCache.set(key, payload.map((c) => ({ ...c })))
-      return { ok: true }
+      return { ok: true as const, items: payload }
     } catch (e) {
       pendingCache.delete(key)
-      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      return { ok: false as const, error: e instanceof Error ? e.message : String(e) }
     }
   }
 
   async function append(
     ledgerPath: string,
-    summary: string
+    summary: string,
+    metadata: Omit<PendingChange, 'id' | 'at' | 'summary'> = {}
   ): Promise<{ items: PendingChange[]; addedId?: string; storageError?: string }> {
     const prev = await read(ledgerPath)
     if (!prev.ok) {
@@ -104,17 +140,17 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     const nextItem: PendingChange = {
       id: `chg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       at: formatShortTimestampLocal(),
-      summary
+      summary,
+      ...metadata
     }
-    const next = [...prev.items, nextItem].slice(-MAX_PENDING_CHANGES)
-    const saved = await write(ledgerPath, next)
+    const saved = await write(ledgerPath, [...prev.items, nextItem])
     if (!saved.ok) {
       return { items: prev.items, storageError: `Pending queue write failed: ${saved.error}` }
     }
-    return { items: next, addedId: nextItem.id }
+    return { items: saved.items, addedId: saved.items.at(-1)?.id === nextItem.id ? nextItem.id : undefined }
   }
 
-  async function ackSentIds(ledgerPath: string, sentIds: string[]): Promise<{ storageError?: string }> {
+  async function ackSentIds(ledgerPath: string, sentIds: string[], batch = true): Promise<{ storageError?: string }> {
     const sentSet = new Set(sentIds)
     const latest = await read(ledgerPath)
     if (!latest.ok) {
@@ -122,6 +158,7 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     }
     // 仅移除本次实际发送的那批 ID，绝不误删发送期间新产生的编辑
     const remaining = latest.items.filter((c) => !sentSet.has(c.id))
+    if (!batch && latest.items[0]?.overflow && remaining.length) remaining[0] = { ...remaining[0], overflow: true }
     const saved = await write(ledgerPath, remaining)
     if (!saved.ok) {
       return { storageError: `Pending queue clear failed after notify: ${saved.error}` }

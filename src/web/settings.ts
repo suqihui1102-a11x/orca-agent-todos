@@ -1,5 +1,5 @@
 import type { Strings } from '../i18n'
-import type { LanguageMode } from '../protocol'
+import type { AgentAccess, LanguageMode } from '../protocol'
 import { el } from './dom'
 import type { AppState } from './state'
 
@@ -78,6 +78,15 @@ export function buildSettingsDrawer(
   langCol.append(langSelect)
   row.append(botCol, langCol)
   box.append(row)
+
+  const access = el('select', { class: 'select' })
+  for (const [value, label] of Object.entries(s.settingsAccessModes)) {
+    access.append(el('option', { value, selected: state.settingsDraft.agentAccess === value }, label))
+  }
+  access.addEventListener('change', () => {
+    state.settingsDraft.agentAccess = access.value as AgentAccess
+  })
+  box.append(el('label', { class: 'field-label' }, s.settingsAccessLabel), access)
 
   const pollRow = el('div', { class: 'field-row', style: 'align-items:center;' })
   pollRow.append(el('label', { class: 'field-label', style: 'margin-bottom:0;white-space:nowrap;' }, s.settingsPollLabel))

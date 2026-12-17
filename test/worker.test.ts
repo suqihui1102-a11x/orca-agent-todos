@@ -20,10 +20,10 @@ import type { CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
-import { createBotService } from '../src/worker/bots'
+import { createBotService, findMatchingBotChat } from '../src/worker/bots'
 import { createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
 import { hashText } from '../src/worker/disk'
-import { createPendingStore } from '../src/worker/pending'
+import { coalesceChanges, createPendingStore } from '../src/worker/pending'
 import { createStatusService } from '../src/worker/status'
 
 function makeFakeOrca(opts: {
@@ -120,11 +120,12 @@ test('worker supports dynamic settings, local-only bot discovery (spaces/CJK), e
     return { ok: true, code: 0, stdout: '{}', stderr: '' }
   }
 
+  let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
   try {
     const host = mockHost({
-      settings: { todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 60 }
+      settings: { agentAccess: 'read-write', todoFilePath: fileA, defaultBot: '', language: 'en', notifyOnUrgent: true, pollIntervalSec: 60 }
     })
-    const worker = await mountWorker(main, { host })
+    worker = await mountWorker(main, { host })
 
     const loaded = await worker.request('todos.load')
     assert.equal(loaded.items.length, 2)
@@ -184,8 +185,8 @@ test('worker supports dynamic settings, local-only bot discovery (spaces/CJK), e
 
     ctrl.stop()
     assert.deepEqual(worker.refusals, [])
-    await worker.deactivate()
   } finally {
+    await worker?.deactivate()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -743,7 +744,7 @@ test('STRESS: 500 items + 60 concurrent writes + 2,000-item IPC cap + truncated 
 
   try {
     const host = mockHost({
-      settings: { todoFilePath: todoPath, defaultBot: 'secretary', language: 'zh-CN', notifyOnUrgent: true, pollIntervalSec: 60 }
+      settings: { agentAccess: 'read-write', todoFilePath: todoPath, defaultBot: 'secretary', language: 'zh-CN', notifyOnUrgent: true, pollIntervalSec: 60 }
     })
     worker = await mountWorker(main, { host })
 
@@ -1348,6 +1349,9 @@ test('CHAT ROUTING & CONCURRENCY: --chat new default, reuse/reset, dedicated bat
     assert.equal(sync2.ok, true, sync2.message)
     assert.equal(sendCalls[sendCalls.length - 1][sendCalls[sendCalls.length - 1].indexOf('--chat') + 1], sync1.chatId)
 
+    const syncKey = 'dispatchChats:' + hashText(ledgerPath).slice(0, 16)
+    assert.equal((store.get(syncKey) as LedgerChatBindings).batchSync.secretary.sendCount, 2)
+
     // 批量同步旧会话被关闭：自动清缓存并以 --chat new 重试 1 次成功
     await ctrl.handleUpsert({
       expectedFilePath: ledgerPath,
@@ -1684,7 +1688,8 @@ function createHandoffFixture(language: string) {
     if (args[0] === 'orchestration' && args[1] === 'send') {
       calls.push(args)
       // 模拟新会话回执，额外的 needs-you 状态不应触发台账更新。
-      const chatId = `11111111-2222-3333-4444-${String(nextChatSeq++).padStart(12, '0')}`
+      const chatArg = args[args.indexOf('--chat') + 1]
+      const chatId = chatArg === 'new' ? `11111111-2222-3333-4444-${String(nextChatSeq++).padStart(12, '0')}` : chatArg
       const stdout = JSON.stringify({
         ok: true, result: { to_handle: `orca_session_id:${chatId}` }, status: 'needs-you', comment: 'Approve?'
       })
@@ -2390,6 +2395,111 @@ test('upsert round-trips note paragraphs and detail indentation on create/edit',
     const invalid = await ctrl.handleUpsert({ ...base, title: 'Invalid source', source: 'unbalanced (' })
     assert.ok(invalid.conflict?.includes('round-trip'))
     assert.equal(readFileSync(file, 'utf8'), before)
+  } finally {
+    cleanup()
+  }
+})
+
+test('v0.7: digest follows exact ID changes, drops canceled adds and removes URLs from every input', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const url = 'https://github.com/a/b/pull/9'
+    const created = await ctrl.handleUpsert({ section: 'todo', title: 'first' })
+    const renamed = await ctrl.handleUpsert({ id: created.lastMutatedId, section: 'todo', title: 'latest ' + url, note: 'old note' })
+    assert.ok(created.lastMutatedId !== renamed.lastMutatedId)
+    const noted = await ctrl.handleUpsert({ id: renamed.lastMutatedId, section: 'todo', title: 'latest ' + url, note: 'new note' })
+    await ctrl.handleMove({ id: noted.lastMutatedId!, section: 'urgent' })
+    const canceled = await ctrl.handleUpsert({ section: 'todo', title: 'canceled' })
+    const deleted = await ctrl.handleDelete({ id: canceled.lastMutatedId! })
+    const compact = coalesceChanges(deleted.pendingChanges)
+    assert.equal(compact.length, 1)
+    assert.equal(compact[0].kind, 'add')
+    assert.equal(compact[0].section, 'urgent')
+    assert.equal(compact[0].notePreview, 'new note')
+    assert.equal(coalesceChanges([compact[0], { ...compact[0], itemId: 'other', previousItemId: 'other', kind: 'delete' }]).length, 2)
+    const sent = await ctrl.notifyAgent({ expectedFilePath: file, instruction: url, clearPendingChanges: true })
+    assert.ok(sent.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.match(body, /Urgent[\s\S]*latest.*new note/)
+    assert.match(body, /Do NOT re-read the entire TODO.md/)
+    assert.ok(!/https?:|canceled|old note|first/.test(body))
+    for (const tag of ['TODO.md sync', 'TODO.md 变更同步', '面板变更记录', 'Recent edits']) {
+      const chat = { home: false, closed: false, id: 'single', lastAsked: url }
+      const batch = { ...chat, id: 'batch', lastAsked: tag + ' ' + url }
+      assert.equal(findMatchingBotChat([batch], new Set([url])), null)
+      assert.equal(findMatchingBotChat([chat, batch], new Set([url]))?.id, 'single')
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('v0.7: queue compacts before overflow, protects in-flight IDs and retains legacy summaries', async () => {
+  const orca = makeFakeOrca({ settingsMap: {} })
+  const store = createPendingStore(orca)
+  const legacy = Array.from({ length: 23 }, (_, i) => ({ id: String(i), at: '', summary: 'old ' + i }))
+  await store.write('file', legacy)
+  const meta = { itemId: 'a', kind: 'update' as const, title: 'same' }
+  await store.append('file', 'edit', meta)
+  const last = await store.append('file', 'edit again', meta)
+  assert.equal(last.items.length, 24)
+  assert.ok(!last.items[0].overflow)
+  store.markInFlight('file', [last.addedId!])
+  assert.equal((await store.append('file', 'next', meta)).items.length, 25)
+  await store.append('file', 'different', { ...meta, itemId: 'b' })
+  const { items } = await createPendingStore(orca).read('file')
+  assert.equal(items.length, 25)
+  assert.equal(items[0].overflow, true)
+  const digest = createBotService(async () => { throw new Error() }).buildBatchSyncMessage(items, 'file', '', false)
+  assert.match(digest.body, /Overflow: earlier edits/)
+  assert.match(digest.body, /old 1/)
+  await store.ackSentIds('file', [last.addedId!])
+  assert.ok((await store.read('file')).items.some((item) => item.summary === 'next'))
+  await store.ackSentIds('file', items.map((c) => c.id))
+  assert.equal((await store.read('file')).items.length, 0)
+})
+
+test('v0.7: batch rotation uses local creation day, successful sends and two hours idle', async () => {
+  const storageMap = new Map<string, unknown>()
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+  const now = Date.now()
+  const key = 'dispatchChats:' + hashText('file').slice(0, 16)
+  const entry = { chatId: 'legacy', updatedAt: now }
+  storageMap.set(key, { batchSync: { bot: entry } })
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), 'legacy')
+  for (let i = 1; i < 5; i++) await store.setBatchSyncChat('file', 'bot', 'legacy')
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
+  await store.setBatchSyncChat('file', 'bot', 'fresh', true)
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), 'fresh')
+  const fresh = (storageMap.get(key) as LedgerChatBindings).batchSync.bot
+  assert.equal(fresh.sendCount, 1)
+  fresh.updatedAt = now - 7200000
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
+  fresh.updatedAt = now
+  fresh.createdAt = new Date(now).setHours(-1)
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
+})
+
+test('v0.7: overflow reaches the board and digest, and the sixth send opens a fresh chat', async () => {
+  const { ctrl, calls, file, cleanup } = createHandoffFixture('zh-CN')
+  try {
+    for (let i = 0; i < 26; i++) await ctrl.handleUpsert({ section: 'todo', title: 'Item-' + i })
+    const loaded = await ctrl.handleLoad()
+    assert.equal(loaded.pendingOverflow, true)
+    assert.equal(loaded.pendingChanges.length, 25)
+    assert.equal(loaded.pendingChanges[0].title, 'Item-1')
+    const input = { expectedFilePath: file, instruction: '', clearPendingChanges: true }
+    const first = await ctrl.notifyAgent(input)
+    assert.ok(first.ok)
+    assert.match(calls[0][calls[0].indexOf('--body') + 1], /早期编辑已截断/)
+    assert.ok(!first.board?.pendingOverflow)
+    assert.equal(first.board?.pendingChanges.length, 0)
+    for (let i = 1; i <= 5; i++) {
+      await ctrl.handleUpsert({ section: 'todo', title: 'Next-' + i })
+      const sent = await ctrl.notifyAgent(input)
+      assert.ok(sent.ok)
+      assert.equal(calls[i][calls[i].indexOf('--chat') + 1], i === 5 ? 'new' : first.chatId)
+    }
   } finally {
     cleanup()
   }

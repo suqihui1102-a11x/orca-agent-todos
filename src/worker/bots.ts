@@ -1,6 +1,7 @@
 import type { CliRunner } from '../orca-cli'
 import { canContinueItem, isOpenItem, type DispatchIntent, type PendingChange, type RelatedItem, type RelatedItemsResult, type TodoItem } from '../protocol'
 import type { SavedChatEntry } from './chats'
+import { coalesceChanges } from './pending'
 
 const BOT_CACHE_MS = 60_000
 
@@ -13,6 +14,8 @@ export interface BotChatSummary {
   id: string
   home: boolean
   closed: boolean
+  title?: string
+  subject?: string
   lastAsked: string
 }
 
@@ -38,7 +41,10 @@ function matchingUrls(text: string, anchors: Set<string>): string[] {
 }
 
 export function findMatchingBotChat(chats: BotChatSummary[], anchors: Set<string>): BotChatSummary | null {
-  const matches = chats.filter((c) => !c.home && !c.closed && matchingUrls(c.lastAsked, anchors).length > 0)
+  const batch = /TODO\.md (?:变更同步|sync)|面板变更记录|Recent edits/i
+  const matches = chats.filter((c) => !c.home && !c.closed &&
+    ![c.title, c.subject, c.lastAsked].some((text) => text && batch.test(text)) &&
+    matchingUrls(c.lastAsked, anchors).length > 0)
   return matches.length === 1 ? matches[0] : null
 }
 
@@ -279,34 +285,46 @@ export function createBotService(runner: CliRunner) {
     changes: PendingChange[],
     ledgerPath: string,
     instruction: string,
-    isZh: boolean
+    isZh: boolean,
+    overflow = changes.some((c) => c.overflow)
   ): { subject: string; body: string } {
-    const subject = isZh ? `TODO.md 变更同步（${changes.length} 项）` : `TODO.md sync (${changes.length} edits)`
-    const lines: string[] = []
-    if (isZh) {
-      lines.push(`老板刚刚在 Orca「Agent Todos」面板中更新了 \`${ledgerPath}\`，请立即感知最新状态：`, '')
-      if (changes.length > 0) {
-        lines.push('**面板变更记录**：')
-        for (const c of changes) lines.push(`- \`${c.at}\` ${c.summary}`)
-        lines.push('')
-      }
-      if (instruction) lines.push(`**补充说明**：${instruction}`, '')
-      lines.push(
-        `请读取最新 \`${ledgerPath}\`，尊重老板的勾选、优先级调整与备注，本次仅同步状态，不得创建 Bot Item、启动 Worker、派发或转交任务。（注意：\`plugin:agent-todos\` 是侧栏插件而非终端，请勿调用 \`orca orchestration reply\` 回传。）`
-      )
-    } else {
-      lines.push(`Your owner updated \`${ledgerPath}\` from the Agent Todos panel:`, '')
-      if (changes.length > 0) {
-        lines.push('**Recent edits**:')
-        for (const c of changes) lines.push(`- \`${c.at}\` ${c.summary}`)
-        lines.push('')
-      }
-      if (instruction) lines.push(`**Note**: ${instruction}`, '')
-      lines.push(
-        `Please read \`${ledgerPath}\` and respect the updated checkboxes, priorities, and owner notes. State awareness only. Do not create Bot Items, spawn Workers, dispatch or relay tasks. (Note: \`plugin:agent-todos\` is a sidebar plugin, not a terminal—do NOT call \`orca orchestration reply\`.)`
-      )
+    const edits = coalesceChanges(changes)
+    const subject = isZh ? `TODO.md 变更同步（${edits.length} 项）` : `TODO.md sync (${edits.length} edits)`
+    const lines = [`${isZh ? '面板变更记录' : 'Recent edits'} · \`${ledgerPath}\``]
+    const groups = {
+      Completed: { label: '已完成', rows: [] as string[] },
+      'In Progress': { label: '进行中', rows: [] as string[] },
+      Urgent: { label: '紧急', rows: [] as string[] },
+      Added: { label: '新增', rows: [] as string[] },
+      Updated: { label: '已更新', rows: [] as string[] },
+      Deleted: { label: '已删除', rows: [] as string[] }
     }
-    return { subject, body: lines.join('\n') }
+    for (const c of edits) {
+      let group = groups.Updated
+      if (c.kind === 'delete') group = groups.Deleted
+      else if (c.kind === 'complete' || c.section === 'done') group = groups.Completed
+      else if (c.section === 'doing') group = groups['In Progress']
+      else if (c.section === 'urgent') group = groups.Urgent
+      else if (c.kind === 'add') group = groups.Added
+
+      const fields = c.changedFields?.filter((key) => key !== 'note') ?? []
+      if (c.kind === 'reopen') fields.push(isZh ? '重新打开' : 'reopened')
+      if (group === groups.Updated && (c.kind === 'move' || c.kind === 'reopen')) fields.push(isZh ? '普通' : 'todo')
+      if (c.notePreview !== undefined) fields.push(`${isZh ? '备注' : 'note'}: ${c.notePreview || '—'}`)
+      const suffix = group !== groups.Deleted && fields.length ? ` (${fields.join(', ')})` : ''
+      group.rows.push(`- ${c.title || c.summary}${suffix}`.replace(/[\r\n]+/g, ' '))
+    }
+    for (const [name, { label, rows }] of Object.entries(groups)) {
+      if (rows.length) lines.push('', `**${isZh ? label : name}**`, ...rows)
+    }
+    if (instruction) lines.push('', instruction)
+    lines.push('', overflow
+      ? isZh ? 'overflow：早期编辑已截断，必要时可重读 TODO.md。' : 'Overflow: earlier edits were truncated. Re-read TODO.md only if needed.'
+      : isZh ? '依据此增量摘要，不要重读整个 TODO.md。' : 'Use this incremental digest. Do NOT re-read the entire TODO.md.')
+    lines.push('', isZh
+      ? '仅同步状态，不得创建 Bot Item、启动 Worker、派发或转交任务、修改 TODO.md。`plugin:agent-todos` 是侧栏插件而非终端，请勿调用 `orca orchestration reply`。'
+      : 'State awareness only. Do not create Bot Items, spawn Workers, dispatch or relay tasks, or modify TODO.md. `plugin:agent-todos` is a sidebar plugin, not a terminal. Do NOT call `orca orchestration reply`.')
+    return { subject, body: lines.join('\n').replace(/https?:\/\/[^\s<>]+/gi, '[link]') }
   }
 
   async function sendHandoff(targetBot: string, subject: string, body: string, options: SendHandoffOptions) {
@@ -417,7 +435,7 @@ export function createBotService(runner: CliRunner) {
       return result.chats.map((chat: BotChatSummary) => {
         if (typeof chat.id !== 'string' || !chat.id || typeof chat.home !== 'boolean' ||
             (chat.closed !== undefined && typeof chat.closed !== 'boolean')) throw new Error('Invalid chat')
-        return { id: chat.id, home: chat.home, closed: !!chat.closed, lastAsked: chat.lastAsked ?? '' }
+        return { id: chat.id, title: chat.title, subject: chat.subject, home: chat.home, closed: !!chat.closed, lastAsked: chat.lastAsked ?? '' }
       })
     } catch {
       return null

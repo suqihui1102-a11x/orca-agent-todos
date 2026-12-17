@@ -53,6 +53,8 @@ import {
   applyUpsertMutation,
   type MutationOutcome
 } from './mutations'
+import { createAgentTools, type ToolResult } from './agent-tools'
+import { startMcpServer } from './mcp-server'
 import { createPendingStore } from './pending'
 import { createStatusService } from './status'
 import { createLedgerWatcher } from './watcher'
@@ -69,12 +71,13 @@ function normalizeLanguage(v: unknown): LanguageMode {
   return v === 'en' || v === 'zh-CN' || v === 'auto' ? v : 'auto'
 }
 
-export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = defaultCliRunner) {
+export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = defaultCliRunner, options: { mcpPort?: number } = {}) {
   let config: PluginConfig = {
     todoFilePath: DEFAULT_TODO_PATH,
     resolvedFilePath: expandUserPath(DEFAULT_TODO_PATH),
     defaultBot: '',
     language: 'auto',
+    agentAccess: 'read-write',
     notifyOnUrgent: true,
     pollIntervalSec: 5
   }
@@ -94,6 +97,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   let cachedFileExists = false
   let cachedParsed: ParsedTodoDoc | null = null
   let lastBroadcastFp = ''
+  const agentTools = createAgentTools(orca)
+  let mcp: Awaited<ReturnType<typeof startMcpServer>> | undefined
+  let mcpWarning: string | undefined
   let configWarning: string | undefined
   let snapshotVersion = 0
   let disposed = false
@@ -158,15 +164,16 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
     }
 
-    const [fpRes, botRes, langRes, notifyRes, pollRes] = await Promise.all([
+    const [fpRes, botRes, langRes, notifyRes, pollRes, accessRes] = await Promise.all([
       readOne('todoFilePath'),
       readOne('defaultBot'),
       readOne('language'),
       readOne('notifyOnUrgent'),
-      readOne('pollIntervalSec')
+      readOne('pollIntervalSec'),
+      readOne('agentAccess')
     ])
 
-    if (fpRes.ok && botRes.ok && langRes.ok && notifyRes.ok && pollRes.ok) {
+    if (fpRes.ok && botRes.ok && langRes.ok && notifyRes.ok && pollRes.ok && accessRes.ok) {
       configWarning = undefined
     }
 
@@ -190,6 +197,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       resolvedFilePath: nextResolved,
       defaultBot: botRes.ok ? (typeof botRes.value === 'string' ? botRes.value.trim() : '') : config.defaultBot,
       language: langRes.ok ? normalizeLanguage(langRes.value) : config.language,
+      agentAccess: !accessRes.ok || !fpRes.ok ? 'off'
+        : accessRes.value == null || accessRes.value === 'read-write' ? 'read-write'
+        : accessRes.value === 'read' ? 'read' : 'off',
       notifyOnUrgent: notifyRes.ok ? notifyRes.value !== false : config.notifyOnUrgent,
       pollIntervalSec: pollRes.ok ? clampPollSec(pollRes.value) : config.pollIntervalSec
     }
@@ -273,6 +283,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         snapshotVersion: nextVer,
         legacyPendingCount: legacyPending.length,
         ...itemChats,
+        mcpWarning,
         configWarning,
         storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
       }
@@ -301,7 +312,107 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
   }
 
-  /** 在单次串行事务内执行同步直读 → 变更 → 往返完整性验证 → 原子写盘 */
+  // 面板和 MCP 共用一次序列化、逐项往返校验和原子写入，校验完成前不产生副作用。
+  function commitLedger(snap: DiskSnapshot, parsed: ParsedTodoDoc, items: TodoItem[], targets: TodoItem[]) {
+    const writeStyle: DocStyle = config.language === 'zh-CN' ? 'zh' : config.language === 'en' ? 'en' : parsed.style
+    const { markdown: nextMd, emittedIds } = serializeTodoMarkdownDetailed(
+      items, formatNowLocal(), writeStyle, snap.fileExists ? parsed : undefined
+    )
+    const reparsed = parseTodoMarkdown(nextMd, writeStyle)
+    if (reparsed.hasUnclosedFence || reparsed.items.length !== items.length) {
+      return { conflict: 'Aborted save: serialized Markdown round-trip item count mismatch (possible malformed fence/structure).' }
+    }
+    const saved = new Map<string, TodoItem>()
+    for (const target of targets) {
+      const round = reparsed.items[emittedIds.indexOf(target.id)]
+      if (!round || round.title !== target.title || round.section !== target.section || round.checked !== target.checked ||
+          round.note !== target.note || round.detail !== target.detail || round.source !== target.source ||
+          round.timestamp !== target.timestamp || round.suggestedBot !== target.suggestedBot ||
+          JSON.stringify(round.attachmentLinks ?? []) !== JSON.stringify(target.attachmentLinks ?? [])) {
+        return { conflict: 'Aborted save: Markdown serialization could not round-trip the edited fields losslessly.' }
+      }
+      saved.set(target.id, round)
+    }
+
+    try {
+      writeAtomicSync(
+        snap.targetPath,
+        nextMd,
+        snap.mode,
+        snap.fileExists ? { existed: true, hash: snap.docHash } : { existed: false }
+      )
+    } catch (e) {
+      if (e instanceof Error && e.message === 'CONFLICT_EXTERNAL_WRITE') {
+        disk.invalidate()
+        return { conflict: 'TODO file was created, modified, or removed externally while saving; refreshed latest content.' }
+      }
+      throw e
+    }
+
+    disk.invalidate()
+    ledgerWatcher.ensureWatcher()
+
+    const nextSnap: DiskSnapshot = {
+      fileExists: true,
+      raw: nextMd,
+      docHash: hashText(nextMd),
+      targetPath: snap.targetPath,
+      mode: snap.mode
+    }
+    cachedDocPath = nextSnap.targetPath
+    cachedDocHash = nextSnap.docHash
+    cachedFileExists = true
+    cachedParsed = reparsed
+    docStyle = reparsed.style
+
+    return { saved, reparsed, nextSnap }
+  }
+
+  async function migrateChat(ledgerPath: string, oldId: string, item: TodoItem) {
+    if (oldId === item.id) return
+    await chatStore.migrateItemChats(ledgerPath, oldId, item.id, {
+      title: item.title,
+      primaryUrl: item.links.find((l) => isItemAnchor(l.url))?.url
+    }).catch((e) => orca.log('Failed to migrate chat binding: ' + String(e)))
+  }
+
+  async function callAgentTool(name: string, args: unknown): Promise<ToolResult> {
+    await ensureInitialized()
+    return withTxLock(async () => {
+      if (disposed) return { ok: false, code: 'ACCESS_DENIED' }
+      let committed: { path: string; saved: Map<string, TodoItem> } | undefined
+      try {
+        const result = await agentTools(name, args, config.agentAccess, () => {
+          if (disposed) throw new Error('Worker stopped')
+          const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
+          if (snap.error) throw new Error(snap.error)
+          const doc = parseCached(snap)
+          return {
+            ledgerId: hashText(snap.targetPath).slice(0, 16), doc,
+            commit(items, targets) {
+              const write = commitLedger(snap, doc, items, targets)
+              if (write.saved) committed = { path: snap.targetPath, saved: write.saved }
+              return write
+            }
+          }
+        })
+        if (committed) {
+          if (name !== 'agent_todos_add') {
+            for (const [id, item] of committed.saved) await migrateChat(committed.path, id, item)
+          }
+          await refreshInternal({ broadcastOnly: true, checkNewUrgent: true }).catch((e) => {
+            orca.log('MCP refresh failed: ' + String(e))
+            result.warning = 'Saved. Panel refresh failed.'
+          })
+        }
+        return result
+      } catch (e) {
+        orca.log('MCP tool failed: ' + String(e))
+        return { ok: false, code: 'IO_ERROR' }
+      }
+    })
+  }
+
   function mutateTodoLedger(
     expectedFilePath: string | undefined,
     mutator: (doc: ParsedTodoDoc, snap: DiskSnapshot) => MutationOutcome
@@ -343,109 +454,37 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
-      const updatedAt = formatNowLocal()
-      const writeStyle: DocStyle = config.language === 'zh-CN' ? 'zh' : config.language === 'en' ? 'en' : parsed.style
-      const { markdown: nextMd, emittedIds } = serializeTodoMarkdownDetailed(
-        outcome.items,
-        updatedAt,
-        writeStyle,
-        snap.fileExists ? parsed : undefined
-      )
-
-      // 落盘前完整性验证：既校验总条数，也校验本次修改条目的核心字段往返无损
-      const reparsed = parseTodoMarkdown(nextMd, writeStyle)
-      if (reparsed.items.length !== outcome.items.length) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
-        return {
-          ...responseBoard,
-          conflict: 'Aborted save: serialized Markdown round-trip item count mismatch (possible malformed fence/structure).'
-        }
+      const before = parsed.items.find((item) => item.id === outcome.trackInputId)
+      const target = outcome.items.find((item) => item.id === outcome.trackInputId)
+      const result = commitLedger(snap, parsed, outcome.items, target ? [target] : [])
+      if (!result.saved) {
+        const { responseBoard } = await refreshInternal({ broadcast: true, checkNewUrgent: true })
+        return { ...responseBoard, conflict: result.conflict }
       }
-
-      let lastMutatedId: string | undefined
-      let lastMutatedRev: string | undefined
-      if (outcome.trackInputId) {
-        const emittedPos = emittedIds.indexOf(outcome.trackInputId)
-        if (emittedPos >= 0 && emittedPos < reparsed.items.length) {
-          const roundItem = reparsed.items[emittedPos]
-          const exp = outcome.mutatedExpected
-          const roundAtt = roundItem.attachmentLinks ?? []
-          const expAtt = exp?.attachmentLinks ?? []
-          const attMatch =
-            roundAtt.length === expAtt.length &&
-            roundAtt.every((l, idx) => l.url === expAtt[idx]?.url)
-          if (
-            exp &&
-            (roundItem.title !== exp.title ||
-              roundItem.checked !== exp.checked ||
-              roundItem.section !== exp.section ||
-              roundItem.note !== exp.note ||
-              roundItem.detail !== exp.detail ||
-              roundItem.source !== exp.source ||
-              roundItem.suggestedBot !== exp.suggestedBot ||
-              !attMatch)
-          ) {
-            const { responseBoard } = await refreshInternal({ broadcast: true })
-            return {
-              ...responseBoard,
-              conflict: 'Aborted save: Markdown serialization could not round-trip the edited fields losslessly.'
-            }
-          }
-          lastMutatedId = roundItem.id
-          lastMutatedRev = roundItem.rev
-        }
-      }
-
-      try {
-        writeAtomicSync(
-          snap.targetPath,
-          nextMd,
-          snap.mode,
-          snap.fileExists ? { existed: true, hash: snap.docHash } : { existed: false }
-        )
-      } catch (e) {
-        if (e instanceof Error && e.message === 'CONFLICT_EXTERNAL_WRITE') {
-          disk.invalidate()
-          const { responseBoard } = await refreshInternal({ broadcast: true, checkNewUrgent: true })
-          return {
-            ...responseBoard,
-            conflict: 'TODO file was created, modified, or removed externally while saving; refreshed latest content.'
-          }
-        }
-        throw e
-      }
-
-      disk.invalidate()
-      ledgerWatcher.ensureWatcher()
-
-      const nextSnap: DiskSnapshot = {
-        fileExists: true,
-        raw: nextMd,
-        docHash: hashText(nextMd),
-        targetPath: snap.targetPath,
-        mode: snap.mode
-      }
-      cachedDocPath = nextSnap.targetPath
-      cachedDocHash = nextSnap.docHash
-      cachedFileExists = true
-      cachedParsed = reparsed
-      docStyle = reparsed.style
-
-      // 仅消费本次自身实际新增/移入紧急区的单条 ID，避免吞掉防抖窗口内外部新增的紧急项
-      if (lastMutatedId && outcome.mutatedExpected?.isNewUrgent) {
-        statusService.recordSelfUrgent(ledgerPath, lastMutatedId)
-      }
-      if (outcome.trackInputId && lastMutatedId && outcome.trackInputId !== lastMutatedId) {
-        const mutatedItem = reparsed.items.find((i) => i.id === lastMutatedId)
-        await chatStore.migrateItemChats(ledgerPath, outcome.trackInputId, lastMutatedId, {
-          title: mutatedItem?.title,
-          primaryUrl: mutatedItem?.links.find((l) => isItemAnchor(l.url))?.url
-        }).catch((e) => orca.log('Failed to migrate chat binding: ' + String(e)))
-      }
-
+      const { nextSnap, reparsed } = result
+      const after = target && result.saved.get(target.id)
+      const lastMutatedId = after?.id
+      const lastMutatedRev = after?.rev
+      if (after?.section === 'urgent' && !after.checked) statusService.recordSelfUrgent(ledgerPath, after.id)
+      if (before && after) await migrateChat(ledgerPath, before.id, after)
+      const changedFields = before && after
+        ? (['title', 'source', 'detail', 'suggestedBot', 'note', 'timestamp', 'attachmentLinks'] as const)
+            .filter((field) => JSON.stringify(before[field]) !== JSON.stringify(after[field]))
+        : []
       const [pendingResult, legacyPending, itemChats] = await Promise.all([
         outcome.summary
-          ? pendingStore.append(ledgerPath, outcome.summary)
+          ? pendingStore.append(ledgerPath, outcome.summary, {
+              itemId: after?.id ?? before?.id,
+              previousItemId: before?.id,
+              kind: !after ? 'delete' : !before ? 'add' : before.checked !== after.checked
+                ? after.checked ? 'complete' : 'reopen'
+                : before.section !== after.section ? 'move' : 'update',
+              section: after?.section ?? before?.section,
+              title: after?.title ?? before?.title,
+              changedFields,
+              notePreview: after && (changedFields.includes('note') || (!before && after.note))
+                ? after.note.slice(0, 100) : undefined
+            })
           : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, addedId: undefined, storageError: r.ok ? undefined : r.error })),
         pendingStore.readLegacy({ useCache: true }),
         chatStore.getVisibleItemChats(ledgerPath, reparsed.items, { useCache: true })
@@ -468,6 +507,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           lastMutatedChangeId: pendingResult.addedId,
           legacyPendingCount: legacyPending.length,
           ...itemChats,
+          mcpWarning,
           configWarning,
           storageError: pendingResult.storageError
         }
@@ -903,18 +943,18 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
-      // 批量同步默认走目标 Bot 的专用同步会话（首次 --chat new，后续复用同一会话，避免持续污染 Home 也避免刷出空会话）
+      // 批量同步默认走目标 Bot 的专用同步会话（同日、少于 5 次且空闲不足 2 小时才复用）
       if (input.chatMode === 'item') return { ok: false, error: 'Item routing requires a TODO.' }
       const savedSync = input.chatMode === 'new' ? '' : await chatStore.getBatchSyncChat(ledgerPath, targetBot).catch(() => null)
       if (savedSync === null) return { ok: false, error: isZh ? '读取同步会话失败。' : 'Cannot read the sync chat.' }
-      if (input.chatMode === 'reuse' && (!savedSync || (input.chatId && input.chatId !== savedSync))) {
+      if (input.chatMode === 'reuse' && savedSync && input.chatId && input.chatId !== savedSync) {
         return { ok: false, error: isZh ? '无法验证同步会话。' : 'Cannot verify the sync chat.' }
       }
 
       const sentChangeIds = eligible.map((c) => c.id)
       inFlightDispatches.set(dispatchKey, Date.now())
       if (sentChangeIds.length > 0) pendingStore.markInFlight(ledgerPath, sentChangeIds)
-      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh)
+      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh, !!pendingRes.items[0]?.overflow)
       return {
         ok: true,
         kind: 'batch',
@@ -1025,7 +1065,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
               deferPrune: input.boardTruncated || !parsed || parsed.hasUnclosedFence
             })
           } else {
-            await chatStore.setBatchSyncChat(ledgerPath, targetBot, resolvedChatId)
+            await chatStore.setBatchSyncChat(ledgerPath, targetBot, resolvedChatId, usedChatArg === 'new')
           }
         } catch {
           warning = true
@@ -1039,7 +1079,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
-          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds)
+          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds, prep.kind === 'batch')
           const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
           return responseBoard
         })
@@ -1123,6 +1163,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
       if (input.language !== undefined) {
         await orca.settings.set('language', normalizeLanguage(input.language))
+      }
+      if (input.agentAccess !== undefined) {
+        await orca.settings.set('agentAccess', input.agentAccess)
       }
       if (input.notifyOnUrgent !== undefined) {
         await orca.settings.set('notifyOnUrgent', Boolean(input.notifyOnUrgent))
@@ -1220,6 +1263,18 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       if (disposed) return
       await loadSettingsPreserveOnFailure()
       if (disposed) return
+      if (options.mcpPort !== undefined) {
+        try {
+          mcp = await startMcpServer(options.mcpPort, callAgentTool)
+        } catch (e) {
+          mcpWarning = `Agent Todos MCP (127.0.0.1:${options.mcpPort}): ${e instanceof Error ? e.message : String(e)}`
+          orca.log(mcpWarning)
+        }
+        if (disposed) {
+          mcp?.close()
+          return
+        }
+      }
       await refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, initUrgentBaseline: true })
       if (disposed) return
       ledgerWatcher.restart()
@@ -1235,6 +1290,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
   function stop(): void {
     disposed = true
+    mcp?.close()
+    mcp = undefined
     ledgerWatcher.stop()
     while (externalDisposables.length > 0) {
       const fn = externalDisposables.pop()
@@ -1248,6 +1305,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
   return {
     start: ensureInitialized,
+    get mcpPort() { return mcp?.port },
+    callAgentTool,
     stop,
     loadSettings: loadSettingsPreserveOnFailure,
     restartWatcherAndTimer: () => {
