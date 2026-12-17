@@ -418,10 +418,11 @@ export function buildCard(
     const leftSide = el('div', { class: 'row-collapsed-links' })
     if (attachments.length > 0) {
       const primary = attachments[0]
+      const primaryLabel = primary.label || 'Link'
       const btn = el(
         'button',
-        { class: 'link-chip', type: 'button', title: primary.url },
-        primary.label || 'Link',
+        { class: 'link-chip', type: 'button', title: primary.label ? `${primary.label} (${primary.url})` : primary.url },
+        el('span', { class: 'link-chip-label' }, primaryLabel),
         svgIcon(ICONS.ext, 10)
       )
       btn.addEventListener('click', (e) => {
@@ -549,10 +550,11 @@ export function buildCard(
     if (attachments.length > 0) {
       const linksRow = el('div', { class: 'links-row' })
       for (const l of attachments) {
+        const label = l.label || 'Link'
         const btn = el(
           'button',
-          { class: 'link-chip', type: 'button', title: l.url },
-          l.label || 'Link',
+          { class: 'link-chip', type: 'button', title: l.label ? `${l.label} (${l.url})` : l.url },
+          el('span', { class: 'link-chip-label' }, label),
           svgIcon(ICONS.ext, 10)
         )
         btn.addEventListener('click', (e) => {
@@ -769,10 +771,11 @@ export function buildTriageView(
   if (attachments.length > 0) {
     const linksRow = el('div', { class: 'links-row' })
     for (const l of attachments) {
+      const label = l.label || 'Link'
       const btn = el(
         'button',
-        { class: 'link-chip', type: 'button', title: l.url },
-        l.label || 'Link',
+        { class: 'link-chip', type: 'button', title: l.label ? `${l.label} (${l.url})` : l.url },
+        el('span', { class: 'link-chip-label' }, label),
         svgIcon(ICONS.ext, 10)
       )
       btn.addEventListener('click', () => handlers.onOpenExternal(l.url))
