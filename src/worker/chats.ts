@@ -4,6 +4,7 @@ import { canonicalAnchor } from './dedupe'
 import { hashText } from './disk'
 
 const MAX_TRACKED_ITEMS = 120
+const MAX_BATCH_SYNC_SENDS = 30
 
 export type SavedChatEntry = {
   // 最后一个会话关闭后仍保留任务编号和派发历史。
@@ -266,7 +267,7 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     const entry = (await read(ledgerPath)).batchSync[bot]
     const now = Date.now()
     if (!entry || new Date(entry.createdAt ?? entry.updatedAt).toDateString() !== new Date(now).toDateString() ||
-        (entry.sendCount ?? 1) >= 5 || now - entry.updatedAt >= 2 * 60 * 60 * 1000) return ''
+        (entry.sendCount ?? 1) >= MAX_BATCH_SYNC_SENDS) return ''
     return entry.chatId
   }
 

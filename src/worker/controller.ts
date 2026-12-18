@@ -943,7 +943,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
-      // 批量同步默认走目标 Bot 的专用同步会话（同日、少于 5 次且空闲不足 2 小时才复用）
+      // 批量同步默认走目标 Bot 的专用同步会话（同自然日内复用，跨日或单会话满 30 次时轮换新会话）
       if (input.chatMode === 'item') return { ok: false, error: 'Item routing requires a TODO.' }
       const savedSync = input.chatMode === 'new' ? '' : await chatStore.getBatchSyncChat(ledgerPath, targetBot).catch(() => null)
       if (savedSync === null) return { ok: false, error: isZh ? '读取同步会话失败。' : 'Cannot read the sync chat.' }

@@ -2459,7 +2459,7 @@ test('v0.7: queue compacts before overflow, protects in-flight IDs and retains l
   assert.equal((await store.read('file')).items.length, 0)
 })
 
-test('v0.7: batch rotation uses local creation day, successful sends and two hours idle', async () => {
+test('v0.7.1: batch rotation uses local creation day and 30 sends without idle timeout', async () => {
   const storageMap = new Map<string, unknown>()
   const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap }))
   const now = Date.now()
@@ -2467,20 +2467,24 @@ test('v0.7: batch rotation uses local creation day, successful sends and two hou
   const entry = { chatId: 'legacy', updatedAt: now }
   storageMap.set(key, { batchSync: { bot: entry } })
   assert.equal(await store.getBatchSyncChat('file', 'bot'), 'legacy')
-  for (let i = 1; i < 5; i++) await store.setBatchSyncChat('file', 'bot', 'legacy')
+  for (let i = 1; i < 29; i++) await store.setBatchSyncChat('file', 'bot', 'legacy')
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), 'legacy')
+  await store.setBatchSyncChat('file', 'bot', 'legacy')
   assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
   await store.setBatchSyncChat('file', 'bot', 'fresh', true)
   assert.equal(await store.getBatchSyncChat('file', 'bot'), 'fresh')
   const fresh = (storageMap.get(key) as LedgerChatBindings).batchSync.bot
   assert.equal(fresh.sendCount, 1)
-  fresh.updatedAt = now - 7200000
-  assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
+  // 同一自然日内即使空闲超过 2 小时仍继续复用
+  fresh.createdAt = now
+  fresh.updatedAt = now - 3 * 60 * 60 * 1000
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), 'fresh')
   fresh.updatedAt = now
   fresh.createdAt = new Date(now).setHours(-1)
   assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
 })
 
-test('v0.7: overflow reaches the board and digest, and the sixth send opens a fresh chat', async () => {
+test('v0.7.1: overflow reaches the board and digest, and the 31st send opens a fresh chat', async () => {
   const { ctrl, calls, file, cleanup } = createHandoffFixture('zh-CN')
   try {
     for (let i = 0; i < 26; i++) await ctrl.handleUpsert({ section: 'todo', title: 'Item-' + i })
@@ -2494,11 +2498,11 @@ test('v0.7: overflow reaches the board and digest, and the sixth send opens a fr
     assert.match(calls[0][calls[0].indexOf('--body') + 1], /早期编辑已截断/)
     assert.ok(!first.board?.pendingOverflow)
     assert.equal(first.board?.pendingChanges.length, 0)
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 30; i++) {
       await ctrl.handleUpsert({ section: 'todo', title: 'Next-' + i })
       const sent = await ctrl.notifyAgent(input)
       assert.ok(sent.ok)
-      assert.equal(calls[i][calls[i].indexOf('--chat') + 1], i === 5 ? 'new' : first.chatId)
+      assert.equal(calls[i][calls[i].indexOf('--chat') + 1], i === 30 ? 'new' : first.chatId)
     }
   } finally {
     cleanup()
