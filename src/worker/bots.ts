@@ -312,7 +312,7 @@ export function createBotService(runner: CliRunner) {
       // 局部确认、存储失败或外部编辑可能使撤回记录不在本批次，发送前以台账为准。
       const preview = c.notePreview
       const owner = noteOwners.get(c.id) ?? c.noteOwnerId ?? c.itemId
-      const withdrawn = preview && !liveItems.find((item) => item.id === owner)?.note.startsWith(preview)
+      const withdrawn = preview && liveItems.find((item) => item.id === owner)?.note.slice(0, 100) !== preview
       if (preview !== undefined && !withdrawn) {
         fields.push(`${isZh ? '备注' : 'note'}: ${c.notePreview || '—'}`)
       }

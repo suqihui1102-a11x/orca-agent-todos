@@ -6101,3 +6101,101 @@ test('panel drafts follow real ledger swaps, full edits and dispatch moves witho
     }
   }
 })
+
+test('batch confirmation checks the same 100-character preview used when queuing notes', async () => {
+  for (const note of ['可以发布', '长'.repeat(120)]) {
+    const { ctrl, file, calls, cleanup } = createHandoffFixture('zh-CN')
+    try {
+      const added = await ctrl.handleUpsert({ section: 'todo', title: 'Release', note })
+      if (note === '可以发布') {
+        const revised = '可以发布的前提是审批通过，目前禁止发布'
+        writeFileSync(file, readFileSync(file, 'utf8').replace(note, revised))
+        assert.equal((await ctrl.handleLoad()).items[0].note, revised)
+      }
+      const result = await ctrl.notifyAgent({
+        instruction: '', expectedFilePath: file, clearPendingChanges: true,
+        pendingSnapshot: added.pendingChanges.map(({ id }) => ({ id }))
+      })
+      assert.ok(result.ok)
+      const body = calls[0][calls[0].indexOf('--body') + 1]
+      assert.match(body, /Release/)
+      if (note === '可以发布') assert.ok(!body.includes(note))
+      else assert.equal(body.match(/长+/)?.[0], note.slice(0, 100))
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('retry after a failed ACK delivers a new instruction without repeating the sent edit', async () => {
+  const { ctrl, file, calls, host, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ section: 'todo', title: 'Review' })
+    const batch = {
+      expectedFilePath: file, clearPendingChanges: true,
+      pendingSnapshot: added.pendingChanges.map(({ id }) => ({ id }))
+    }
+    const { set } = host.storage
+    host.storage.set = async (key, value) => {
+      if (key.startsWith('pending:')) throw new Error('write failed')
+      await set(key, value)
+    }
+    const first = await ctrl.notifyAgent({ ...batch, instruction: '' })
+    assert.ok(first.ok && first.warning)
+    assert.match(calls[0][calls[0].indexOf('--body') + 1], /Review/)
+    host.storage.set = set
+    const instruction = 'Please confirm demo time'
+    const retry = await ctrl.notifyAgent({ ...batch, instruction })
+    assert.ok(retry.ok)
+    assert.equal(calls.length, 2)
+    const body = calls[1][calls[1].indexOf('--body') + 1]
+    assert.ok(body.includes(instruction))
+    assert.ok(!body.includes('Review'))
+    assert.deepEqual((await ctrl.handleLoad()).pendingChanges, [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('unrelated move cannot transfer a stale draft to a sibling that acquired its old revision', async () => {
+  const { ctrl, file, cleanup } = createHandoffFixture('en')
+  const globals = globalThis as Record<string, unknown>
+  const previous = globals.orca
+  const routes = { 'todos.move': ctrl.handleMove, 'todos.upsert': ctrl.handleUpsert }
+  globals.orca = { locale: 'en', plugin: { request: (key: keyof typeof routes, input: never) => routes[key](input) } }
+  try {
+    writeFileSync(file, '## Urgent\n- [ ] **Other**\n## Todo\n- [ ] **Review**\n  - Note: A\n- [ ] **Review**\n  - Note: B\n## Done\n')
+    const state = createInitialState()
+    const noop = () => undefined
+    const actions = createPanelActions(state, {
+      renderBoard: noop, renderToast: noop, renderTopbar: noop, updateTopbar: noop, updateDispatchDrawer: noop,
+      syncQuickCapture: noop, invalidateTopbarLocale: noop, updateActiveAndDock: noop, focusDraftTitle: noop,
+      getVisibleItems: () => [], getTriageItems: () => [], hasMoreVisibleItems: () => false
+    })
+    actions.handleBoardBroadcast(await ctrl.handleLoad())
+    const [other, first, second] = state.board!.items
+    const draft = { item: first, value: 'Draft for first' }
+    state.inlineNotes[draftCacheKey(file, first.id)] = draft
+    for (const [item, note] of [[first, 'C'], [second, 'A']] as const) {
+      const updated = await ctrl.handleUpsert({ ...item, expectedRev: item.rev, expectedFilePath: file, note })
+      assert.equal(updated.lastMutatedId, item.id)
+      actions.handleBoardBroadcast(updated)
+    }
+    assert.equal(state.board!.items.find((item) => item.id === second.id)?.rev, first.rev)
+    await actions.moveItem(other, 'doing', file)
+    assert.equal(state.board!.items.find((item) => item.id === other.id)?.section, 'doing')
+    assert.equal(state.inlineNotes[draftCacheKey(file, second.id)], undefined)
+    const kept = state.inlineNotes[draftCacheKey(file, first.id)]
+    assert.deepEqual(kept, draft)
+    const before = readFileSync(file, 'utf8')
+    await actions.saveInlineNote(kept.item, kept.value, file)
+    assert.ok(state.editConflict)
+    assert.equal(state.editingId, first.id)
+    assert.equal(readFileSync(file, 'utf8'), before)
+    assert.deepEqual((await ctrl.handleLoad()).items.filter((i) => i.title === 'Review').map((i) => i.note), ['C', 'A'])
+  } finally {
+    if (previous === undefined) delete globals.orca
+    else globals.orca = previous
+    cleanup()
+  }
+})

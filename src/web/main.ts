@@ -182,9 +182,10 @@ document.addEventListener('keydown', (e) => {
     return
   }
 
-  if (inEditable || drawerVisible || state.settingsOpen || state.creating || state.editingId) return
+  if (inEditable || state.settingsOpen || state.creating || state.editingId) return
 
   const key = e.key.toLowerCase()
+  if (drawerVisible && !(state.triageMode && key === 'a')) return
   if (e.repeat && ['x', 'i', 'p', 'a', 'c'].includes(key)) return
   if (state.menuOpenId && !['j', 'k', 'arrowup', 'arrowdown'].includes(key)) return
   const inInteractive = Boolean(target?.closest('button, a, summary, [role="button"], [role="menuitem"]'))

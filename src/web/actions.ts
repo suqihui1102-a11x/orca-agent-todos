@@ -279,7 +279,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   // 同名项换位时先在空表中重排，避免写入新 ID 时覆盖尚未迁移的兄弟草稿。
-  function remapInlineNotes(next: TodoBoard, previous?: Pick<TodoItem, 'id' | 'rev'>): void {
+  function remapInlineNotes(next: TodoBoard, prevBoard: TodoBoard | null, previous?: Pick<TodoItem, 'id' | 'rev'>): void {
     const entries = Object.entries(state.inlineNotes)
     if (!entries.length || next.filePath !== state.board?.filePath) return
     const saved = next.items.find((item) => item.id === next.lastMutatedId && item.rev === next.lastMutatedRev)
@@ -296,7 +296,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         unresolved.push([key, draft])
         continue
       }
-      const match = previous?.id === original.id && previous.rev === original.rev ? saved : byRev.get(original.rev)
+      // 兄弟项只有在写入前仍持有起草版本时才能迁移，避免过期草稿追随被复用的版本。
+      const isTarget = previous?.id === original.id && previous.rev === original.rev
+      const match = isTarget ? saved : prevBoard?.filePath === next.filePath &&
+        prevBoard.items.some((item) => item.id === original.id && item.rev === original.rev) && byRev.get(original.rev)
       const target = match && draftCacheKey(next.filePath, match.id)
       if (match && target && !remapped[target]) {
         if (draft.value.trim() !== match.note.trim()) remapped[target] = { item: match, value: draft.value }
@@ -627,6 +630,13 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   function startDispatch(item: TodoItem): void {
     if (state.dispatchId === item.id) {
+      if (state.dispatchFromTriage !== state.triageMode) {
+        state.dispatchFromTriage = state.triageMode
+        state.expandedId = item.id
+        state.activeId = item.id
+        ui.renderBoard()
+        return
+      }
       state.dispatchGen++
       state.dispatchId = null
       state.dispatchRev = ''
@@ -727,6 +737,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.busy = true
     ui.syncQuickCapture()
     try {
+      const prevBoard = state.board
       const nextBoard = await orca.plugin.request('todos.upsert', {
         expectedFilePath: expectedPath,
         section,
@@ -740,7 +751,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         return
       }
       if (applyBoardResponse(nextBoard)) {
-        remapInlineNotes(nextBoard)
+        remapInlineNotes(nextBoard, prevBoard)
         state.quickCaptureText = ''
         if (expectedPath) state.quickCaptureByPath[expectedPath] = ''
         ensureSectionExpandedForCreate(section)
@@ -770,6 +781,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const submitted = state.inlineNotes[key]
     state.busy = true
     try {
+      const prevBoard = state.board
       const nextBoard = await orca.plugin.request('todos.upsert', {
         id: item.id,
         expectedRev: item.rev,
@@ -787,7 +799,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (applyBoardResponse(nextBoard)) {
         const { lastMutatedId, lastMutatedRev } = nextBoard
         if (state.inlineNotes[key] === submitted) delete state.inlineNotes[key]
-        remapInlineNotes(nextBoard, item)
+        remapInlineNotes(nextBoard, prevBoard, item)
         if (lastMutatedId && state.dispatchGen === dispatchGen && nextBoard.filePath === boundFilePath) {
           state.expandedId = lastMutatedId
           state.activeId = lastMutatedId
@@ -845,6 +857,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.busy = true
     ui.renderBoard()
     try {
+      const prevBoard = state.board
       const nextBoard = await orca.plugin.request('todos.upsert', {
         expectedFilePath: expectedPath,
         section: state.draft.section,
@@ -864,7 +877,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ui.renderBoard()
         return
       }
-      remapInlineNotes(nextBoard)
+      remapInlineNotes(nextBoard, prevBoard)
       clearCachedDraft(expectedPath, null)
       state.creating = false
       state.createExpanded = false
@@ -946,6 +959,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.busy = true
     ui.renderBoard()
     try {
+      const prevBoard = state.board
       const nextBoard = await orca.plugin.request('todos.upsert', {
         id: item.id,
         expectedRev: state.editingRev,
@@ -962,7 +976,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       const ok = applyBoardResponse(nextBoard)
       if (ok) {
         delete state.inlineNotes[draftCacheKey(expectedPath, item.id)]
-        remapInlineNotes(nextBoard)
+        remapInlineNotes(nextBoard, prevBoard)
         clearCachedDraft(expectedPath, item.id)
         state.editingId = null
         state.editingRev = ''
@@ -1004,6 +1018,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.busy = true
     state.menuOpenId = null
     try {
+      const prevBoard = state.board
       const next = await orca.plugin.request('todos.toggle', {
         id: item.id,
         expectedRev: item.rev,
@@ -1011,7 +1026,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: boundFilePath
       })
       if (applyBoardResponse(next)) {
-        remapInlineNotes(next, item)
+        remapInlineNotes(next, prevBoard, item)
         if (state.expandedId === item.id) state.expandedId = null
         if (state.dispatchId === item.id) {
           state.dispatchGen++
@@ -1050,6 +1065,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.renderToast()
     state.busy = true
     try {
+      const prevBoard = state.board
       const next = await orca.plugin.request('todos.toggle', {
         id: undo.id,
         expectedRev: undo.rev,
@@ -1057,7 +1073,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         restoreSection: undo.restoreSection,
         expectedFilePath: undo.filePath
       })
-      if (applyBoardResponse(next)) remapInlineNotes(next, undo)
+      if (applyBoardResponse(next)) remapInlineNotes(next, prevBoard, undo)
     } catch (e) {
       showToast({ message: `Undo failed: ${e instanceof Error ? e.message : String(e)}` })
     } finally {
@@ -1071,6 +1087,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.busy = true
     state.menuOpenId = null
     try {
+      const prevBoard = state.board
       const next = await orca.plugin.request('todos.move', {
         id: item.id,
         expectedRev: item.rev,
@@ -1079,7 +1096,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (applyBoardResponse(next)) {
         if (next.lastMutatedId) state.activeId = next.lastMutatedId
-        remapInlineNotes(next, item)
+        remapInlineNotes(next, prevBoard, item)
         if (state.expandedId === item.id && next.lastMutatedId) state.expandedId = next.lastMutatedId
         showToast({ message: target === 'urgent' ? s.toastUrgent : target === 'doing' ? s.toastDoing : s.toastTodo })
       }
@@ -1103,6 +1120,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.menuOpenId = null
     state.busy = true
     try {
+      const prevBoard = state.board
       const next = await orca.plugin.request('todos.delete', {
         id: target.id,
         expectedRev: target.rev,
@@ -1111,7 +1129,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (applyBoardResponse(next)) {
         if (state.expandedId === target.id) state.expandedId = null
         delete state.inlineNotes[draftCacheKey(target.filePath, target.id)]
-        remapInlineNotes(next)
+        remapInlineNotes(next, prevBoard)
         if (state.activeId === target.id) state.activeId = null
         showToast({ message: s.toastDeleted })
       }
@@ -1147,6 +1165,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.dispatching = true
     ui.updateDispatchDrawer()
     try {
+      const prevBoard = state.board
       const res = await orca.plugin.request('todos.notifyAgent', {
         targetBot,
         itemId,
@@ -1162,7 +1181,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (res.board && state.board?.filePath === filePath && applyBoardResponse(res.board) &&
           res.ok && moveToDoing && res.board.lastMutatedId) {
-        remapInlineNotes(res.board, { id: itemId, rev })
+        remapInlineNotes(res.board, prevBoard, { id: itemId, rev })
       }
       if (res.ok) {
         // 仅当抽屉未切换至新条目/新会话代次时才关闭并更新焦点，防止异步竞态误关新抽屉或抢占新条目焦点

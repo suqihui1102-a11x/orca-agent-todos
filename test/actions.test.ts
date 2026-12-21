@@ -1601,3 +1601,23 @@ test('a prepended item cannot claim a sibling note, and the editor keeps the ori
     restore()
   }
 })
+
+test('triage restores a hidden list drawer and its custom instruction before toggling closed', () => {
+  const { actions, state, restore } = panelFixture(async () => ({ items: [], partial: false, error: false }))
+  try {
+    const [urgent] = state.board!.items
+    actions.startDispatch(urgent)
+    actions.setDispatchCustomInput('Custom instruction')
+    actions.setTab('todo')
+    actions.toggleTriage()
+    assert.equal(state.dispatchFromTriage, false)
+    actions.startDispatch(urgent)
+    assert.equal(state.dispatchFromTriage, true)
+    assert.equal(state.dispatchId, urgent.id)
+    assert.equal(state.dispatchText, 'Custom instruction')
+    actions.startDispatch(urgent)
+    assert.equal(state.dispatchId, null)
+  } finally {
+    restore()
+  }
+})

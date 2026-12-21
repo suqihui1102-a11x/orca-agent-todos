@@ -1066,7 +1066,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       const sent = pendingStore.getUnacked(ledgerPath)
       const unsent = sent ? eligible.filter((c) => !sent.ids.has(c.id)) : eligible
       const newOverflow = overflowGeneration !== undefined && sent?.generation !== overflowGeneration
-      if (sent && input.clearPendingChanges && sentChangeIds.length && !unsent.length && !newOverflow) {
+      if (sent && input.clearPendingChanges && sentChangeIds.length && !unsent.length && !newOverflow && !instruction) {
         return retryAck(ledgerPath, sentChangeIds, overflowGeneration, targetBot, isZh)
       }
       const msg = botsService.buildBatchSyncMessage(unsent, ledgerPath, instruction, isZh, newOverflow, parsed.items)

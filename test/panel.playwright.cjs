@@ -4,7 +4,7 @@ const { chromium } = require('playwright')
 const assert = require('node:assert/strict')
 
 async function checkPanel(browser, width, language, theme) {
-  const page = await browser.newPage({ viewport: { width, height: 1100 } })
+  const page = await browser.newPage({ offline: true, viewport: { width, height: 1100 } })
   page.setDefaultTimeout(2500)
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
@@ -12,7 +12,7 @@ async function checkPanel(browser, width, language, theme) {
   const capture = process.argv[3] && [320, 340, 405, 460].includes(width) &&
     zh === [340, 460].includes(width) && theme === ([320, 460].includes(width) ? 'light' : 'dark')
   const shot = async (scene) => {
-    if (capture) await page.screenshot({ path: process.argv[3] + '-' + [width, language, theme, scene, 'fix2'].join('-') + '.png', animations: 'disabled', fullPage: true })
+    if (capture) await page.screenshot({ path: process.argv[3] + '-' + [width, language, theme, scene, scene === 'restored' ? 'fix3' : 'fix2'].join('-') + '.png', animations: 'disabled', fullPage: true })
   }
   const find = (selector) => page.locator(selector)
   const key = (value) => page.keyboard.press(value)
@@ -93,6 +93,19 @@ async function checkPanel(browser, width, language, theme) {
   if (width === 405) await shot('filter')
   await find('[data-chip=all]').click()
   await a.locator('.card-title').click()
+  await key('a')
+  await find('.drawer .textarea').fill('Custom instruction')
+  await find('[data-tab=todo]').click()
+  await key('f')
+  await find('.triage-actions').waitFor()
+  assert.equal(await find('.drawer').count(), 0)
+  await key('a')
+  assert.equal(await find('.triage-card .drawer .textarea').inputValue(), 'Custom instruction')
+  await shot('restored')
+  await key('a')
+  assert.equal(await find('.drawer').count(), 0)
+  await key('f')
+  await find('[data-tab=open]').click()
   const draft = zh ? '确认时间后补上演示链接' : 'Add demo link'
   await find('.inline-note-input').fill(draft)
   assert.ok(await find('.note-dirty').isVisible())
