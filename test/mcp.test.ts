@@ -667,3 +667,27 @@ test('no-op updates preserve ledger inode, timestamp and broadcast count, and st
     cleanup()
   }
 })
+
+test('detail updates preserve timestamp-only owner notes and legacy attachments on disk', async () => {
+  const { ctrl, file, cleanup } = fixture()
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-22 10:00]` | Note: check budget\n' +
+      '- [ ] **Review** · assign `planner` → [C:\\](https://example.com/b)\n')
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    for (const item of (await ctrl.handleLoad()).items) {
+      const result = await ctrl.callAgentTool('agent_todos_update', {
+        ledgerId, id: item.id, requestId: item.id, expectedRev: item.rev, patch: { detail: 'Updated' }
+      })
+      assert.ok(result.ok)
+    }
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(a.note, 'check budget')
+    assert.equal(a.detail, 'Updated')
+    assert.equal(b.detail, 'Updated')
+    assert.equal(b.suggestedBot, 'planner')
+    assert.deepEqual(b.attachmentLinks, [{ label: 'C:\\', url: 'https://example.com/b' }])
+    assert.match(readFileSync(file, 'utf8'), /Note: check budget/)
+  } finally {
+    cleanup()
+  }
+})

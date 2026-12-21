@@ -1,3 +1,4 @@
+import { escapeMarkdownLinkLabel } from '../parser'
 import type { CliRunner } from '../orca-cli'
 import { canContinueItem, isOpenItem, type DispatchIntent, type PendingChange, type RelatedItem, type RelatedItemsResult, type TodoItem } from '../protocol'
 import type { SavedChatEntry } from './chats'
@@ -262,7 +263,7 @@ export function createBotService(runner: CliRunner) {
       if (item.detail) lines.push(`- **详情**：${item.detail}`)
       if (item.suggestedBot) lines.push(`- **建议负责 Bot**：${item.suggestedBot}`)
       if (item.note) lines.push(`- **老板备注**：${item.note}`)
-      if (item.links.length > 0) lines.push(`- **原链接**：${item.links.map((l) => `[${l.label}](${l.url})`).join(' · ')}`)
+      if (item.links.length > 0) lines.push(`- **原链接**：${item.links.map((l) => `[${escapeMarkdownLinkLabel(l.label)}](${l.url})`).join(' · ')}`)
       lines.push('', `**老板指令**：${instruction || '请只读核查这条待办的最新进展并给出下一步建议。'}`)
       lines.push('', boundaryLine)
     } else {
@@ -274,7 +275,7 @@ export function createBotService(runner: CliRunner) {
       if (item.detail) lines.push(`- **Detail**: ${item.detail}`)
       if (item.suggestedBot) lines.push(`- **Suggested Bot**: ${item.suggestedBot}`)
       if (item.note) lines.push(`- **Owner Note**: ${item.note}`)
-      if (item.links.length > 0) lines.push(`- **Links**: ${item.links.map((l) => `[${l.label}](${l.url})`).join(' · ')}`)
+      if (item.links.length > 0) lines.push(`- **Links**: ${item.links.map((l) => `[${escapeMarkdownLinkLabel(l.label)}](${l.url})`).join(' · ')}`)
       lines.push('', `**Instruction**: ${instruction || 'Please check the latest status of this task (read-only) and suggest next steps.'}`)
       lines.push('', boundaryLine)
     }
@@ -286,9 +287,11 @@ export function createBotService(runner: CliRunner) {
     ledgerPath: string,
     instruction: string,
     isZh: boolean,
-    overflow = changes.some((c) => c.overflow)
+    overflow = changes.some((c) => c.overflow),
+    liveItems: Pick<TodoItem, 'id' | 'note'>[] = []
   ) {
-    const edits = coalesceChanges(changes.filter((c) => !c.overflowOnly))
+    const noteOwners = new Map<string, string>()
+    const edits = coalesceChanges(changes.filter((c) => !c.overflowOnly), undefined, noteOwners)
     const subject = isZh ? `TODO.md 变更同步（${edits.length} 项）` : `TODO.md sync (${edits.length} edits)`
     const lines = [`${isZh ? '面板变更记录' : 'Recent edits'} · \`${ledgerPath}\``]
     // 按编辑时间分段，避免跨版本未合并的旧状态排在最终状态后面。
@@ -306,11 +309,16 @@ export function createBotService(runner: CliRunner) {
       const fields = c.changedFields?.filter((key) => key !== 'note') ?? []
       if (c.kind === 'reopen') fields.push(isZh ? '重新打开' : 'reopened')
       if (c.section === 'todo' && c.kind !== 'add') fields.push(isZh ? '普通' : 'todo')
-      if (c.notePreview !== undefined) {
+      // 局部确认、存储失败或外部编辑可能使撤回记录不在本批次，发送前以台账为准。
+      const preview = c.notePreview
+      const owner = noteOwners.get(c.id) ?? c.noteOwnerId ?? c.itemId
+      const withdrawn = preview && !liveItems.find((item) => item.id === owner)?.note.startsWith(preview)
+      if (preview !== undefined && !withdrawn) {
         fields.push(`${isZh ? '备注' : 'note'}: ${c.notePreview || '—'}`)
       }
       const suffix = c.kind !== 'delete' && fields.length ? ` (${fields.join(', ')})` : ''
-      lines.push(`- ${c.title || c.summary}${suffix}`.replace(/[\r\n]+/g, ' '))
+      const title = c.title || (withdrawn ? c.summary.replace(/ \[note: [\s\S]*$/, '') : c.summary)
+      lines.push(`- ${title}${suffix}`.replace(/[\r\n]+/g, ' '))
     }
     if (instruction) lines.push('', instruction)
     lines.push('', overflow

@@ -126,7 +126,7 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
                 : 0
       const showChips = !state.triageMode && state.tab !== 'done' && tabPromisedCount > 0
       const showTruncNotice = Boolean(!state.triageMode && state.board?.truncated && state.search.trim())
-      if (!showChips && state.semanticChip !== 'all') {
+      if (!state.triageMode && !showChips && state.semanticChip !== 'all') {
         state.semanticChip = 'all'
       }
       chipBar.hidden = !showChips && !showTruncNotice

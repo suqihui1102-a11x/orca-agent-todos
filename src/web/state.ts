@@ -86,6 +86,7 @@ export interface AppState {
   inlineNotes: Record<string, { item: TodoItem; value: string }>
   draftCache: Record<string, CachedEditorDraft>
   dispatchId: string | null
+  dispatchFromTriage: boolean
   dispatchRev: string
   dispatchFilePath: string
   dispatchTarget: string
@@ -173,6 +174,7 @@ export function createInitialState(): AppState {
     inlineNotes: {},
     draftCache: {},
     dispatchId: null,
+    dispatchFromTriage: false,
     dispatchRev: '',
     dispatchFilePath: '',
     dispatchTarget: '',

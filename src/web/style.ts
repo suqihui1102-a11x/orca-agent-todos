@@ -95,9 +95,9 @@ export const STYLES = `
 
   --bot-0: #075f92;
   --bot-1: #7c3aed;
-  --bot-2: #059669;
-  --bot-3: #db2777;
-  --bot-4: #ea580c;
+  --bot-2: #06684a;
+  --bot-3: #ac175c;
+  --bot-4: #a13e09;
   --bot-5: #4f46e5;
 
   --note-bg: rgba(217, 119, 6, 0.07);
@@ -1038,6 +1038,11 @@ button {
   background: var(--note-bg);
   border: 1px solid var(--note-border);
 }
+.inline-note-wrap.is-dirty { border: 1px dashed var(--todo); }
+.note-dirty, .note-pill.is-dirty { color: var(--todo); font-weight: 600; }
+.note-dirty { flex: none; padding-top: 3px; font-size: 11px; }
+.card-row:not(:has(.inline-note-wrap.is-dirty)) .dispatch-note-hint,
+.triage-card:not(:has(.inline-note-wrap.is-dirty)) .dispatch-note-hint { display: none; }
 .inline-note-icon {
   color: var(--todo);
   display: flex;
@@ -1267,6 +1272,8 @@ button {
   background: var(--accent-bg);
   color: var(--accent);
 }
+.related-actions { display: flex; gap: 4px; margin-left: auto; }
+.related-actions .chat-open-chip { margin-left: 0; }
 .related-items {
   background: var(--muted);
   border-radius: 7px;
@@ -1629,14 +1636,21 @@ button.dispatch-pill:focus-visible {
   .tab-count { padding: 0 4px; font-size: 10px; }
 }
 
-@media (max-width: 400px) {
+.sync-banner .btn-soft { color: #93c5fd; }
+:root.light .sync-banner .btn-soft { color: #1d4ed8; }
+
+@media (max-width: 460px) {
   .sync-banner { flex-wrap: wrap; gap: 5px; }
   .sync-banner-text { flex: 1 1 100%; overflow-wrap: anywhere; }
   .sync-banner-actions { max-width: 100%; margin-left: auto; flex-wrap: wrap; }
   .sync-banner-actions .btn { max-width: 100%; white-space: normal; height: auto; min-height: 24px; overflow-wrap: anywhere; }
   .related-row { flex-wrap: wrap; }
-  .related-row > span { flex: 1 1 100%; }
-  .dispatch-select { min-width: 0; flex: 1; }
+  .related-row > span { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+  .dispatch-select { min-width: 110px; max-width: 100%; flex: 1 1 135px; }
+  .dispatch-quick-btn { max-width: 100%; overflow-wrap: anywhere; white-space: normal; height: auto; min-height: 24px; }
+}
+
+@media (max-width: 400px) {
   .triage-btn { padding: 4px 6px; gap: 4px; }
   .brand { gap: 6px; }
   .brand-title { font-size: 13px; }
@@ -1653,6 +1667,7 @@ button.dispatch-pill:focus-visible {
 }
 
 @media (max-width: 360px) {
+  .btn-triage.active .triage-btn-label { display: none; }
   .tabs { gap: 1px; padding: 2px; }
   .tab { font-size: 10px; gap: 1.5px; padding: 0 1px; }
   .tab-count { font-size: 9px; padding: 0 3px; height: 13.5px; line-height: 13.5px; }

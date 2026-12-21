@@ -1,3 +1,5 @@
+import { scanMarkdownLinks } from '../markdown-links'
+
 export const ICONS = {
   flag: 'M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z|M4 22v-7',
   plus: 'M12 5v14|M5 12h14',
@@ -75,13 +77,12 @@ export function botColorClass(name: string): string {
   return `c${h % 6}`
 }
 
-const MAX_INLINE_URL_SCAN = 4_096
-
-/** 严格单趟扫描内联 `**bold**`、`code` 与平衡括号 `[label](https://...)`，零 ReDoS 且零 innerHTML */
+/** 解析内联 `**bold**`、`code` 与平衡括号 `[label](https://...)`，零 ReDoS 且零 innerHTML */
 export function renderRichText(container: HTMLElement, text: string, onOpenUrl: (url: string) => void): void {
   const len = text.length
   let i = 0
   let plainStart = 0
+  const links = new Map(scanMarkdownLinks(text).map((link) => [link.start, link]))
 
   const flushPlain = (end: number) => {
     if (end > plainStart) container.append(document.createTextNode(text.slice(plainStart, end)))
@@ -110,41 +111,19 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
         continue
       }
     } else if (ch === '[') {
-      const closeBracket = text.indexOf(']', i + 1)
-      const nested = closeBracket > i ? text.indexOf('[', i + 1) : -1
-      if (closeBracket > i + 1 && (nested < 0 || nested > closeBracket) && text[closeBracket + 1] === '(') {
-        const urlStart = closeBracket + 2
-        const scanCap = Math.min(len, urlStart + MAX_INLINE_URL_SCAN)
-        let j = urlStart
-        let depth = 1
-        let bad = false
-        while (j < scanCap && depth > 0) {
-          const c = text[j]
-          if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-            bad = true
-            break
-          }
-          if (c === '(') depth++
-          else if (c === ')') depth--
-          j++
-        }
-        if (!bad && depth === 0) {
-          const label = text.slice(i + 1, closeBracket).trim()
-          const url = text.slice(urlStart, j - 1).trim()
-          if (label && /^https?:\/\//i.test(url)) {
-            flushPlain(i)
-            const a = el('a', { class: 'inline-link', href: '#', title: url }, label)
-            a.addEventListener('click', (e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              onOpenUrl(url)
-            })
-            container.append(a)
-            i = j
-            plainStart = i
-            continue
-          }
-        }
+      const link = links.get(i)
+      if (link) {
+        flushPlain(i)
+        const a = el('a', { class: 'inline-link', href: '#', title: link.url }, link.label)
+        a.addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          onOpenUrl(link.url)
+        })
+        container.append(a)
+        i = link.end
+        plainStart = i
+        continue
       }
     }
     i++
@@ -154,47 +133,5 @@ export function renderRichText(container: HTMLElement, text: string, onOpenUrl: 
 
 /** 提取正文里的内联链接 URL 集合（用于过滤卡片附件芯片，杜绝 `#675` / `#141` 双份显示） */
 export function extractInlineUrls(text: string): Set<string> {
-  const urls = new Set<string>()
-  const len = text.length
-  let lastOpen = -1
-  let i = 0
-  while (i < len) {
-    const ch = text[i]
-    if (ch === '[') {
-      lastOpen = i
-      i++
-      continue
-    }
-    if (ch === ']' && lastOpen >= 0 && i + 1 < len && text[i + 1] === '(') {
-      const urlStart = i + 2
-      const scanCap = Math.min(len, urlStart + MAX_INLINE_URL_SCAN)
-      let j = urlStart
-      let depth = 1
-      let bad = false
-      while (j < scanCap && depth > 0) {
-        const c = text[j]
-        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-          bad = true
-          break
-        }
-        if (c === '(') depth++
-        else if (c === ')') depth--
-        j++
-      }
-      if (!bad && depth === 0) {
-        const url = text.slice(urlStart, j - 1).trim()
-        if (/^https?:\/\//i.test(url)) {
-          urls.add(url)
-          lastOpen = -1
-          i = j
-          continue
-        }
-      }
-      lastOpen = -1
-    } else if (ch === ']') {
-      lastOpen = -1
-    }
-    i++
-  }
-  return urls
+  return new Set(scanMarkdownLinks(text).map((link) => link.url))
 }

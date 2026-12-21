@@ -82,6 +82,9 @@ export interface Strings {
   moreActionsTip: string
   notePrefix: string
   hasNoteTag: string
+  unsaved: string
+  noteDraft: string
+  draftNotSent: string
   suggestBadge: (bot: string) => string
   sendTargetLabel: string
   quickPickBot: (bot: string) => string
@@ -240,6 +243,9 @@ const ZH: Strings = {
   moreActionsTip: '更多操作',
   notePrefix: '备注：',
   hasNoteTag: '有备注',
+  unsaved: '未保存',
+  noteDraft: '备注草稿',
+  draftNotSent: '备注草稿尚未保存，不会随派发发送。',
   suggestBadge: (bot) => `建议 ${bot}`,
   sendTargetLabel: '接收人',
   quickPickBot: (bot) => `直选 ${bot}`,
@@ -417,6 +423,9 @@ const EN: Strings = {
   moreActionsTip: 'More actions',
   notePrefix: 'Note: ',
   hasNoteTag: 'Note',
+  unsaved: 'Unsaved',
+  noteDraft: 'Note draft',
+  draftNotSent: 'This unsaved note will not be sent with the task.',
   suggestBadge: (bot) => `Suggest ${bot}`,
   sendTargetLabel: 'Recipient',
   quickPickBot: (bot) => `Pick ${bot}`,

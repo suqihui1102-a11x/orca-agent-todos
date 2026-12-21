@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { scanMarkdownLinks } from './markdown-links'
 import type { ResolvedLocale, TodoItem, TodoLink, TodoSection } from './protocol'
+
+export { scanMarkdownLinks } from './markdown-links'
 
 export type DocStyle = 'zh' | 'en'
 
@@ -111,88 +114,25 @@ function detectManagedSection(heading: string): TodoSection | null {
   return null
 }
 
-const MAX_LINK_URL_SCAN = 4_096
-
-/** 严格单趟 O(n) 扫描 Markdown `[label](https://...)` 链接，支持 URL 内平衡括号且免疫连续 `[` 二次退化 */
-export function scanMarkdownLinks(text: string): { label: string; url: string; start: number; end: number }[] {
-  const out: { label: string; url: string; start: number; end: number }[] = []
-  const len = text.length
-  let lastOpen = -1
-  let i = 0
-  while (i < len) {
-    const ch = text[i]
-    if (ch === '\\' && lastOpen >= 0 && /[\\[\]]/.test(text[i + 1])) {
-      i += 2
-      continue
-    }
-    if (ch === '[') {
-      lastOpen = i
-      i++
-      continue
-    }
-    if (ch === ']' && lastOpen >= 0 && i + 1 < len && text[i + 1] === '(') {
-      const urlStart = i + 2
-      const scanCap = Math.min(len, urlStart + MAX_LINK_URL_SCAN)
-      let j = urlStart
-      let depth = 1
-      let hasSpace = false
-      while (j < scanCap && depth > 0) {
-        const c = text[j]
-        if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
-          hasSpace = true
-          break
-        }
-        if (c === '(') depth++
-        else if (c === ')') depth--
-        j++
-      }
-      if (!hasSpace && depth === 0) {
-        const label = text.slice(lastOpen + 1, i).replace(/\\([\\[\]])/g, '$1').trim()
-        const url = text.slice(urlStart, j - 1).trim()
-        if (label && /^https?:\/\//i.test(url)) {
-          out.push({ label, url, start: lastOpen, end: j })
-          lastOpen = -1
-          i = j
-          continue
-        }
-      }
-      lastOpen = -1
-      i++
-      continue
-    }
-    if (ch === ']') {
-      lastOpen = -1
-    }
-    i++
-  }
-  return out
-}
-
 /** 仅当 `→` 之后完全由链接与分隔符组成时，才剥离为尾部链接区，绝不截断正文 */
 function extractLinksFromTail(line: string): { body: string; links: TodoLink[] } {
   const arrowIdx = line.lastIndexOf('→')
   if (arrowIdx < 0) return { body: line.trim(), links: [] }
   const tail = line.slice(arrowIdx + 1)
-  const scanned = scanMarkdownLinks(tail)
-  if (scanned.length === 0) return { body: line.trim(), links: [] }
-
-  let cursor = 0
-  for (const l of scanned) {
-    const gap = tail.slice(cursor, l.start)
-    if (!/^[\s·•,|｜/]*$/.test(gap)) {
-      return { body: line.trim(), links: [] }
+  // 旧版标签末尾可直接写反斜杠。只有新版未能完整消费尾链时，才按旧语法重试整段。
+  const separator = /^[\s·•,|｜/]*$/
+  for (const allowEscapes of [true, false]) {
+    const scanned = scanMarkdownLinks(tail, allowEscapes)
+    if (scanned.length && scanned.every((link, i) =>
+      separator.test(tail.slice(i ? scanned[i - 1].end : 0, link.start))
+    ) && separator.test(tail.slice(scanned.at(-1)!.end))) {
+      return {
+        body: line.slice(0, arrowIdx).trim(),
+        links: scanned.map(({ label, url }) => ({ label, url }))
+      }
     }
-    cursor = l.end
   }
-  const trailing = tail.slice(cursor)
-  if (!/^[\s·•,|｜/]*$/.test(trailing)) {
-    return { body: line.trim(), links: [] }
-  }
-
-  return {
-    body: line.slice(0, arrowIdx).trim(),
-    links: scanned.map((l) => ({ label: l.label, url: l.url }))
-  }
+  return { body: line.trim(), links: [] }
 }
 
 function collectAllLinks(title: string, detail: string, tailLinks: TodoLink[]): TodoLink[] {
@@ -317,6 +257,9 @@ function parseItemHead(
     const extracted = extractBalancedSource(boldMatch[2].trim())
     source = extracted.source
     work = ' ' + extracted.rest
+  } else if (tsMatch) {
+    // 纯时间戳后的内联备注仍需前导空白作为分隔符。
+    work = ' ' + work
   }
 
   const inlineNoteMatch = work.match(INLINE_NOTE_RE)
@@ -630,6 +573,10 @@ function sanitizeSingleLine(s: string): string {
   return s.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').trim()
 }
 
+export function escapeMarkdownLinkLabel(label: string): string {
+  return sanitizeSingleLine(label).replace(/[\\[\]]/g, '\\$&')
+}
+
 function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]): string {
   const mark = item.checked ? 'x' : ' '
   const parts: string[] = [`- [${mark}]`]
@@ -679,7 +626,7 @@ function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]
   const extraLinks = candidateAttachments.filter((l) => /^https?:\/\//i.test(l.url.trim()) && !inlineUrls.has(l.url.trim()))
   if (extraLinks.length > 0) {
     const linkText = extraLinks
-      .map((l) => `[${sanitizeSingleLine(l.label || (style === 'zh' ? '链接' : 'Link')).replace(/[\\[\]]/g, '\\$&')}](${l.url.trim()})`)
+      .map((l) => `[${escapeMarkdownLinkLabel(l.label || (style === 'zh' ? '链接' : 'Link'))}](${l.url.trim()})`)
       .join(' · ')
     parts.push(`→ ${linkText}`)
   }
@@ -892,7 +839,8 @@ export function serializeTodoMarkdownDetailed(
     }
   }
 
-  return { markdown: out.join('\n').trimEnd() + '\n', emittedIds }
+  while (out.length && !out[out.length - 1].trim()) out.pop()
+  return { markdown: out.join('\n') + '\n', emittedIds }
 }
 
 export function serializeTodoMarkdown(

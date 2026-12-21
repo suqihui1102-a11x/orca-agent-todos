@@ -82,9 +82,12 @@ function buildInlineNoteRow(
     s.addSubmit
   )
 
+  const dirty = el('span', { class: 'note-dirty' }, s.unsaved)
   const syncDirty = () => {
     input.rows = calcRows(input.value)
     saveBtn.hidden = input.value.trim() === item.note.trim()
+    dirty.hidden = saveBtn.hidden
+    wrap.classList.toggle('is-dirty', !saveBtn.hidden)
   }
   syncDirty()
 
@@ -97,7 +100,7 @@ function buildInlineNoteRow(
 
   input.addEventListener('input', () => {
     syncDirty()
-    if (saveBtn.hidden) delete state.inlineNotes[key]
+    if (saveBtn.hidden && !state.busy) delete state.inlineNotes[key]
     else state.inlineNotes[key] = { item: state.inlineNotes[key]?.item ?? item, value: input.value }
   })
   wrap.addEventListener('focusout', (e) => {
@@ -119,7 +122,7 @@ function buildInlineNoteRow(
   })
   saveBtn.addEventListener('mousedown', (e) => e.preventDefault())
   saveBtn.addEventListener('click', commit)
-  wrap.append(input, saveBtn)
+  wrap.append(input, dirty, saveBtn)
   return wrap
 }
 
@@ -132,6 +135,7 @@ export function buildDispatchDrawer(
   handlers: CardHandlers
 ): HTMLElement {
   const drawer = el('div', { class: 'drawer' })
+  drawer.append(el('div', { class: 'dispatch-warn dispatch-note-hint' }, s.draftNotSent))
   drawer.addEventListener('click', (e) => e.stopPropagation())
 
   // 仅给已验证的建议 Bot 显示徽章或直选按钮。
@@ -207,8 +211,11 @@ export function buildDispatchDrawer(
         const row = el('div', { class: 'related-row' },
           el('span', { title: linked.title }, `#${linked.number} · ${linked.title}`),
           s.itemStatuses[linked.status] || linked.status)
-        if (linked.chatId) row.append(openButton(linked.chatId, s.openItem))
-        if (canContinueItem(linked)) row.append(modeChip('item', s.continueItem(linked.number), linked.number))
+        if (linked.chatId) {
+          const actions = el('div', { class: 'related-actions' }, openButton(linked.chatId, s.openItem))
+          if (canContinueItem(linked)) actions.append(modeChip('item', s.continueItem(linked.number), linked.number))
+          row.append(actions)
+        }
         block.append(row)
       }
       drawer.append(block)
@@ -334,6 +341,7 @@ export function buildCard(
 
   const card = el('article', {
     class: `card-row ${item.section}${isExpanded ? ' is-expanded' : ''}${isActive ? ' is-active' : ''}${isMenuOpen ? ' is-menu-open' : ''}`,
+    tabindex: '-1',
     'data-item-id': item.id
   })
 
@@ -385,7 +393,8 @@ export function buildCard(
 
   // Line 2: 来源 + 建议 Bot + 折叠态备注提示
   const lastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
-  if (item.source || item.suggestedBot || lastDispatch || (!isExpanded && item.note)) {
+  const hasDraft = !!state.inlineNotes[draftCacheKey(boundFilePath, item.id)]
+  if (item.source || item.suggestedBot || lastDispatch || (!isExpanded && (item.note || hasDraft))) {
     const subMeta = el('div', { class: 'meta-row' })
     if (item.source) {
       const cleanSource = item.source.replace(/`([^`]+)`/g, '$1')
@@ -395,7 +404,9 @@ export function buildCard(
       subMeta.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
     }
     if (lastDispatch) subMeta.append(lastDispatch)
-    if (!isExpanded && item.note) {
+    if (!isExpanded && hasDraft) {
+      subMeta.append(el('span', { class: 'note-pill is-dirty' }, svgIcon(ICONS.note, 10), s.noteDraft))
+    } else if (!isExpanded && item.note) {
       subMeta.append(el('span', { class: 'note-pill', title: item.note }, svgIcon(ICONS.note, 10), s.hasNoteTag))
     }
     body.append(subMeta)
@@ -842,7 +853,7 @@ export function buildTriageView(
   decisions.append(btnAgent, btnDone, btnMove, btnDoing, btnSkip)
   card.append(decisions)
 
-  if (state.dispatchId === item.id) {
+  if (state.dispatchFromTriage && state.dispatchId === item.id) {
     card.append(buildDispatchDrawer(item, state, verifiedBots, s, handlers))
   }
 

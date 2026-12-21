@@ -899,6 +899,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       pendingStore.filterNotInFlight(ledgerPath, items).length === items.length
   }
 
+  function ackWarning(isZh: boolean): string {
+    return isZh ? '已发送，队列清理失败，请勿重发。' : 'Sent, but pending queue cleanup failed. Do not resend.'
+  }
+
   async function notifyAgent(input: NotifyAgentInput): Promise<NotifyAgentResult> {
     await ensureInitialized()
 
@@ -907,12 +911,23 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
     type NotifyPrep =
       | { ok: false; error: string; targetBot?: string; storageError?: string }
+      | { ok: true; kind: 'ack'; result: NotifyAgentResult }
       | Dispatch
 
     function register(dispatch: Dispatch) {
       inFlightDispatches.add(dispatch)
       if (dispatch.sentChangeIds.length) pendingStore.markInFlight(dispatch.ledgerPath, dispatch.sentChangeIds)
       return dispatch
+    }
+
+    async function retryAck(ledgerPath: string, ids: string[], generation: number | undefined, targetBot: string, isZh: boolean): Promise<NotifyPrep> {
+      const ack = await pendingStore.ackSentIds(ledgerPath, ids, generation)
+      const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
+      return { ok: true, kind: 'ack', result: {
+        ok: true, targetBot, board: responseBoard, warning: true,
+        message: ack.storageError ? ackWarning(isZh) :
+          isZh ? '已清理上次发送的记录，未重复发送。' : 'Cleared previously sent edits without resending.'
+      } }
     }
 
     const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
@@ -982,6 +997,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           }
         }
 
+        if (input.ackChangeId && pendingStore.getUnacked(ledgerPath)?.ids.has(input.ackChangeId)) {
+          return retryAck(ledgerPath, ackIds, undefined, targetBot, isZh)
+        }
+
         if (input.chatMode === 'item' && (!Number.isSafeInteger(input.itemNumber) || !input.itemNumber || input.itemNumber < 1)) {
           return { ok: false, error: isZh ? '关联任务编号无效。' : 'Invalid related item number.' }
         }
@@ -1044,8 +1063,14 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       if (input.chatMode === 'item') return { ok: false, error: 'Item routing requires a TODO.' }
       const sentChangeIds = eligible.map((c) => c.id)
       const overflowGeneration = pendingRes.items[0]?.overflowGeneration
-      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh, overflowGeneration !== undefined)
-      if (!msg.editCount && !instruction && overflowGeneration === undefined) {
+      const sent = pendingStore.getUnacked(ledgerPath)
+      const unsent = sent ? eligible.filter((c) => !sent.ids.has(c.id)) : eligible
+      const newOverflow = overflowGeneration !== undefined && sent?.generation !== overflowGeneration
+      if (sent && input.clearPendingChanges && sentChangeIds.length && !unsent.length && !newOverflow) {
+        return retryAck(ledgerPath, sentChangeIds, overflowGeneration, targetBot, isZh)
+      }
+      const msg = botsService.buildBatchSyncMessage(unsent, ledgerPath, instruction, isZh, newOverflow, parsed.items)
+      if (!msg.editCount && !instruction && !newOverflow) {
         const ack = input.clearPendingChanges ? await pendingStore.ackSentIds(ledgerPath, sentChangeIds) : undefined
         const cleared = ack && !ack.storageError
         return {
@@ -1080,6 +1105,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true, extraStorageError: prep.storageError }))
       return { ok: false, targetBot: prep.targetBot ?? input.targetBot ?? '', message: prep.error, board: responseBoard }
     }
+
+    if (prep.kind === 'ack') return prep.result
 
     try {
       let usedChatArg = prep.chatArg
@@ -1188,14 +1215,19 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       let updatedBoard: TodoBoard | undefined
+      let ackFailed = false
       let finalMessage = isZh
         ? usedChatArg === 'new' ? `已新开会话发送给 ${targetBot}` : `已在原会话发送给 ${targetBot}`
         : `Sent to ${targetBot} (${usedChatArg === 'new' ? 'new' : 'existing'} chat)`
 
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
-          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds,
-            prep.kind === 'batch' ? prep.overflowGeneration : undefined)
+          const generation = prep.kind === 'batch' ? prep.overflowGeneration : undefined
+          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds, generation)
+          if (ack.storageError) {
+            ackFailed = true
+            pendingStore.rememberSent(prep.ledgerPath, prep.sentChangeIds, generation)
+          }
           const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
           return responseBoard
         })
@@ -1233,8 +1265,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       return {
         ok: true,
         targetBot: prep.targetBot,
-        ...(warning ? { warning: true } : {}),
-        message: warning ? finalMessage + (isZh ? '，但本地关联保存失败，请勿重复发送' : ' — failed to save local link, do not resend') : finalMessage,
+        ...(warning || ackFailed ? { warning: true } : {}),
+        message: ackFailed ? ackWarning(isZh) : warning ? finalMessage + (isZh ? '，但本地关联保存失败，请勿重复发送' : ' — failed to save local link, do not resend') : finalMessage,
         ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
         ...(updatedBoard ? { board: updatedBoard } : {})
       }

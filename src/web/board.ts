@@ -12,7 +12,7 @@ import {
   selectFilteredSections
 } from './selectors'
 import { buildSettingsDrawer, type SettingsHandlers } from './settings'
-import { PAGE_LIMIT, type AppState } from './state'
+import { draftCacheKey, PAGE_LIMIT, type AppState } from './state'
 
 export interface QuickCaptureHandlers {
   onInput: (text: string) => void
@@ -191,11 +191,13 @@ export function createBoardController(
     const cacheKey = `${boundFilePath}:${item.id}`
     const chatTarget = resolveItemChatTarget(item, state.board)
     const chatSig = `${state.board?.lastDispatches?.[item.id]?.at ?? ''}:${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
-    const sig = `${locale}|${item.rev}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}|${chatSig}`
+    const hasDraft = !!state.inlineNotes[draftCacheKey(boundFilePath, item.id)]
+    const sig = `${locale}|${item.rev}|${hasDraft}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}|${chatSig}`
 
     if (cacheable) {
       const hit = cardCache.get(cacheKey)
       if (hit && hit.sig === sig) {
+        hit.el.inert = false
         hit.el.classList.toggle('is-active', state.activeId === item.id)
         return hit.el
       }
@@ -212,7 +214,7 @@ export function createBoardController(
   }
 
   function renderDock(s: Strings): void {
-    if (state.triageMode || state.settingsOpen || state.loading) {
+    if (state.triageMode || state.settingsOpen || state.loading || (state.dispatchId && mount.querySelector('.drawer'))) {
       dockMount.replaceChildren()
       return
     }
@@ -369,6 +371,10 @@ export function createBoardController(
         trigger?.setAttribute('aria-expanded', 'false')
       }
       if (isMatch && scrollIntoView) {
+        const focused = document.activeElement
+        if (focused instanceof HTMLElement && focused.closest('.card-row') && !node.contains(focused)) {
+          node.focus({ preventScroll: true })
+        }
         node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
       }
     }
@@ -424,6 +430,14 @@ export function createBoardController(
 
     const commitMount = (nodes: DocumentFragment) => {
       mount.replaceChildren(nodes)
+      // 切回原标签时恢复抽屉目标，并从 Tab 顺序中排除背景任务。
+      if (state.dispatchId && mount.querySelector('.drawer')) {
+        state.activeId = state.dispatchId
+        for (const card of Array.from(mount.querySelectorAll<HTMLElement>('.card-row'))) {
+          card.inert = card.dataset.itemId !== state.dispatchId
+          card.classList.toggle('is-active', !card.inert)
+        }
+      }
       mount.style.minHeight = ''
       for (const entry of savedScrolls) {
         if (entry.el.scrollTop !== entry.top) {

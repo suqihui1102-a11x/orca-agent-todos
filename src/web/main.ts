@@ -143,6 +143,7 @@ document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement | null
   const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable="true"]'))
 
+  const drawerVisible = state.dispatchId && boardMount.querySelector('.drawer')?.getClientRects().length
   if (e.key === 'Escape') {
     if (inEditable) {
       target?.blur()
@@ -153,7 +154,7 @@ document.addEventListener('keydown', (e) => {
       actions.closeMenu()
       return
     }
-    if (state.dispatchId) {
+    if (drawerVisible) {
       e.preventDefault()
       actions.closeDispatch()
       return
@@ -181,7 +182,7 @@ document.addEventListener('keydown', (e) => {
     return
   }
 
-  if (inEditable || state.dispatchId || state.settingsOpen || state.creating || state.editingId) return
+  if (inEditable || drawerVisible || state.settingsOpen || state.creating || state.editingId) return
 
   const key = e.key.toLowerCase()
   if (e.repeat && ['x', 'i', 'p', 'a', 'c'].includes(key)) return

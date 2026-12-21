@@ -278,6 +278,41 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     return true
   }
 
+  // 同名项换位时先在空表中重排，避免写入新 ID 时覆盖尚未迁移的兄弟草稿。
+  function remapInlineNotes(next: TodoBoard, previous?: Pick<TodoItem, 'id' | 'rev'>): void {
+    const entries = Object.entries(state.inlineNotes)
+    if (!entries.length || next.filePath !== state.board?.filePath) return
+    const saved = next.items.find((item) => item.id === next.lastMutatedId && item.rev === next.lastMutatedRev)
+    const byRev = new Map<string, TodoItem | null>()
+    for (const item of next.items) {
+      if (item !== saved) byRev.set(item.rev, byRev.has(item.rev) ? null : item)
+    }
+    const remapped: AppState['inlineNotes'] = {}
+    const unresolved: typeof entries = []
+    for (const [key, draft] of entries) {
+      const original = draft.item
+      if (key !== draftCacheKey(next.filePath, original.id)) {
+        // 已隔离的冲突草稿不能在后续无关写入时重新认领一个被复用的 ID。
+        unresolved.push([key, draft])
+        continue
+      }
+      const match = previous?.id === original.id && previous.rev === original.rev ? saved : byRev.get(original.rev)
+      const target = match && draftCacheKey(next.filePath, match.id)
+      if (match && target && !remapped[target]) {
+        if (draft.value.trim() !== match.note.trim()) remapped[target] = { item: match, value: draft.value }
+      } else {
+        unresolved.push([key, draft])
+      }
+    }
+    for (const [key, draft] of unresolved) {
+      // 无法确认归属时保留原版本；原键已由确认过的任务占用则隔离，避免串卡。
+      let slot = key
+      while (remapped[slot] || (saved && slot === draftCacheKey(next.filePath, saved.id))) slot += '::conflict'
+      remapped[slot] = draft
+    }
+    state.inlineNotes = remapped
+  }
+
   function applyBoardResponse(next: TodoBoard): boolean {
     acceptSnapshot(next)
     if (next.conflict) {
@@ -548,6 +583,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         }
       }
     } else {
+      const inline = ignoreCache ? undefined : state.inlineNotes[draftCacheKey(filePath, item.id)]
+      if (inline) {
+        state.editingRev = inline.item.rev
+        if (inline.item.rev !== item.rev) state.editConflict = t().conflictHint
+      }
       // 仅编辑独立附件链接（attachmentLinks），绝不把正文内联链接塞进附件框
       const atts = item.attachmentLinks ?? item.links
       state.draft = {
@@ -556,7 +596,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         source: item.source,
         detail: item.detail,
         suggestedBot: item.suggestedBot,
-        note: item.note,
+        note: inline?.value ?? item.note,
         linkLabel: atts[0]?.label ?? '',
         linkUrl: atts[0]?.url ?? '',
         notifyDefaultBot: false
@@ -599,6 +639,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const target = initialDispatchTarget(item, state.board, deriveBoardView(state.board).verifiedBots)
 
     state.dispatchGen++
+    state.dispatchFromTriage = state.triageMode
     state.dispatchId = item.id
     state.dispatchRev = item.rev
     state.dispatchFilePath = state.board?.filePath || ''
@@ -699,6 +740,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         return
       }
       if (applyBoardResponse(nextBoard)) {
+        remapInlineNotes(nextBoard)
         state.quickCaptureText = ''
         if (expectedPath) state.quickCaptureByPath[expectedPath] = ''
         ensureSectionExpandedForCreate(section)
@@ -744,13 +786,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (state.board?.filePath !== boundFilePath) return
       if (applyBoardResponse(nextBoard)) {
         const { lastMutatedId, lastMutatedRev } = nextBoard
-        const currentDraft = state.inlineNotes[key]
-        if (currentDraft === submitted) delete state.inlineNotes[key]
-        else if (currentDraft && currentDraft.item.rev === item.rev) {
-          // 保存回执到达前继续输入的部分仍是草稿，只推进本次确认的版本。
-          const saved = nextBoard.items.find((i) => i.id === lastMutatedId && i.rev === lastMutatedRev)
-          if (saved) currentDraft.item = saved
-        }
+        if (state.inlineNotes[key] === submitted) delete state.inlineNotes[key]
+        remapInlineNotes(nextBoard, item)
         if (lastMutatedId && state.dispatchGen === dispatchGen && nextBoard.filePath === boundFilePath) {
           state.expandedId = lastMutatedId
           state.activeId = lastMutatedId
@@ -766,11 +803,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         // 保留起草时的快照和版本，覆盖最新内容仍需人工确认。
         prepareEdit(item, true)
         state.draft.note = state.inlineNotes[key]?.value ?? nextNote
-        delete state.inlineNotes[key]
         state.editConflict = nextBoard.conflict
         ui.updateTopbar()
       }
     } catch (e) {
+      if (state.inlineNotes[key]?.value.trim() === item.note.trim()) delete state.inlineNotes[key]
       showToast({ message: `Note save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
       finishBusy()
@@ -827,6 +864,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ui.renderBoard()
         return
       }
+      remapInlineNotes(nextBoard)
       clearCachedDraft(expectedPath, null)
       state.creating = false
       state.createExpanded = false
@@ -923,6 +961,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       const ok = applyBoardResponse(nextBoard)
       if (ok) {
+        delete state.inlineNotes[draftCacheKey(expectedPath, item.id)]
+        remapInlineNotes(nextBoard)
         clearCachedDraft(expectedPath, item.id)
         state.editingId = null
         state.editingRev = ''
@@ -971,6 +1011,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: boundFilePath
       })
       if (applyBoardResponse(next)) {
+        remapInlineNotes(next, item)
         if (state.expandedId === item.id) state.expandedId = null
         if (state.dispatchId === item.id) {
           state.dispatchGen++
@@ -1016,7 +1057,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         restoreSection: undo.restoreSection,
         expectedFilePath: undo.filePath
       })
-      applyBoardResponse(next)
+      if (applyBoardResponse(next)) remapInlineNotes(next, undo)
     } catch (e) {
       showToast({ message: `Undo failed: ${e instanceof Error ? e.message : String(e)}` })
     } finally {
@@ -1038,14 +1079,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (applyBoardResponse(next)) {
         if (next.lastMutatedId) state.activeId = next.lastMutatedId
-        const key = draftCacheKey(boundFilePath, item.id)
-        const draft = state.inlineNotes[key]
-        const moved = next.items.find((i) => i.id === next.lastMutatedId && i.rev === next.lastMutatedRev)
-        if (draft?.item.rev === item.rev && moved && next.filePath === boundFilePath) {
-          delete state.inlineNotes[key]
-          state.inlineNotes[draftCacheKey(boundFilePath, moved.id)] = { item: moved, value: draft.value }
-          if (state.expandedId === item.id) state.expandedId = moved.id
-        }
+        remapInlineNotes(next, item)
+        if (state.expandedId === item.id && next.lastMutatedId) state.expandedId = next.lastMutatedId
         showToast({ message: target === 'urgent' ? s.toastUrgent : target === 'doing' ? s.toastDoing : s.toastTodo })
       }
     } catch (e) {
@@ -1076,6 +1111,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (applyBoardResponse(next)) {
         if (state.expandedId === target.id) state.expandedId = null
         delete state.inlineNotes[draftCacheKey(target.filePath, target.id)]
+        remapInlineNotes(next)
         if (state.activeId === target.id) state.activeId = null
         showToast({ message: s.toastDeleted })
       }
@@ -1124,7 +1160,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         ...(state.board?.truncated ? { boardTruncated: true } : {}),
         moveToDoing
       })
-      if (res.board && state.board?.filePath === filePath) applyBoardResponse(res.board)
+      if (res.board && state.board?.filePath === filePath && applyBoardResponse(res.board) &&
+          res.ok && moveToDoing && res.board.lastMutatedId) {
+        remapInlineNotes(res.board, { id: itemId, rev })
+      }
       if (res.ok) {
         // 仅当抽屉未切换至新条目/新会话代次时才关闭并更新焦点，防止异步竞态误关新抽屉或抢占新条目焦点
         if (state.dispatchGen === myGen && state.dispatchId === itemId) {
@@ -1416,7 +1455,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       const items = ui.getTriageItems()
       if (items.length <= 1) return
       state.triageIndex = (state.triageIndex + delta + items.length) % items.length
-      state.dispatchId = null
+      if (state.dispatchFromTriage) state.dispatchId = null
       ui.renderBoard()
       return
     }
@@ -1454,9 +1493,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       state.editingId = null
       closeSettings()
       state.menuOpenId = null
-      state.dispatchId = null
       state.triageIndex = 0
-    } else {
+    } else if (state.dispatchFromTriage) {
       state.dispatchId = null
     }
     state.triageMode = !state.triageMode
@@ -1468,7 +1506,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   function exitTriage(): void {
     if (!state.triageMode) return
     state.triageMode = false
-    state.dispatchId = null
+    if (state.dispatchFromTriage) state.dispatchId = null
     ui.updateTopbar()
     ui.syncQuickCapture()
     ui.renderBoard()
@@ -1478,7 +1516,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     const items = ui.getTriageItems()
     if (items.length <= 1) return
     state.triageIndex = (state.triageIndex + 1) % items.length
-    state.dispatchId = null
+    if (state.dispatchFromTriage) state.dispatchId = null
     ui.renderBoard()
   }
 

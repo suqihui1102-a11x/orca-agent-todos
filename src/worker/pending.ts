@@ -8,7 +8,7 @@ export const MAX_PENDING_CHANGES = 25
 const MAX_PENDING_SEALS = 20
 
 // 只沿同一任务的版本链合并，合并结果排在最后一次编辑的位置。旧记录没有版本时仍按 ID 衔接。
-export function coalesceChanges(changes: PendingChange[], inFlight?: Set<string>): PendingChange[] {
+export function coalesceChanges(changes: PendingChange[], inFlight?: Set<string>, noteOwners?: Map<string, string>): PendingChange[] {
   const out: PendingChange[] = []
   const latest = new Map<string, PendingChange>()
   const lastNote = new Map<string, string>()
@@ -120,6 +120,8 @@ export function coalesceChanges(changes: PendingChange[], inFlight?: Set<string>
     const supersededCarrier = carriedNoteId !== undefined && (lastCarrierIdx.get(carriedNoteId) ?? -1) > i
     if (carriedNoteId && change.kind !== 'delete' && !supersededCarrier) {
       const owner = change.noteOwnerId !== undefined ? change.noteOwnerId : itemId
+      // 封链后的备注可能由后续记录携带，投递时按最后携带者的当前归属核验。
+      if (owner !== undefined) noteOwners?.set(carriedNoteId, owner)
       if (change.noteEpoch !== undefined && change.noteEpoch > cEpoch) {
         pendingPromotions.push({ epoch: change.noteEpoch, owner: owner ?? '', id: carriedNoteId })
       } else if (owner) {
@@ -248,6 +250,8 @@ export type LegacyPendingRecord = {
 export function createPendingStore(orca: OrcaWorkerApi) {
   // 按台账追踪正在 CLI 发送中的变更 ID，防止多面板/并发请求重复派发同一批编辑
   const inFlightByLedger = new Map<string, Set<string>>()
+  // 仅本 Worker 记住投递成功、存储确认失败的记录。队列压缩时不与新编辑合并。
+  const unacked = new Map<string, { ids: Set<string>; generation?: number }>()
   // 内存缓存：空闲 5s 轮询无需反复调用 storage.get()，由写入或 storage.onDidChange 精确失效
   const pendingCache = new Map<string, PendingChange[]>()
   // 封链失败时按顺序保留每批封链 ID 与映射，重读时幂等重放，避免写盘超时后重复换位。
@@ -347,7 +351,9 @@ export function createPendingStore(orca: OrcaWorkerApi) {
       const marker = changes.find((c) => c.overflow)
       const inFlight = inFlightByLedger.get(ledgerPath)
       const edits = changes.filter((c) => !c.overflowOnly)
-      const compact = changes.length >= MAX_PENDING_CHANGES ? coalesceChanges(edits, inFlight) : edits
+      const sent = unacked.get(ledgerPath)
+      const protectedIds = sent ? new Set([...sent.ids, ...(inFlight ?? [])]) : inFlight
+      const compact = changes.length >= MAX_PENDING_CHANGES ? coalesceChanges(edits, protectedIds) : edits
       // 正在发送的溢出通知保留原 ID，其他通知随下一条真实编辑一起发送。
       const sending = changes.find((c) => c.overflowOnly && c.overflow && inFlight?.has(c.id))
       const capacity = MAX_PENDING_CHANGES - (sending ? 1 : 0)
@@ -368,6 +374,11 @@ export function createPendingStore(orca: OrcaWorkerApi) {
         }
       }
       await orca.storage.set(key, payload)
+      if (sent) {
+        const retainedIds = new Set(payload.map((c) => c.id))
+        for (const id of sent.ids) if (!retainedIds.has(id)) sent.ids.delete(id)
+        if (!sent.ids.size) unacked.delete(ledgerPath)
+      }
       pendingSeals.delete(key)
       pendingCache.set(key, payload.map((c) => ({ ...c })))
       return { ok: true as const, items: payload }
@@ -443,6 +454,13 @@ export function createPendingStore(orca: OrcaWorkerApi) {
       return { items: base.items, storageError: `Pending queue write failed: ${saved.error}` }
     }
     return { items: saved.items, addedId: saved.items.at(-1)?.id === nextItem.id ? nextItem.id : undefined }
+  }
+
+  function rememberSent(ledgerPath: string, ids: string[], generation?: number): void {
+    const sent = unacked.get(ledgerPath) ?? { ids: new Set<string>() }
+    for (const id of ids) sent.ids.add(id)
+    if (generation !== undefined) sent.generation = generation
+    unacked.set(ledgerPath, sent)
   }
 
   async function ackSentIds(ledgerPath: string, sentIds: string[], sentOverflowGeneration?: number): Promise<{ storageError?: string }> {
@@ -564,6 +582,8 @@ export function createPendingStore(orca: OrcaWorkerApi) {
     sealItems,
     append,
     ackSentIds,
+    rememberSent,
+    getUnacked: (ledgerPath: string) => unacked.get(ledgerPath),
     readLegacy,
     dismissLegacy: () => writeLegacy([]),
     adoptLegacy,

@@ -6,7 +6,7 @@ import { getStrings } from '../src/i18n'
 import { buildSettingsDrawer } from '../src/web/settings'
 import { buildCard, buildTriageView, type CardHandlers } from '../src/web/card'
 import { buildEditorForm, type EditorHandlers } from '../src/web/editor'
-import { createInitialState } from '../src/web/state'
+import { createInitialState, draftCacheKey } from '../src/web/state'
 import { createTopbarController } from '../src/web/topbar'
 
 function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
@@ -1520,6 +1520,83 @@ test('focus mode offers I to move to doing, clearing the settings number keeps t
     assert.equal(state.settingsDraft.pollIntervalSec, 5)
     poll.blur()
     assert.equal(poll.value, '5')
+  } finally {
+    restore()
+  }
+})
+
+test('typing during inline save keeps the latest input on the saved revision, even when reverting', async () => {
+  for (const value of ['A', '', 'C', 'B']) {
+    const item = { ...makeBoard().items[0], note: 'A' }
+    const saved = { ...item, note: 'B', rev: 'saved' }
+    let resolve!: (board: TodoBoard) => void
+    const { actions, state, controls, restore } = panelFixture(() => new Promise<TodoBoard>((done) => { resolve = done }))
+    try {
+      state.expandedId = item.id
+      const path = state.board!.filePath
+      buildCard(item, path, state, [], actions.t(), {} as CardHandlers)
+      const input = controls.find((el) => el.className === 'inline-note-input')!
+      input.value = 'B'
+      input.dispatchEvent(new Event('input'))
+      const saving = actions.saveInlineNote(item, 'B', path)
+      input.value = value
+      input.dispatchEvent(new Event('input'))
+      resolve(makeBoard({ items: [saved], lastMutatedId: saved.id, lastMutatedRev: saved.rev, snapshotVersion: 2 }))
+      await saving
+      assert.deepEqual(Object.values(state.inlineNotes), value === 'B' ? [] : [{ item: saved, value }])
+    } finally {
+      restore()
+    }
+  }
+})
+
+test('escaped inline labels display once when an attachment uses the same URL', () => {
+  const { state, actions, controls, restore } = panelFixture(async () => undefined)
+  try {
+    const url = 'https://example.com/docs'
+    const item = { ...state.board!.items[0], detail: '[Docs \\[v2\\]](' + url + ')', attachmentLinks: [{ label: 'Docs', url }] }
+    state.expandedId = item.id
+    buildCard(item, state.board!.filePath, state, [], actions.t(), {} as CardHandlers)
+    const links = controls.filter((el) => el.tag === 'a' || el.className === 'link-chip')
+    assert.equal(links.length, 1)
+    assert.equal(links[0].children[0].textContent, 'Docs [v2]')
+  } finally {
+    restore()
+  }
+})
+
+test('pending ACK warning takes precedence over the success toast', async () => {
+  const board = makeBoard({ storageError: 'Queue cleanup failed' })
+  const message = 'Sent, but pending queue cleanup failed. Do not resend.'
+  const { actions, state, restore } = panelFixture(async () => ({ ok: true, warning: true, message, board }))
+  try {
+    await actions.syncPending(board.filePath, 'review', [{ id: 'first' }])
+    assert.equal(state.toast?.message, message)
+  } finally {
+    restore()
+  }
+})
+
+test('a prepended item cannot claim a sibling note, and the editor keeps the original revision after external edits', async () => {
+  const [a] = makeBoard().items
+  const sibling = { ...a, id: 'shifted' }
+  const added = { ...a, rev: 'created', note: 'New' }
+  const { actions, state, restore } = panelFixture(async () => makeBoard({
+    items: [added, sibling], snapshotVersion: 2, lastMutatedId: added.id, lastMutatedRev: added.rev
+  }))
+  try {
+    const key = (id: string) => draftCacheKey(state.board!.filePath, id)
+    state.inlineNotes[key(a.id)] = { item: a, value: 'Draft' }
+    actions.setQuickCaptureText(a.title)
+    await actions.quickCreate()
+    assert.equal(state.inlineNotes[key(added.id)], undefined)
+    assert.deepEqual(state.inlineNotes[key(sibling.id)], { item: sibling, value: 'Draft' })
+    const external = { ...sibling, rev: 'external', note: 'Changed' }
+    actions.handleBoardBroadcast(makeBoard({ items: [added, external], snapshotVersion: 3 }))
+    actions.startEdit(external)
+    assert.equal(state.editingRev, a.rev)
+    assert.equal(state.draft.note, 'Draft')
+    assert.ok(state.editConflict)
   } finally {
     restore()
   }

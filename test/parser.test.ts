@@ -435,3 +435,18 @@ test('literal note delimiters and trailing stars round-trip independently of rea
   const [inline] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Plan | Note: literal** (source | Note: literal) | Note: actual\n').items
   assert.equal(inline.note, 'actual')
 })
+
+test('timestamp-only note, legacy trailing backslash and escaped brackets round-trip together', () => {
+  const doc = '## Todo\n- [ ] `[12-22 10:00]` | Note: check budget\n' +
+    '- [ ] **Review** · assign `planner` → [C:\\](https://example.com/a) · [B](https://example.com/b)\n' +
+    '- [ ] **Read** → [Docs \\[v2\\]](https://example.com/c)\n'
+  const items = parseTodoMarkdown(doc).items
+  assert.equal(items[0].title, '(Untitled)')
+  assert.equal(items[0].note, 'check budget')
+  assert.equal(items[1].suggestedBot, 'planner')
+  assert.deepEqual(items[1].attachmentLinks?.map((l) => l.label), ['C:\\', 'B'])
+  assert.equal(items[2].attachmentLinks?.[0].label, 'Docs [v2]')
+  const round = parseTodoMarkdown(serializeTodoMarkdown(items, '', 'en')).items
+  assert.deepEqual(round.map((i) => i.attachmentLinks), items.map((i) => i.attachmentLinks))
+  assert.equal(round[0].note, 'check budget')
+})

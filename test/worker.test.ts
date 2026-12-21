@@ -16,11 +16,13 @@ import { tmpdir } from 'node:os'
 import { mock } from 'node:test'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { parseTodoMarkdown, serializeTodoMarkdown } from '../src/parser'
+import { parseTodoMarkdown, scanMarkdownLinks, serializeTodoMarkdown } from '../src/parser'
 import type { CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
+import { createPanelActions } from '../src/web/actions'
+import { createInitialState, draftCacheKey } from '../src/web/state'
 import { createBotService, findMatchingBotChat } from '../src/worker/bots'
 import { createChatMigration, createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
 import { hashText } from '../src/worker/disk'
@@ -5659,7 +5661,9 @@ test('multiple carriedNoteId records for the same source let only the latest car
     id: 'cB', at: '12-21 10:03', summary: '~ B', itemId: 'td_R', previousItemId: 'td_R', previousRev: 'rB1',
     afterRev: 'rB2', kind: 'update' as const, section: 'todo' as const, title: 'Task B', notePreview: ''
   }
-  const digest = service.buildBatchSyncMessage([eA, midCarrier, latestCarrier, clearB], 'file', '', false)
+  const digest = service.buildBatchSyncMessage([eA, midCarrier, latestCarrier, clearB], 'file', '', false, false, [
+    { id: latestCarrier.itemId, note: eA.notePreview }
+  ])
   assert.ok(digest.body.includes('keep A'))
   assert.ok(digest.body.includes('note: —'))
 })
@@ -5708,7 +5712,9 @@ test('deleting an externally prepended duplicate after upgrading from v0.7.1 pre
   const compact = coalesceChanges([legacyAdd, other, delPrepended])
   assert.equal(compact.length, 3)
   assert.equal(compact[0].notePreview, 'legacy orig note')
-  const digest = service.buildBatchSyncMessage([legacyAdd, other, delPrepended], 'file', '', false)
+  const digest = service.buildBatchSyncMessage([legacyAdd, other, delPrepended], 'file', '', false, false, [
+    { id: legacyAdd.itemId, note: legacyAdd.notePreview }
+  ])
   assert.ok(digest.body.includes('legacy orig note'))
 })
 
@@ -5901,5 +5907,197 @@ test('a confirmed full banner acknowledges only the batch that started sending',
     assert.deepEqual(result.board?.pendingChanges.map((c) => c.title), ['During send'])
   } finally {
     cleanup()
+  }
+})
+
+test('unrelated writes preserve hard breaks on the final custom line and its revision', async () => {
+  const { ctrl, file, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Urgent\n- [ ] **Change**\n## Todo\n## Done\n- [x] **Keep**\n  - team: A  \n\n')
+    const [a, b] = (await ctrl.handleLoad()).items
+    const saved = await ctrl.handleUpsert({ ...a, expectedRev: a.rev, detail: 'Changed' })
+    assert.equal(saved.conflict, undefined)
+    assert.match(readFileSync(file, 'utf8'), /team: A  \n$/)
+    assert.equal((await ctrl.handleLoad()).items[1].rev, b.rev)
+  } finally {
+    cleanup()
+  }
+})
+
+test('both handoff languages quote attachment labels without introducing links', async () => {
+  for (const language of ['zh-CN', 'en']) {
+    const { ctrl, file, cleanup, calls } = createHandoffFixture(language)
+    try {
+      const attachmentLinks = [
+        { label: 'Specs](https://example.com/extra) · [Design', url: 'https://example.com/specs' },
+        { label: 'Docs [v2]', url: 'https://example.com/docs' }
+      ]
+      const board = await ctrl.handleUpsert({ section: 'todo', title: 'Review', attachmentLinks })
+      const result = await ctrl.notifyAgent({
+        expectedFilePath: file, targetBot: 'reviewer', instruction: 'Review',
+        itemId: board.lastMutatedId, expectedItemRev: board.lastMutatedRev
+      })
+      assert.ok(result.ok)
+      const body = calls[0][calls[0].indexOf('--body') + 1]
+      assert.deepEqual(scanMarkdownLinks(body).map(({ label, url }) => ({ label, url })), attachmentLinks)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('partial ACK, failed queue write and external removal cannot resurrect a withdrawn note', async () => {
+  for (const mode of ['partial', 'failed', 'external']) {
+    const { ctrl, file, cleanup, calls, host } = createHandoffFixture('en')
+    try {
+      const added = await ctrl.handleUpsert({ section: 'todo', title: 'Review', note: 'withdrawn preview' })
+      const sync = (id: string) => ctrl.notifyAgent({
+        instruction: '', expectedFilePath: file, expectedChangeIds: [id], clearPendingChanges: true
+      })
+      const first = added.pendingChanges[0].id
+      if (mode === 'external') {
+        writeFileSync(file, readFileSync(file, 'utf8').replace(/^.*withdrawn preview.*$/m, ''))
+      } else {
+        const { set } = host.storage
+        host.storage.set = async (key, value) => {
+          if (mode === 'failed' && key.startsWith('pending:')) throw new Error('write failed')
+          await set(key, value)
+        }
+        const cleared = await ctrl.handleUpsert({
+          id: added.lastMutatedId, expectedRev: added.lastMutatedRev, section: 'todo', title: 'Review', note: ''
+        })
+        host.storage.set = set
+        if (mode === 'partial') {
+          const ack = await sync(cleared.pendingChanges[1].id)
+          assert.deepEqual(ack.board?.pendingChanges.map((c) => c.id), [first])
+          assert.match(calls[0].join(' '), /note: —/)
+        } else {
+          assert.match(cleared.storageError ?? '', /write failed/)
+        }
+      }
+      const latest = await ctrl.handleLoad()
+      assert.equal(latest.items[0].note, '')
+      assert.equal(latest.items[0].id, added.lastMutatedId)
+      assert.deepEqual(latest.pendingChanges.map((change) => change.id), [first])
+      const result = await ctrl.notifyAgent({
+        instruction: '', expectedFilePath: file, pendingSnapshot: [{ id: first }], clearPendingChanges: true
+      })
+      assert.ok(result.ok)
+      assert.deepEqual(result.board?.pendingChanges, [])
+      assert.ok(!calls.flat().join(' ').includes('withdrawn preview'))
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('failed ACK warns and retry only sends newly added edits in the same worker', async () => {
+  for (const mixed of [false, true]) {
+    const { ctrl, file, cleanup, calls, host } = createHandoffFixture(mixed ? 'zh-CN' : 'en')
+    try {
+      const first = await ctrl.handleUpsert({ section: 'todo', title: 'Already delivered' })
+      const sync = (board: TodoBoard) => ctrl.notifyAgent({
+        instruction: '', expectedFilePath: file, clearPendingChanges: true,
+        pendingSnapshot: board.pendingChanges.map(({ id }) => ({ id }))
+      })
+      const { set } = host.storage
+      host.storage.set = async (key, value) => {
+        if (key.startsWith('pending:')) throw new Error('write failed')
+        await set(key, value)
+      }
+      const result = await sync(first)
+      assert.ok(result.ok && result.warning)
+      assert.match(result.message, mixed ? /清理失败.*请勿重发/ : /cleanup failed.*Do not resend/)
+      assert.deepEqual(result.board?.pendingChanges, first.pendingChanges)
+      assert.ok((await sync(first)).warning)
+      assert.equal(calls.length, 1)
+      host.storage.set = set
+      const next = mixed ? await ctrl.handleUpsert({ section: 'todo', title: 'New edit' }) : first
+      const retry = await sync(next)
+      assert.ok(retry.ok)
+      assert.deepEqual(retry.board?.pendingChanges, [])
+      assert.equal(calls.length, mixed ? 2 : 1)
+      if (mixed) {
+        assert.match(calls[1].join(' '), /New edit/)
+        assert.ok(!calls[1].join(' ').includes('Already delivered'))
+      }
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('panel drafts follow real ledger swaps, full edits and dispatch moves without overwriting siblings', async () => {
+  for (const mode of ['both', 'sibling', 'editor', 'dispatch', 'toggle', 'delete']) {
+    const { ctrl, file, cleanup, calls } = createHandoffFixture('en')
+    const globals = globalThis as Record<string, unknown>
+    const previous = globals.orca
+    const routes = {
+      'todos.move': ctrl.handleMove, 'todos.upsert': ctrl.handleUpsert, 'todos.toggle': ctrl.handleToggle,
+      'todos.delete': ctrl.handleDelete, 'todos.notifyAgent': ctrl.notifyAgent,
+      'todos.listRelatedItems': async () => ({ items: [], partial: false, error: false })
+    }
+    globals.orca = { locale: 'en', plugin: { request: (key: keyof typeof routes, input: never) => routes[key](input) } }
+    try {
+      writeFileSync(file, '## Urgent\n- [ ] **Same**\n  - Note: A\n## Todo\n- [ ] **Same**\n  - Note: B\n## Done\n')
+      const state = createInitialState()
+      const noop = () => undefined
+      const actions = createPanelActions(state, {
+        renderBoard: noop, renderToast: noop, renderTopbar: noop, updateTopbar: noop, updateDispatchDrawer: noop,
+        syncQuickCapture: noop, invalidateTopbarLocale: noop, updateActiveAndDock: noop, focusDraftTitle: noop,
+        getVisibleItems: () => [], getTriageItems: () => [], hasMoreVisibleItems: () => false
+      })
+      actions.handleBoardBroadcast(await ctrl.handleLoad())
+      const [a, b] = state.board!.items
+      const key = (item: TodoItem) => draftCacheKey(file, item.id)
+      if (mode !== 'sibling') state.inlineNotes[key(a)] = { item: a, value: 'Draft A' }
+      state.inlineNotes[key(b)] = { item: b, value: 'Draft B' }
+      if (mode === 'editor') {
+        actions.startEdit(a)
+        assert.equal(state.draft.note, 'Draft A')
+        actions.cancelEditor()
+        assert.equal(state.inlineNotes[key(a)].value, 'Draft A')
+        actions.startEdit(a)
+        state.draft.note = 'C'
+        state.draft.title = 'Renamed'
+        await actions.submitEdit(a)
+        assert.equal((await ctrl.handleLoad()).items[0].note, 'C')
+      } else if (mode === 'dispatch') {
+        actions.startDispatch(a)
+        await Promise.resolve()
+        await Promise.resolve()
+        actions.setDispatchIntent('delegate')
+        await actions.sendDispatch(a.id)
+        assert.equal(calls.length, 1)
+        assert.ok(!calls[0].join(' ').includes('Draft A'))
+      } else if (mode === 'toggle') {
+        await actions.toggleItem(a, file)
+      } else if (mode === 'delete') {
+        actions.askDelete(a, file)
+        await actions.confirmDelete()
+      } else {
+        await actions.moveItem(a, 'done', file)
+      }
+      const current = (await ctrl.handleLoad()).items
+      const sibling = current.find((i) => i.note === 'B')!
+      if (mode !== 'dispatch') assert.equal(sibling.id, a.id)
+      assert.deepEqual(state.inlineNotes[key(sibling)], { item: sibling, value: 'Draft B' })
+      if (['sibling', 'editor', 'delete'].includes(mode)) {
+        assert.equal(Object.keys(state.inlineNotes).length, 1)
+      } else {
+        const moved = current.find((i) => i.note === 'A')!
+        assert.equal(moved.section, mode === 'dispatch' ? 'doing' : 'done')
+        const draft = state.inlineNotes[key(moved)]
+        assert.deepEqual(draft, { item: moved, value: 'Draft A' })
+        await actions.saveInlineNote(draft.item, draft.value, file)
+        assert.equal(state.editConflict, null)
+        assert.equal((await ctrl.handleLoad()).items.find((i) => i.note === 'Draft A')?.section, moved.section)
+        assert.equal(state.inlineNotes[key(sibling)].value, 'Draft B')
+      }
+    } finally {
+      if (previous === undefined) delete globals.orca
+      else globals.orca = previous
+      cleanup()
+    }
   }
 })
