@@ -93,14 +93,19 @@ export function buildSettingsDrawer(
   const pollInput = el('input', {
     class: 'input',
     type: 'number',
+    'aria-label': s.settingsPollLabel,
     min: '2',
     max: '120',
     value: String(state.settingsDraft.pollIntervalSec),
     style: 'width:84px;flex:none;'
   })
   pollInput.addEventListener('input', () => {
+    if (pollInput.value === '') return
     const n = Number(pollInput.value)
     if (Number.isFinite(n)) state.settingsDraft.pollIntervalSec = Math.max(2, Math.min(120, Math.round(n)))
+  })
+  pollInput.addEventListener('blur', () => {
+    pollInput.value = String(state.settingsDraft.pollIntervalSec)
   })
   pollRow.append(pollInput)
   box.append(pollRow)

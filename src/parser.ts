@@ -121,6 +121,10 @@ export function scanMarkdownLinks(text: string): { label: string; url: string; s
   let i = 0
   while (i < len) {
     const ch = text[i]
+    if (ch === '\\' && lastOpen >= 0 && /[\\[\]]/.test(text[i + 1])) {
+      i += 2
+      continue
+    }
     if (ch === '[') {
       lastOpen = i
       i++
@@ -143,7 +147,7 @@ export function scanMarkdownLinks(text: string): { label: string; url: string; s
         j++
       }
       if (!hasSpace && depth === 0) {
-        const label = text.slice(lastOpen + 1, i).trim()
+        const label = text.slice(lastOpen + 1, i).replace(/\\([\\[\]])/g, '$1').trim()
         const url = text.slice(urlStart, j - 1).trim()
         if (label && /^https?:\/\//i.test(url)) {
           out.push({ label, url, start: lastOpen, end: j })
@@ -241,7 +245,7 @@ function extractBalancedSource(text: string): { source: string; rest: string } {
   return { source: '', rest: text }
 }
 
-export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>, originHeading = ''): string {
+export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>, originHeading = '', extraSubLines: string[] = []): string {
   const payload = JSON.stringify([
     originHeading,
     item.section,
@@ -253,7 +257,8 @@ export function computeItemRev(item: Omit<TodoItem, 'id' | 'rev'>, originHeading
     item.suggestedBot,
     item.links,
     item.attachmentLinks ?? [],
-    item.note
+    item.note,
+    ...(extraSubLines.length ? [extraSubLines] : [])
   ])
   return createHash('sha1').update(payload).digest('hex').slice(0, 12)
 }
@@ -295,37 +300,36 @@ function parseItemHead(
   let work = lineContent.trim()
   const noteLines: string[] = []
 
-  const inlineNoteMatch = work.match(INLINE_NOTE_RE)
-  if (inlineNoteMatch && inlineNoteMatch.index !== undefined) {
-    noteLines.push(inlineNoteMatch[1].trim())
-    work = work.slice(0, inlineNoteMatch.index).trim()
-  }
-
-  const { body: beforeLinks, links: tailLinks } = extractLinksFromTail(work)
-  let rest = beforeLinks
-
   let timestamp = ''
-  // 负向先行 `(?!\()` 避免把 `[PR](https://...)` 行内链接误判为时间戳 `[PR]`
-  const tsMatch = rest.match(/^`?\[([^\]]+)\]`?(?!\()\s*/)
+  const tsMatch = work.match(/^`?\[([^\]]+)\]`?(?!\()\s*/)
   if (tsMatch) {
     timestamp = tsMatch[1].trim()
-    rest = rest.slice(tsMatch[0].length).trim()
+    work = work.slice(tsMatch[0].length).trim()
   }
 
-  const { cleaned: withoutBot, bot: suggestedBot } = extractSuggestedBot(rest)
-  rest = withoutBot
-
+  // 先取出加粗标题和平衡的来源，内部的 | Note: 属于原文。末尾三个星号中的第一个属于标题。
+  const boldMatch = work.match(/^\*\*((?:\\\*\\\*|(?!\\\*\\\*|\*\*).)+\*?|\*)\*\*(.*)$/)
   let title = ''
   let source = ''
   let detailFirst = ''
-
-  // 支持标题内单个 `*`（如 `Check *.ts`）与转义的 `\*\*`（如 `2 \*\* 3`）
-  const boldMatch = rest.match(/^\*\*((?:\\\*\\\*|(?!\*\*).)+)\*\*\s*(.*)$/)
   if (boldMatch) {
     title = boldMatch[1].replace(/\\\*\\\*/g, '**').trim()
     const extracted = extractBalancedSource(boldMatch[2].trim())
     source = extracted.source
-    detailFirst = extracted.rest.replace(/^[：:]\s*/, '').trim()
+    work = ' ' + extracted.rest
+  }
+
+  const inlineNoteMatch = work.match(INLINE_NOTE_RE)
+  if (inlineNoteMatch && inlineNoteMatch.index !== undefined) {
+    noteLines.push(inlineNoteMatch[1].trim())
+    work = work.slice(0, inlineNoteMatch.index)
+  }
+
+  const { body: beforeLinks, links: tailLinks } = extractLinksFromTail(work)
+  const { cleaned, bot: suggestedBot } = extractSuggestedBot(boldMatch ? ' ' + beforeLinks : beforeLinks)
+  const rest = cleaned.trim()
+  if (boldMatch) {
+    detailFirst = rest.replace(/^[：:]\s*/, '').trim()
   } else {
     const colonIdx = rest.search(/[：:]/)
     if (colonIdx > 0 && colonIdx <= 56 && !rest.slice(0, colonIdx).includes('http')) {
@@ -417,7 +421,7 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
       note
     }
     // rev 绑定来源分区标题（如 ## Todo: Team A vs Team B），杜绝同内容跨分区误删
-    const rev = computeItemRev(base, d.originHeading)
+    const rev = computeItemRev(base, d.originHeading, d.extraSubLines)
     const item: TodoItem = { id: d.id, rev, ...base }
     items.push(item)
     if (d.originBlockIndex >= 0) {
@@ -675,7 +679,7 @@ function serializeItem(item: TodoItem, style: DocStyle, extraSubLines?: string[]
   const extraLinks = candidateAttachments.filter((l) => /^https?:\/\//i.test(l.url.trim()) && !inlineUrls.has(l.url.trim()))
   if (extraLinks.length > 0) {
     const linkText = extraLinks
-      .map((l) => `[${sanitizeSingleLine(l.label || (style === 'zh' ? '链接' : 'Link')).replace(/[\[\]]/g, '')}](${l.url.trim()})`)
+      .map((l) => `[${sanitizeSingleLine(l.label || (style === 'zh' ? '链接' : 'Link')).replace(/[\\[\]]/g, '\\$&')}](${l.url.trim()})`)
       .join(' · ')
     parts.push(`→ ${linkText}`)
   }

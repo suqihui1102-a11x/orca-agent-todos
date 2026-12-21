@@ -3,7 +3,8 @@ import type { TodoBoard, TodoItem } from '../src/protocol'
 import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
 import { createBoardController, createQuickCaptureController, type BoardHandlers } from '../src/web/board'
 import { getStrings } from '../src/i18n'
-import { buildCard, type CardHandlers } from '../src/web/card'
+import { buildSettingsDrawer } from '../src/web/settings'
+import { buildCard, buildTriageView, type CardHandlers } from '../src/web/card'
 import { buildEditorForm, type EditorHandlers } from '../src/web/editor'
 import { createInitialState } from '../src/web/state'
 import { createTopbarController } from '../src/web/topbar'
@@ -686,6 +687,7 @@ class TestControl extends EventTarget {
   classList = { toggle: () => undefined }
   constructor(readonly tag: string) { super() }
   setAttribute(name: string, value: string) {
+    if (name === 'disabled') this.disabled = true
     if (name === 'value' || name === 'placeholder' || name === 'id') this[name] = value
   }
   append(...nodes: TestControl[]) { this.children.push(...nodes) }
@@ -1255,11 +1257,11 @@ test('pending banner counts only real edits and preserves sync and clear actions
     overflow: true, overflowGeneration: 3 }
   const edit = { id: 'edit', at: '', summary: 'Real edit' }
   const sync: unknown[] = []
-  const clear: string[] = []
+  const clear: unknown[] = []
   try {
     const board = createBoardController(document.createElement('div'), document.createElement('div'), state, {
-      onSyncPending: (path, bot, ids) => { sync.push([path, bot, ids]) },
-      onClearPending: (path) => { clear.push(path) }
+      onSyncPending: (path, bot, snapshot) => { sync.push([path, bot, snapshot]) },
+      onClearPending: (path, snapshot) => { clear.push([path, snapshot]) }
     } as BoardHandlers)
     for (const language of ['en', 'zh-CN'] as const) {
       const s = getStrings(language)
@@ -1272,8 +1274,13 @@ test('pending banner counts only real edits and preserves sync and clear actions
           pendingChanges.length === 1 ? [s.pendingOverflow] : [s.pendingTitle(1), s.pendingOverflow, s.pendingLatest(edit.summary)])
         buttons.children[0].dispatchEvent(new Event('click'))
         buttons.children[1].dispatchEvent(new Event('click'))
-        assert.deepEqual(sync.at(-1), [state.board.filePath, state.board.effectiveDefaultBot, pendingChanges.map((c) => c.id)])
-        assert.equal(clear.at(-1), state.board.filePath)
+        const snapshot = pendingChanges.map((c) => c === notice ? { id: c.id, overflowGeneration: 3 } : { id: c.id })
+        assert.deepEqual(sync.at(-1), [state.board.filePath, state.board.effectiveDefaultBot, snapshot])
+        assert.deepEqual(clear.at(-1), [state.board.filePath, snapshot])
+        state.board.truncatedMeta = true
+        board.render(s)
+        const actions = controls.filter((node) => node.className === 'sync-banner').at(-1)!.children[1]
+        assert.ok(actions.children[0].disabled && actions.children[1].disabled)
       }
     }
     assert.equal(clear.length, 4)
@@ -1378,6 +1385,141 @@ test('an agentAccess read warning without accessBlocked does not submit agentAcc
     state.settingsDraft.pollIntervalSec = 45
     await actions.saveSettings()
     assert.deepEqual(saves, [{ pollIntervalSec: 45 }])
+  } finally {
+    restore()
+  }
+})
+
+test('inline note restores across drawer, focus mode and redraw and keeps the original revision on conflict', async () => {
+  const original = makeBoard()
+  const item = original.items[0]
+  const changed = { ...item, note: 'External', rev: 'external' }
+  const requests: Record<string, unknown>[] = []
+  const { state, actions, controls, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.listRelatedItems') return { items: [], partial: false, error: false }
+    requests.push(input)
+    return makeBoard({ items: [changed], snapshotVersion: 3, conflict: 'Review changes' })
+  })
+  try {
+    const path = original.filePath
+    let save: Promise<void> | undefined
+    const handlers = {
+      onSaveInlineNote: (base, value, file) => { save = actions.saveInlineNote(base, value, file) },
+      onRefreshRelated: () => undefined
+    } as CardHandlers
+    const latestInput = () => controls.filter((el) => el.className === 'inline-note-input').at(-1)!
+    state.expandedId = item.id
+    buildCard(item, path, state, [], actions.t(), handlers)
+    latestInput().value = 'Keep draft'
+    latestInput().dispatchEvent(new Event('input'))
+    actions.startDispatch(item)
+    buildCard(item, path, state, [], actions.t(), handlers)
+    assert.equal(latestInput().value, 'Keep draft')
+    actions.closeDispatch()
+    actions.toggleTriage()
+    buildTriageView([item], path, state, [], actions.t(), { ...handlers, onSkipTriage: actions.skipTriage, onExitTriage: actions.exitTriage })
+    assert.equal(latestInput().value, 'Keep draft')
+    actions.exitTriage()
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 2, items: [changed] }))
+    state.expandedId = item.id
+    buildCard(changed, path, state, [], actions.t(), handlers)
+    assert.equal(latestInput().value, 'Keep draft')
+    latestInput().key('Enter')
+    await save
+    assert.equal(requests[0].expectedRev, item.rev)
+    assert.equal(state.editConflict, 'Review changes')
+    assert.equal(state.draft.note, 'Keep draft')
+    assert.equal(state.editingRev, item.rev)
+  } finally {
+    restore()
+  }
+})
+
+test('local move advances the draft revision, successful save, Escape and ledger switch release it', async () => {
+  const original = makeBoard()
+  const item = original.items[0]
+  const moved = { ...item, section: 'doing' as const, rev: 'moved' }
+  const path = original.filePath
+  const { state, actions, controls, restore } = panelFixture(async (method) => {
+    const next = method === 'todos.move' ? moved : { ...moved, note: 'Edited', rev: 'saved' }
+    return makeBoard({ items: [next], lastMutatedId: next.id, lastMutatedRev: next.rev, snapshotVersion: 2 })
+  })
+  try {
+    const typeDraft = (base: TodoItem) => {
+      state.expandedId = base.id
+      buildCard(base, path, state, [], actions.t(), {} as CardHandlers)
+      const input = controls.filter((el) => el.className === 'inline-note-input').at(-1)!
+      input.value = 'Edited'
+      input.dispatchEvent(new Event('input'))
+      assert.equal(Object.values(state.inlineNotes).length, 1)
+      return input
+    }
+    typeDraft(item)
+    await actions.moveItem(item, 'doing', path)
+    const draft = Object.values(state.inlineNotes)[0]
+    assert.equal(draft.item.rev, moved.rev)
+    await actions.saveInlineNote(draft.item, draft.value, path)
+    assert.deepEqual(state.inlineNotes, {})
+    typeDraft(moved).key('Escape')
+    assert.deepEqual(state.inlineNotes, {})
+    typeDraft(moved)
+    actions.handleBoardBroadcast(makeBoard({ filePath: '/tmp/other.md', snapshotVersion: 3 }))
+    assert.deepEqual(state.inlineNotes, {})
+  } finally {
+    restore()
+  }
+})
+
+test('focus selects the actual card, moving closes menus, filters do not change persisted collapse', () => {
+  const [a] = makeBoard().items
+  const b = { ...a, id: 'next' }
+  const { state, actions, restore } = panelFixture(async () => undefined, { getVisibleItems: () => [a, b] })
+  try {
+    assert.equal(actions.getFocusedItem(), undefined)
+    state.activeId = 'missing'
+    assert.equal(actions.getFocusedItem(), undefined)
+    actions.toggleMenu(a.id)
+    const card = buildCard(b, state.board!.filePath, state, [], actions.t(), { onSelectActive: actions.selectActive } as CardHandlers)
+    card.dispatchEvent(new Event('focusin'))
+    assert.equal(actions.getFocusedItem()?.id, b.id)
+    assert.equal(state.menuOpenId, null)
+    actions.toggleMenu(b.id)
+    actions.moveCursor(-1)
+    assert.equal(state.menuOpenId, null)
+    assert.equal(actions.getFocusedItem()?.id, a.id)
+    actions.setBotFilter('dev-bot')
+    actions.toggleSectionCollapse('doing')
+    assert.deepEqual(state.searchCollapsedOverrides, { doing: true })
+    actions.setBotFilter('all')
+    actions.setSemanticChip('promised')
+    actions.toggleSectionCollapse('todo')
+    assert.deepEqual(state.searchCollapsedOverrides, { todo: true })
+    actions.setSemanticChip('all')
+    assert.deepEqual(state.searchCollapsedOverrides, {})
+    assert.deepEqual(state.collapsedSections, { doing: true, todo: true })
+  } finally {
+    restore()
+  }
+})
+
+test('focus mode offers I to move to doing, clearing the settings number keeps the previous interval', () => {
+  const { state, actions, controls, restore } = panelFixture(async () => undefined)
+  try {
+    const { filePath, items } = state.board!
+    const moves: unknown[] = []
+    const handlers = { onMove: (item, section, file) => { moves.push([item.id, section, file]) } } as CardHandlers
+    buildTriageView(items, filePath, state, [], actions.t(), { ...handlers, onExitTriage: actions.exitTriage, onSkipTriage: actions.skipTriage })
+    const doing = controls.find((el) => el.className.includes('triage-btn') && el.children[0].children[0].textContent === 'I')!
+    doing.dispatchEvent(new Event('click'))
+    assert.deepEqual(moves, [[items[0].id, 'doing', filePath]])
+    actions.toggleSettings()
+    buildSettingsDrawer(state, [], actions.t(), { onSave: () => undefined, onClose: actions.toggleSettings })
+    const poll = controls.find((el) => el.tag === 'input' && el.value === '5')!
+    poll.value = ''
+    poll.dispatchEvent(new Event('input'))
+    assert.equal(state.settingsDraft.pollIntervalSec, 5)
+    poll.blur()
+    assert.equal(poll.value, '5')
   } finally {
     restore()
   }

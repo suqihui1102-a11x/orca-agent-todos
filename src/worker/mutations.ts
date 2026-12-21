@@ -3,6 +3,7 @@ import type {
   TodoDeleteInput,
   TodoItem,
   TodoLink,
+  TodoLinkInput,
   TodoMoveInput,
   TodoSection,
   TodoToggleInput,
@@ -15,24 +16,28 @@ export interface MutationOutcome {
   trackInputId?: string
   conflict?: string
   error?: string
+  invalidLinkIndex?: number
 }
 
-function validateAndNormalizeLinks(rawLinks: TodoLink[] | undefined): { ok: true; links: TodoLink[] } | { ok: false; error: string } {
+function validateAndNormalizeLinks(rawLinks: TodoLinkInput[] | undefined): { ok: true; links: TodoLink[] } | { ok: false; error: string; index: number } {
   const out: TodoLink[] = []
   const seen = new Set<string>()
-  for (const l of rawLinks ?? []) {
+  for (const [index, l] of (rawLinks ?? []).entries()) {
     if (!l || typeof l.url !== 'string') continue
     const url = l.url.trim()
     if (!url) continue
-    if (!/^https?:\/\/\S+$/i.test(url)) {
-      return {
-        ok: false,
-        error: `Invalid link URL "${url.slice(0, 60)}" — URLs must start with http:// or https:// without spaces.`
-      }
+    let depth = 0
+    for (const ch of url) {
+      if (ch === '(') depth++
+      if (ch === ')') depth--
+      if (depth < 0) break
+    }
+    if (!/^https?:\/\/\S+$/i.test(url) || depth !== 0) {
+      return { ok: false, index, error: 'Invalid link URL. Expected HTTP(S) without spaces and with balanced parentheses.' }
     }
     if (!seen.has(url)) {
       seen.add(url)
-      out.push({ label: (l.label || '').trim() || 'Link', url })
+      out.push({ label: (l.label || '').replace(/[\r\n]+/g, ' ').trim() || 'Link', url })
     }
   }
   return { ok: true, links: out }
@@ -130,7 +135,7 @@ export function applyUpsertMutation(doc: Pick<ParsedTodoDoc, 'items'>, input: To
   const rawLinkInput = input.attachmentLinks !== undefined ? input.attachmentLinks : input.links
   const linkCheck = validateAndNormalizeLinks(rawLinkInput)
   if (!linkCheck.ok) {
-    return { error: linkCheck.error }
+    return { error: linkCheck.error, invalidLinkIndex: linkCheck.index }
   }
 
   if (input.id) {

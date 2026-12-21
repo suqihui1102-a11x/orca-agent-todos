@@ -1,7 +1,7 @@
 import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { ParsedTodoDoc } from '../parser'
-import type { AgentAccess, TodoItem, TodoLink, TodoSection } from '../protocol'
+import type { AgentAccess, TodoItem, TodoLinkInput, TodoSection } from '../protocol'
 import { canonicalAnchor, createDedupeIndex, itemAnchors } from './dedupe'
 import { hashText } from './disk'
 import { applyMoveMutation, applyUpsertMutation } from './mutations'
@@ -17,9 +17,10 @@ const nonempty: Schema = { type: 'string', minLength: 1 }
 const section: Schema = { type: 'string', enum: ['urgent', 'doing', 'todo', 'done'] }
 const object = (properties: Record<string, Schema>, required: string[] = []): Schema =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const links: Schema = { type: 'array', items: object({ label: string, url: nonempty }, ['label', 'url']) }
+const links: Schema = { type: 'array', items: object({ label: string, url: nonempty }, ['url']) }
 const fields = { title: nonempty, source: string, detail: string, suggestedBot: string }
 const filters: Record<string, Schema> = {
+  cursor: nonempty,
   sections: { type: 'array', items: section },
   limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 }
 }
@@ -31,7 +32,7 @@ export const agentTools = [
   {
     name: 'agent_todos_list',
     description: prefix + 'List tasks and get ledgerId, id and rev before writing. 分页查看待办，获取台账和版本标识。',
-    inputSchema: object({ ...filters, cursor: nonempty })
+    inputSchema: object(filters)
   },
   {
     name: 'agent_todos_search',
@@ -64,20 +65,44 @@ export const agentTools = [
 ]
 
 // MCP 客户端可绕过 schema 直接发请求，按同一份声明在入口拒绝额外字段及非法类型。
-function valid(schema: Schema, value: unknown): boolean {
+function validationError(schema: Schema, value: unknown, path = ''): string | undefined {
+  const field = path || 'arguments'
   switch (schema.type) {
     case 'string':
-      return typeof value === 'string' && !/[\uD800-\uDFFF]/u.test(value) &&
-        (!schema.minLength || !!value.trim()) && (!schema.enum || schema.enum.includes(value))
+      if (typeof value !== 'string' || /[\uD800-\uDFFF]/u.test(value)) return field + ': expected a valid string'
+      if (schema.minLength && !value.trim()) return field + ': expected a nonempty string'
+      if (schema.enum && !schema.enum.includes(value)) return field + ': expected ' + schema.enum.join(' or ')
+      break
     case 'integer':
-      return typeof value === 'number' && Number.isInteger(value) && value >= schema.minimum && value <= schema.maximum
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < schema.minimum || value > schema.maximum) {
+        return field + ': expected an integer from ' + schema.minimum + ' to ' + schema.maximum
+      }
+      break
     case 'array':
-      return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? Infinity) &&
-        value.every((v) => valid(schema.items, v))
-    case 'object':
-      return !!value && typeof value === 'object' && !Array.isArray(value) &&
-        schema.required.every((k) => Object.hasOwn(value, k)) &&
-        Object.entries(value).every(([k, v]) => Object.hasOwn(schema.properties, k) && valid(schema.properties[k], v))
+      if (!Array.isArray(value)) return field + ': expected an array'
+      if (value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) {
+        return field + ': expected ' + schema.minItems + ' to ' + schema.maxItems + ' entries'
+      }
+      for (const [index, child] of value.entries()) {
+        const error = validationError(schema.items, child, path + '[' + index + ']')
+        if (error) return error
+      }
+      break
+    case 'object': {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return field + ': expected an object'
+      const prefix = path ? path + '.' : ''
+      for (const key of schema.required) {
+        if (!Object.hasOwn(value, key)) return prefix + key + ': required'
+      }
+      for (const [key, child] of Object.entries(value)) {
+        if (!Object.hasOwn(schema.properties, key)) {
+          const unknown = /^[a-zA-Z_]\w{0,39}$/.test(key) ? prefix + key : field
+          return unknown + ': unexpected field, use only declared properties'
+        }
+        const error = validationError(schema.properties[key], child, prefix + key)
+        if (error) return error
+      }
+    }
   }
 }
 
@@ -85,8 +110,8 @@ type Editable = { title?: string; source?: string; detail?: string; suggestedBot
 type Args = {
   sections?: TodoSection[]; limit?: number; cursor?: string; query?: string; urls?: string[]
   ledgerId: string; requestId: string; id: string; expectedRev: string; section: TodoSection
-  items: (Editable & { title: string; section?: TodoSection; links?: TodoLink[] })[]
-  patch: Editable & { appendLinks?: TodoLink[] }
+  items: (Editable & { title: string; section?: TodoSection; links?: TodoLinkInput[] })[]
+  patch: Editable & { appendLinks?: TodoLinkInput[] }
 }
 export type ToolResult = { ok: boolean } & Record<string, JsonValue>
 type Receipt = { key: string; hash: string; result: ToolResult }
@@ -113,12 +138,12 @@ function listItems(name: string, args: Args, { ledgerId, doc }: Ledger): ToolRes
   })
   const start = Number(args.cursor ?? 0)
   if (!Number.isSafeInteger(start) || start < 0 || (args.cursor && String(start) !== args.cursor)) {
-    return { ok: false, code: 'INVALID_ARGUMENTS' }
+    return { ok: false, code: 'INVALID_ARGUMENTS', message: 'cursor: expected a nonnegative decimal offset' }
   }
   const end = start + (args.limit ?? 20)
   return {
     ok: true, ledgerId, total: matches.length, items: matches.slice(start, end).map(summary),
-    ...(!search && end < matches.length ? { nextCursor: String(end) } : {})
+    ...(end < matches.length ? { nextCursor: String(end) } : {})
   }
 }
 
@@ -126,9 +151,12 @@ async function addItems(args: Args, { doc, commit }: Ledger, receiptBudget: numb
   const index = createDedupeIndex(doc.items)
   const added: TodoItem[] = []
   const matches: TodoItem[][] = []
-  for (const input of args.items) {
+  for (const [i, input] of args.items.entries()) {
     const outcome = applyUpsertMutation({ items: [] }, { ...input, section: input.section ?? 'todo' })
-    if (!outcome.items) return { ok: false, code: 'INVALID_ARGUMENTS', message: outcome.error ?? 'Invalid input' }
+    if (!outcome.items) return {
+      ok: false, code: 'INVALID_ARGUMENTS',
+      message: `items[${i}].links[${outcome.invalidLinkIndex}].url: ${outcome.error}`
+    }
     const candidate = outcome.items[0]
     candidate.id = 'td_new_' + added.length
     const found = index.match(candidate)
@@ -159,10 +187,12 @@ async function addItems(args: Args, { doc, commit }: Ledger, receiptBudget: numb
 }
 
 async function editItem(name: string, args: Args, { doc, commit }: Ledger): Promise<ToolResult> {
-  const existing = doc.items.find((item) => item.id === args.id)
-  if (!existing) return { ok: false, code: 'NOT_FOUND' }
+  const index = doc.items.findIndex((item) => item.id === args.id)
+  const existing = doc.items[index]
+  if (!existing) return { ok: false, code: 'NOT_FOUND', message: 'List or search again to find the current task id.' }
   if (args.expectedRev !== existing.rev) return { ok: false, code: 'REV_CONFLICT', latest: summary(existing) }
   const { id, rev } = existing
+  if (name === 'agent_todos_update' && !Object.keys(args.patch).length) return { ok: true, id, rev }
   if (name === 'agent_todos_set_status' && args.section === existing.section && existing.checked === (args.section === 'done')) {
     return { ok: true, id, rev }
   }
@@ -175,7 +205,16 @@ async function editItem(name: string, args: Args, { doc, commit }: Ledger): Prom
         source: args.patch.source, detail: args.patch.detail,
         attachmentLinks: args.patch.appendLinks && [...(existing.attachmentLinks ?? []), ...args.patch.appendLinks]
       })
-  if (!outcome.items) return { ok: false, code: 'INVALID_ARGUMENTS', message: outcome.error ?? 'Invalid input' }
+  if (!outcome.items) return {
+    ok: false, code: 'INVALID_ARGUMENTS',
+    message: `patch.appendLinks[${outcome.invalidLinkIndex! - (existing.attachmentLinks?.length ?? 0)}].url: ${outcome.error}`
+  }
+  const next = outcome.items[index]
+  if (name === 'agent_todos_update' && existing.title === next.title && existing.source === next.source &&
+      existing.detail === next.detail && existing.suggestedBot === next.suggestedBot &&
+      JSON.stringify(existing.attachmentLinks) === JSON.stringify(next.attachmentLinks)) {
+    return { ok: true, id, rev }
+  }
   const result = await commit(outcome.items)
   const saved = result.saved?.get(id)
   return saved
@@ -194,10 +233,11 @@ export function createAgentTools(orca: OrcaWorkerApi) {
     name: string, input: unknown, access: AgentAccess, read: () => Ledger, receiptBudget = Infinity
   ): Promise<ToolResult> {
     const writes = !isReadOnlyTool(name)
-    if (access === 'off' || (writes && access !== 'read-write')) return { ok: false, code: 'ACCESS_DENIED' }
+    if (access === 'off' || (writes && access !== 'read-write')) return { ok: false, code: 'ACCESS_DENIED', message: 'Ask the owner to check agentAccess in settings.' }
     const tool = agentTools.find((t) => t.name === name)
     if (!tool) return { ok: false, code: 'UNKNOWN_TOOL' }
-    if (!valid(tool.inputSchema, input)) return { ok: false, code: 'INVALID_ARGUMENTS' }
+    const message = validationError(tool.inputSchema, input)
+    if (message) return { ok: false, code: 'INVALID_ARGUMENTS', message }
     const args = input as Args
     if (writes && !receipts) {
       const stored = await orca.storage.get(storageKey)
@@ -205,10 +245,10 @@ export function createAgentTools(orca: OrcaWorkerApi) {
     }
     const ledger = read()
     if (name === 'agent_todos_list' || name === 'agent_todos_search') return listItems(name, args, ledger)
-    if (args.ledgerId !== ledger.ledgerId) return { ok: false, code: 'LEDGER_CHANGED' }
+    if (args.ledgerId !== ledger.ledgerId) return { ok: false, code: 'LEDGER_CHANGED', message: 'List or search again and confirm the current ledgerId before retrying.' }
     if (name === 'agent_todos_get') {
       const item = ledger.doc.items.find((candidate) => candidate.id === args.id)
-      return item ? { ok: true, item } : { ok: false, code: 'NOT_FOUND' }
+      return item ? { ok: true, item } : { ok: false, code: 'NOT_FOUND', message: 'List or search again to find the current task id.' }
     }
 
     const key = hashText(JSON.stringify([args.ledgerId, args.requestId]))
@@ -216,7 +256,7 @@ export function createAgentTools(orca: OrcaWorkerApi) {
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value))
     const prior = receipts!.find((r) => r.key === key)
-    if (prior) return prior.hash === hash ? { ...prior.result } : { ok: false, code: 'REQUEST_ID_CONFLICT' }
+    if (prior) return prior.hash === hash ? { ...prior.result } : { ok: false, code: 'REQUEST_ID_CONFLICT', message: 'Retry with identical arguments or use a new requestId for a different write.' }
     if (ledger.doc.hasUnclosedFence) return { ok: false, code: 'WRITE_CONFLICT', message: 'Unclosed Markdown fence.' }
     const result = name === 'agent_todos_add' ? await addItems(args, ledger, receiptBudget) : await editItem(name, args, ledger)
     if (!result.ok) return result

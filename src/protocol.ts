@@ -144,6 +144,8 @@ export type TodoToggleInput = {
   expectedFilePath?: string
 }
 
+export type TodoLinkInput = { label?: string; url: string }
+
 export type TodoUpsertInput = {
   id?: string
   expectedRev?: string
@@ -154,8 +156,8 @@ export type TodoUpsertInput = {
   source?: string
   detail?: string
   suggestedBot?: string
-  links?: TodoLink[]
-  attachmentLinks?: TodoLink[]
+  links?: TodoLinkInput[]
+  attachmentLinks?: TodoLinkInput[]
   note?: string
 }
 
@@ -172,6 +174,8 @@ export type TodoDeleteInput = {
   expectedFilePath?: string
 }
 
+export type PendingSnapshot = Pick<PendingChange, 'id' | 'overflowGeneration'>[]
+
 export type NotifyAgentInput = {
   targetBot?: string
   itemId?: string
@@ -182,8 +186,6 @@ export type NotifyAgentInput = {
   clearPendingChanges?: boolean
   /** 新建即时通知成功后仅确认对应单条变更 ID，不误清并发的其他编辑 */
   ackChangeId?: string
-  /** 批量同步时绑定用户当前看到的待同步变更 ID 集合，避免静默多发 */
-  expectedChangeIds?: string[]
   /** 委派发送成功后自动移入「进行中」分区 */
   moveToDoing?: boolean
   chatMode?: DispatchChatMode
@@ -191,7 +193,11 @@ export type NotifyAgentInput = {
   chatId?: string
   itemNumber?: number
   boardTruncated?: boolean
-}
+} & (
+  // 横幅确认整个队列，显式选择 ID 的调用只同步指定子集。
+  | { pendingSnapshot: PendingSnapshot; expectedChangeIds?: never; expectedFilePath: string }
+  | { pendingSnapshot?: never; expectedChangeIds?: string[] }
+)
 
 export type NotifyAgentResult = {
   ok: boolean
@@ -242,7 +248,7 @@ declare module 'orca' {
     'todos.openChat': { input: OpenChatInput; output: OpenChatResult }
     'todos.notifyAgent': { input: NotifyAgentInput; output: NotifyAgentResult }
     'todos.clearPending': {
-      input: { expectedFilePath?: string; adoptLegacy?: boolean; dismissLegacy?: boolean } | undefined
+      input: { expectedFilePath?: string; pendingSnapshot?: PendingSnapshot; adoptLegacy?: boolean; dismissLegacy?: boolean } | undefined
       output: TodoBoard
     }
     'todos.saveSettings': { input: SaveSettingsInput; output: TodoBoard }

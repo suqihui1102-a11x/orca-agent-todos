@@ -5,7 +5,7 @@ export const STYLES = `
   --surface-raised: color-mix(in srgb, var(--orca-muted, #24272f) 88%, var(--surface));
   --fg: var(--orca-card-foreground, var(--orca-foreground, #eef0f4));
   --muted-fg: var(--orca-muted-foreground, #929aa8);
-  --subtle-fg: color-mix(in srgb, var(--muted-fg) 80%, transparent);
+  --subtle-fg: color-mix(in srgb, var(--muted-fg) 94%, transparent);
   --muted: var(--orca-muted, #1f2228);
   --border: var(--orca-border, rgba(255, 255, 255, 0.08));
   --border-strong: color-mix(in srgb, var(--fg) 18%, transparent);
@@ -60,26 +60,26 @@ export const STYLES = `
   --surface-raised: var(--orca-popover, color-mix(in srgb, #ffffff 82%, var(--surface)));
   --fg: var(--orca-card-foreground, var(--orca-foreground, #14171f));
   --muted-fg: var(--orca-muted-foreground, #616977);
-  --subtle-fg: color-mix(in srgb, var(--muted-fg) 84%, transparent);
+  --subtle-fg: var(--muted-fg);
   --muted: var(--orca-muted, #f2f4f7);
   --border: var(--orca-border, rgba(15, 23, 42, 0.09));
   --border-strong: rgba(15, 23, 42, 0.18);
   --hover: color-mix(in srgb, var(--orca-accent, #e7ebf2) 56%, transparent);
   --input-bg: color-mix(in srgb, var(--orca-input, #f8f9fb) 72%, var(--surface));
 
-  --urgent: #dc2626;
+  --urgent: #b91c1c;
   --urgent-bg: rgba(220, 38, 38, 0.08);
   --urgent-border: rgba(220, 38, 38, 0.24);
 
-  --doing: #0284c7;
+  --doing: #075f92;
   --doing-bg: rgba(2, 132, 199, 0.09);
   --doing-border: rgba(2, 132, 199, 0.25);
 
-  --todo: #d97706;
+  --todo: #984605;
   --todo-bg: rgba(217, 119, 6, 0.09);
   --todo-border: rgba(217, 119, 6, 0.24);
 
-  --done: #16a34a;
+  --done: #126b36;
   --done-bg: rgba(22, 163, 74, 0.09);
   --done-border: rgba(22, 163, 74, 0.24);
 
@@ -93,7 +93,7 @@ export const STYLES = `
   --check-fg: #ffffff;
   --toast-action: #60a5fa;
 
-  --bot-0: #0284c7;
+  --bot-0: #075f92;
   --bot-1: #7c3aed;
   --bot-2: #059669;
   --bot-3: #db2777;
@@ -1025,14 +1025,6 @@ button {
   align-items: center;
   gap: 3px;
   flex: none;
-  opacity: 0.72;
-  transition: opacity 0.12s ease;
-}
-.card-row:hover .row-hover-actions,
-.card-row:focus-within .row-hover-actions,
-.card-row.is-active .row-hover-actions,
-.card-row.is-menu-open .row-hover-actions {
-  opacity: 1;
 }
 
 /* ── Inline Instant Note (Things 3 Expanded) ── */
@@ -1200,6 +1192,7 @@ button {
   flex-direction: column;
   gap: 2px;
 }
+.row-menu.opens-up { top: auto; bottom: 34px; }
 .menu-item {
   display: flex;
   align-items: center;
@@ -1401,12 +1394,15 @@ button {
 .triage-detail { font-size: 12.5px; }
 .triage-actions {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
   margin-top: 6px;
 }
+.triage-btn:last-child { grid-column: 1 / -1; }
 .triage-btn {
-  height: 32px;
+  min-height: 32px;
+  height: auto;
+  white-space: normal;
   justify-content: flex-start;
   padding: 0 10px;
 }
@@ -1634,6 +1630,14 @@ button.dispatch-pill:focus-visible {
 }
 
 @media (max-width: 400px) {
+  .sync-banner { flex-wrap: wrap; gap: 5px; }
+  .sync-banner-text { flex: 1 1 100%; overflow-wrap: anywhere; }
+  .sync-banner-actions { max-width: 100%; margin-left: auto; flex-wrap: wrap; }
+  .sync-banner-actions .btn { max-width: 100%; white-space: normal; height: auto; min-height: 24px; overflow-wrap: anywhere; }
+  .related-row { flex-wrap: wrap; }
+  .related-row > span { flex: 1 1 100%; }
+  .dispatch-select { min-width: 0; flex: 1; }
+  .triage-btn { padding: 4px 6px; gap: 4px; }
   .brand { gap: 6px; }
   .brand-title { font-size: 13px; }
   .topbar-actions { gap: 3px; }

@@ -57,6 +57,7 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       const countEl = triageBtn.querySelector<HTMLElement>('.triage-btn-count')
       const triageLabel = state.triageMode ? s.triageExit : s.triageEnter(triageCount)
       triageBtn.classList.toggle('active', state.triageMode)
+      triageBtn.setAttribute('aria-pressed', String(state.triageMode))
       triageBtn.disabled = !state.triageMode && triageCount === 0
       triageBtn.title = `${triageLabel} (F)`
       triageBtn.setAttribute('aria-label', `${triageLabel} (F)`)
@@ -85,6 +86,7 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       const badge = mount.querySelector<HTMLElement>(`span[data-count="${id}"]`)
       if (btn) {
         btn.classList.toggle('active', state.tab === id)
+        btn.setAttribute('aria-selected', String(state.tab === id))
         btn.classList.toggle('urgent-tab', id === 'urgent' && filtered.counts.urgent > 0)
         btn.classList.toggle('doing-tab', id === 'doing' && filtered.counts.doing > 0)
       }
@@ -145,8 +147,10 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
                   : filtered.counts.open
           chipAll.textContent = s.chipAll(baseCount)
           chipAll.classList.toggle('active', state.semanticChip === 'all')
+          chipAll.setAttribute('aria-pressed', String(state.semanticChip === 'all'))
           chipPromised.textContent = s.chipPromised(tabPromisedCount)
           chipPromised.classList.toggle('active', state.semanticChip === 'promised')
+          chipPromised.setAttribute('aria-pressed', String(state.semanticChip === 'promised'))
         }
       }
       if (truncHint) {

@@ -3,7 +3,7 @@ import { canContinueItem, type DispatchChatMode, type DispatchIntent, type TodoI
 import { botColorClass, el, extractInlineUrls, ICONS, renderRichText, svgIcon } from './dom'
 import { buildEditorForm, type EditorHandlers } from './editor'
 import { resolveItemChatTarget, splitTimestampAndStatus } from './selectors'
-import type { AppState } from './state'
+import { draftCacheKey, type AppState } from './state'
 
 export interface CardHandlers {
   editor: EditorHandlers
@@ -70,9 +70,11 @@ function buildInlineNoteRow(
     class: 'inline-note-input',
     rows: String(calcRows(item.note)),
     placeholder: s.inlineNotePlaceholder,
+    'aria-label': s.inlineNotePlaceholder,
     disabled: state.busy
   })
-  input.value = item.note
+  const key = draftCacheKey(boundFilePath, item.id)
+  input.value = state.inlineNotes[key]?.value ?? item.note
 
   const saveBtn = el(
     'button',
@@ -84,15 +86,20 @@ function buildInlineNoteRow(
     input.rows = calcRows(input.value)
     saveBtn.hidden = input.value.trim() === item.note.trim()
   }
+  syncDirty()
 
   const commit = () => {
     if (state.busy) return
     const nextVal = input.value.trim()
     if (nextVal === item.note.trim()) return
-    handlers.onSaveInlineNote(item, nextVal, boundFilePath)
+    handlers.onSaveInlineNote(state.inlineNotes[key]?.item ?? item, nextVal, boundFilePath)
   }
 
-  input.addEventListener('input', syncDirty)
+  input.addEventListener('input', () => {
+    syncDirty()
+    if (saveBtn.hidden) delete state.inlineNotes[key]
+    else state.inlineNotes[key] = { item: state.inlineNotes[key]?.item ?? item, value: input.value }
+  })
   wrap.addEventListener('focusout', (e) => {
     if (e.relatedTarget instanceof Node && wrap.contains(e.relatedTarget)) return
     handlers.onInlineNoteBlur()
@@ -104,6 +111,7 @@ function buildInlineNoteRow(
       commit()
     } else if (e.key === 'Escape') {
       e.preventDefault()
+      delete state.inlineNotes[key]
       input.value = item.note
       syncDirty()
       input.blur()
@@ -172,7 +180,7 @@ export function buildDispatchDrawer(
   const modeRow = el('div', { class: 'preset-row' })
   const modeChip = (mode: DispatchChatMode, label: string, number?: number) => {
     const selected = state.dispatchChatMode === mode && state.dispatchItemNumber === number
-    const button = el('button', { class: `preset-chip${selected ? ' active' : ''}`, type: 'button' }, label)
+    const button = el('button', { class: `preset-chip${selected ? ' active' : ''}`, type: 'button', 'aria-pressed': String(selected) }, label)
     button.addEventListener('click', () => handlers.onDispatchChatModeChange(mode, number))
     return button
   }
@@ -219,7 +227,7 @@ export function buildDispatchDrawer(
   for (const [intent, label] of intents) {
     const pb = el(
       'button',
-      { class: `preset-chip${state.dispatchIntent === intent ? ' active' : ''}`, type: 'button' },
+      { class: `preset-chip${state.dispatchIntent === intent ? ' active' : ''}`, type: 'button', 'aria-pressed': String(state.dispatchIntent === intent) },
       label
     )
     pb.addEventListener('click', () => handlers.onDispatchIntentChange(intent))
@@ -233,7 +241,7 @@ export function buildDispatchDrawer(
 
   const boundaryEl = el('div', { class: `dispatch-boundary intent-${state.dispatchIntent}` }, s.intentBoundary(state.dispatchIntent))
 
-  const ta = el('textarea', { class: 'textarea', placeholder: s.dispatchPlaceholder })
+  const ta = el('textarea', { class: 'textarea', placeholder: s.dispatchPlaceholder, 'aria-label': s.dispatchPlaceholder })
   ta.value = state.dispatchText
   ta.addEventListener('input', () => {
     handlers.onDispatchCustomInput(ta.value)
@@ -243,6 +251,7 @@ export function buildDispatchDrawer(
     boundaryEl.className = `dispatch-boundary intent-${state.dispatchIntent}`
     for (const btn of Array.from(intentRow.querySelectorAll<HTMLButtonElement>('.preset-chip'))) {
       btn.classList.remove('active')
+      btn.setAttribute('aria-pressed', 'false')
     }
   })
   ta.addEventListener('keydown', (e) => {
@@ -327,6 +336,8 @@ export function buildCard(
     class: `card-row ${item.section}${isExpanded ? ' is-expanded' : ''}${isActive ? ' is-active' : ''}${isMenuOpen ? ' is-menu-open' : ''}`,
     'data-item-id': item.id
   })
+
+  card.addEventListener('focusin', () => handlers.onSelectActive(item.id))
 
   // 点击行任意空白区触发 Things 3 原位浮起展开/收起
   card.addEventListener('click', (e) => {
@@ -812,6 +823,14 @@ export function buildTriageView(
   )
   btnMove.addEventListener('click', () => handlers.onMove(item, moveTarget, boundFilePath))
 
+  const btnDoing = el(
+    'button',
+    { class: 'btn triage-btn', type: 'button', disabled: state.busy },
+    el('kbd', { class: 'kbd' }, 'I'),
+    s.markDoing
+  )
+  btnDoing.addEventListener('click', () => handlers.onMove(item, 'doing', boundFilePath))
+
   const btnSkip = el(
     'button',
     { class: 'btn triage-btn', type: 'button' },
@@ -820,7 +839,7 @@ export function buildTriageView(
   )
   btnSkip.addEventListener('click', handlers.onSkipTriage)
 
-  decisions.append(btnAgent, btnDone, btnMove, btnSkip)
+  decisions.append(btnAgent, btnDone, btnMove, btnDoing, btnSkip)
   card.append(decisions)
 
   if (state.dispatchId === item.id) {

@@ -56,7 +56,7 @@ export interface AppState {
   botFilter: string
   /** 「未完成」视图下持久化保存的分组折叠状态 */
   collapsedSections: Partial<Record<TodoSection, boolean>>
-  /** 关键词搜索期间的临时分组折叠覆盖（不污染常态折叠偏好） */
+  /** 搜索或筛选期间的临时分组折叠覆盖（不污染常态折叠偏好） */
   searchCollapsedOverrides: Partial<Record<TodoSection, boolean>>
   visibleLimit: number
   /** Things 3 原位浮起展开的条目 ID */
@@ -83,6 +83,7 @@ export interface AppState {
   draftFilePath: string
   draftNotifyBot: string
   /** 会话内草稿暂存（按 filePath::create 或 filePath::itemId 隔离，并保留原 rev 防覆盖外部更新） */
+  inlineNotes: Record<string, { item: TodoItem; value: string }>
   draftCache: Record<string, CachedEditorDraft>
   dispatchId: string | null
   dispatchRev: string
@@ -115,6 +116,10 @@ export interface AppState {
   /** 单调快照版本与请求代次，彻底杜绝旧文件迟到响应覆盖当前面板 */
   lastAppliedVersion: number
   loadReqSeq: number
+}
+
+export function draftCacheKey(filePath: string, itemId: string | null): string {
+  return `${filePath || '__default__'}::${itemId || 'create'}`
 }
 
 export function createEmptyDraft(section: TodoSection = 'todo'): EditorDraft {
@@ -165,6 +170,7 @@ export function createInitialState(): AppState {
     editConflictCrossFile: false,
     draftFilePath: '',
     draftNotifyBot: '',
+    inlineNotes: {},
     draftCache: {},
     dispatchId: null,
     dispatchRev: '',

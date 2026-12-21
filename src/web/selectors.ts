@@ -180,16 +180,19 @@ export function selectFilteredSections(
   return [{ key: 'done', items: filtered.done }]
 }
 
-/** 计算某分组在当前视图下是否处于折叠态：仅「未完成」多分组视图生效，关键词搜索时默认展开且用临时覆盖 */
+/** 计算某分组在当前视图下是否处于折叠态：仅「未完成」多分组视图生效，搜索或筛选时默认展开且用临时覆盖 */
 export function isSectionCollapsedInView(
   tab: FilterTab,
   section: TodoSection,
   search: string,
   collapsedSections: Partial<Record<TodoSection, boolean>>,
-  searchCollapsedOverrides: Partial<Record<TodoSection, boolean>>
+  searchCollapsedOverrides: Partial<Record<TodoSection, boolean>>,
+  botFilter = 'all',
+  semanticChip: SemanticChip = 'all'
 ): boolean {
   if (tab !== 'open') return false
-  return search.trim() ? Boolean(searchCollapsedOverrides[section]) : Boolean(collapsedSections[section])
+  return search.trim() || botFilter !== 'all' || semanticChip !== 'all'
+    ? Boolean(searchCollapsedOverrides[section]) : Boolean(collapsedSections[section])
 }
 
 export function initialDispatchTarget(item: TodoItem, board: TodoBoard | null, verifiedBots: string[]): string {

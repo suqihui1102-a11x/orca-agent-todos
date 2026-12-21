@@ -5773,3 +5773,133 @@ test('deleting an externally prepended duplicate verifies pre-commit rev before 
     cleanup()
   }
 })
+
+test('external removal cannot transfer a delete confirmation to a sibling with different sublines', async () => {
+  const { file, ctrl, cleanup } = createHandoffFixture('en')
+  try {
+    const heading = '## 🟡 Todo\n'
+    const first = '- [ ] **Review**\n  - team: Alpha\n'
+    const second = '- [ ] **Review**\n  - team: Beta\n'
+    writeFileSync(file, heading + first + second)
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.notEqual(a.rev, b.rev)
+    writeFileSync(file, heading + second)
+    const rejected = await ctrl.handleDelete({ id: a.id, expectedRev: a.rev, expectedFilePath: file })
+    assert.ok(rejected.conflict)
+    assert.equal(rejected.items[0].id, a.id)
+    assert.equal(rejected.items[0].rev, b.rev)
+    assert.equal(readFileSync(file, 'utf8'), heading + second)
+  } finally {
+    cleanup()
+  }
+})
+
+test('banner sync and clear reject additions, retractions and cross-ledger snapshots without side effects', async () => {
+  for (const retract of [true, false]) {
+    const { ctrl, calls, file, cleanup, storageMap } = createHandoffFixture('zh-CN')
+    try {
+      const added = await ctrl.handleUpsert({ section: 'todo', title: 'Review', note: 'obsolete draft' })
+      const stale = { expectedFilePath: file, pendingSnapshot: added.pendingChanges.map(({ id }) => ({ id })) }
+      const latest = await ctrl.handleUpsert(retract
+        ? { section: 'todo', title: 'Review', id: added.lastMutatedId, expectedRev: added.lastMutatedRev, note: '' }
+        : { section: 'todo', title: 'Other' })
+      const current = { expectedFilePath: file, pendingSnapshot: latest.pendingChanges.map(({ id }) => ({ id })) }
+      assert.equal(current.pendingSnapshot.length, 2)
+      const original = structuredClone(storageMap)
+      for (const input of [stale, { ...current, expectedFilePath: file + '.other' }]) {
+        const result = await ctrl.notifyAgent({ ...input, instruction: '', clearPendingChanges: true })
+        assert.equal(result.ok, false)
+        assert.match(result.message, /待同步内容已变化，请重新确认/)
+        assert.deepEqual(result.board?.pendingChanges, latest.pendingChanges)
+        const clear = await ctrl.handleClearPending(input)
+        assert.match(clear.conflict ?? '', /待同步内容已变化，请重新确认/)
+        assert.deepEqual(clear.pendingChanges, latest.pendingChanges)
+      }
+      assert.deepEqual(storageMap, original)
+      assert.equal(calls.length, 0)
+      if (retract) {
+        const sent = await ctrl.notifyAgent({ ...current, instruction: '', clearPendingChanges: true })
+        assert.ok(sent.ok)
+        assert.equal(calls.length, 1)
+        assert.ok(!calls[0].join(' ').includes('obsolete draft'))
+        assert.deepEqual(sent.board?.pendingChanges, [])
+      } else {
+        assert.deepEqual((await ctrl.handleClearPending(current)).pendingChanges, [])
+      }
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('banner checks overflow generation and fails closed when storage cannot be read', async () => {
+  const { ctrl, calls, file, cleanup, storageMap, host } = createHandoffFixture('en')
+  try {
+    const key = 'pending:' + hashText(file).slice(0, 16)
+    const records = [{ id: 'a', at: '', summary: 'Review', overflow: true, overflowGeneration: 2 }]
+    storageMap.set(key, records)
+    await ctrl.handleLoad()
+    const get = host.storage.get
+    for (const fail of [false, true]) {
+      host.storage.get = async (k) => {
+        if (fail && k === key) throw new Error('unavailable')
+        return get(k)
+      }
+      const input = { expectedFilePath: file, pendingSnapshot: [{ id: 'a', overflowGeneration: fail ? 2 : 1 }] }
+      const result = await ctrl.notifyAgent({ ...input, instruction: '', clearPendingChanges: true })
+      const clear = await ctrl.handleClearPending(input)
+      const reason = fail ? /read failed/ : /Pending edits changed/
+      assert.match(result.message, reason)
+      assert.match(clear.conflict ?? '', reason)
+      assert.equal(calls.length, 0)
+      assert.deepEqual(storageMap.get(key), records)
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('a banner overlapping a partial send cannot send or clear the rest, and late appends survive ACK', async () => {
+  const { ctrl, calls, file, cleanup } = createHandoffFixture('en', async () => {
+    const current = await ctrl.handleLoad()
+    const snapshot = { expectedFilePath: file, pendingSnapshot: current.pendingChanges.map(({ id }) => ({ id })) }
+    const other = await ctrl.notifyAgent({ ...snapshot, instruction: '', targetBot: 'reviewer', clearPendingChanges: true })
+    assert.match(other.message, /Pending edits changed/)
+    assert.ok((await ctrl.handleClearPending(snapshot)).conflict)
+    await ctrl.handleUpsert({ section: 'todo', title: 'Late' })
+  })
+  try {
+    const first = await ctrl.handleUpsert({ section: 'todo', title: 'First' })
+    await ctrl.handleUpsert({ section: 'todo', title: 'Second' })
+    const sent = await ctrl.notifyAgent({ instruction: '', expectedChangeIds: [first.lastMutatedChangeId!], clearPendingChanges: true })
+    assert.ok(sent.ok)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(sent.board?.pendingChanges.map((c) => c.title), ['Second', 'Late'])
+  } finally {
+    cleanup()
+  }
+})
+
+test('a confirmed full banner acknowledges only the batch that started sending', async () => {
+  const { ctrl, calls, file, cleanup } = createHandoffFixture('en', async () => {
+    await ctrl.handleUpsert({ section: 'todo', title: 'During send' })
+  })
+  try {
+    const added = await ctrl.handleUpsert({ section: 'todo', title: 'First' })
+    const input = {
+      instruction: '', expectedFilePath: file, clearPendingChanges: true,
+      pendingSnapshot: added.pendingChanges.map(({ id }) => ({ id }))
+    }
+    const mixed = { ...input, expectedChangeIds: [added.lastMutatedChangeId!] }
+    // 模拟绕过静态类型的面板输入，禁止把过期快照当成显式子集。
+    // @ts-expect-error 完整快照与显式子集互斥
+    assert.equal((await ctrl.notifyAgent(mixed)).ok, false)
+    assert.equal(calls.length, 0)
+    const result = await ctrl.notifyAgent(input)
+    assert.ok(result.ok)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(result.board?.pendingChanges.map((c) => c.title), ['During send'])
+  } finally {
+    cleanup()
+  }
+})

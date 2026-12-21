@@ -19,6 +19,7 @@ import type {
   ListRelatedItemsInput,
   RelatedItemsResult,
   TodoItem,
+  PendingSnapshot,
   NotifyAgentInput,
   NotifyAgentResult,
   OpenChatInput,
@@ -423,7 +424,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   async function callAgentTool(name: string, args: unknown, receiptBudget?: number): Promise<ToolResult> {
     await ensureInitialized()
     return withTxLock(async () => {
-      if (disposed) return { ok: false, code: 'ACCESS_DENIED' }
+      if (disposed) return { ok: false, code: 'ACCESS_DENIED', message: 'Reconnect to the active plugin before retrying.' }
       let committed = false
       try {
         const result = await agentTools(name, args, config.agentAccess, () => {
@@ -888,6 +889,16 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     }
   }
 
+  function pendingChanged(isZh: boolean): string {
+    return isZh ? '待同步内容已变化，请重新确认。' : 'Pending edits changed. Review and confirm again.'
+  }
+
+  function matchesPending(ledgerPath: string, items: TodoBoard['pendingChanges'], snapshot: PendingSnapshot): boolean {
+    return Array.isArray(snapshot) && snapshot.length === items.length &&
+      items.every((item, i) => item.id === snapshot[i]?.id && item.overflowGeneration === snapshot[i].overflowGeneration) &&
+      pendingStore.filterNotInFlight(ledgerPath, items).length === items.length
+  }
+
   async function notifyAgent(input: NotifyAgentInput): Promise<NotifyAgentResult> {
     await ensureInitialized()
 
@@ -909,6 +920,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       const ledgerPath = snap.targetPath
       const isZh = getEffectiveLocale(config.language, clientLocale ?? (docStyle === 'zh' ? 'zh-CN' : 'en')) === 'zh-CN'
 
+      if (input.pendingSnapshot !== undefined &&
+          (input.expectedFilePath !== ledgerPath || input.expectedChangeIds !== undefined || input.itemId)) {
+        return { ok: false, error: pendingChanged(isZh) }
+      }
       if (input.expectedFilePath && input.expectedFilePath !== ledgerPath) {
         return {
           ok: false,
@@ -991,6 +1006,13 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         })
       }
 
+      const pendingRes = await pendingStore.read(ledgerPath)
+      if (!pendingRes.ok) {
+        return { ok: false, error: `Pending queue read failed: ${pendingRes.error}` }
+      }
+      if (input.pendingSnapshot !== undefined && !matchesPending(ledgerPath, pendingRes.items, input.pendingSnapshot)) {
+        return { ok: false, error: pendingChanged(isZh) }
+      }
       if ([...inFlightDispatches].some((d) => d.kind === 'batch' && d.ledgerPath === ledgerPath && d.targetBot === targetBot)) {
         return {
           ok: false,
@@ -1000,10 +1022,6 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         }
       }
 
-      const pendingRes = await pendingStore.read(ledgerPath)
-      if (!pendingRes.ok) {
-        return { ok: false, error: `Pending queue read failed: ${pendingRes.error}` }
-      }
       // 跨面板/跨请求并发防重：排除另一路正在发送中的变更 ID，并支持绑定面板可见变更范围
       const expectedSet = input.expectedChangeIds && input.expectedChangeIds.length > 0 ? new Set(input.expectedChangeIds) : null
       const scoped = expectedSet ? pendingRes.items.filter((c) => expectedSet.has(c.id)) : pendingRes.items
@@ -1437,6 +1455,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   }
 
   async function handleClearPending(input?: {
+    pendingSnapshot?: PendingSnapshot
     expectedFilePath?: string
     adoptLegacy?: boolean
     dismissLegacy?: boolean
@@ -1445,6 +1464,14 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     return withTxLock(async () => {
       const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
       const ledgerPath = snap.targetPath
+      if (input?.pendingSnapshot !== undefined) {
+        const current = await pendingStore.read(ledgerPath)
+        if (!current.ok || input.expectedFilePath !== ledgerPath || !matchesPending(ledgerPath, current.items, input.pendingSnapshot)) {
+          const { responseBoard } = await refreshInternal({ broadcast: true })
+          const zh = getEffectiveLocale(config.language, clientLocale ?? (docStyle === 'zh' ? 'zh-CN' : 'en')) === 'zh-CN'
+          return { ...responseBoard, conflict: current.ok ? pendingChanged(zh) : `Pending queue read failed: ${current.error}` }
+        }
+      }
       if (input?.expectedFilePath && input.expectedFilePath !== ledgerPath) {
         const { responseBoard } = await refreshInternal({ broadcast: true })
         return responseBoard

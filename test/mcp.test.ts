@@ -576,3 +576,94 @@ test('unanchored dedupe matches are isolated from later additions in the same ba
     cleanup()
   }
 })
+
+test('search pages across 50 matches with filters and reports the first invalid field without its value', async () => {
+  const { file, ctrl, cleanup } = fixture()
+  try {
+    writeFileSync(file, '## 🔴 Urgent\n- [ ] **Match skipped**\n## 🟡 Todo\n- [ ] **Other**\n' +
+      Array.from({ length: 53 }, (_, i) => '- [ ] **Match ' + i + '**\n').join(''))
+    const call = ctrl.callAgentTool
+    const args = { query: 'match', urls: [], sections: ['todo'], limit: 50 }
+    const first = await call('agent_todos_search', args)
+    assert.equal(first.total, 53)
+    assert.equal(first.nextCursor, '50')
+    const last = await call('agent_todos_search', { ...args, cursor: first.nextCursor })
+    assert.ok(Array.isArray(first.items) && Array.isArray(last.items))
+    assert.equal(first.items.length, 50)
+    assert.equal(last.nextCursor, undefined)
+    assert.deepEqual(last.items.map((item) => (item as { title: string }).title), ['Match 50', 'Match 51', 'Match 52'])
+    for (const patch of [{ cursor: '01' }, { limit: 51 }, { limit: 0 }]) {
+      const invalid = await call('agent_todos_search', { ...args, ...patch })
+      assert.equal(invalid.code, 'INVALID_ARGUMENTS')
+      assert.match(String(invalid.message), /^(cursor|limit):/)
+    }
+    for (const url of ['https://example.com/private)', 'https://example.com/(private', { private: true }]) {
+      const invalid = await call('agent_todos_add', {
+        ledgerId: first.ledgerId, requestId: 'bad', items: [{ title: 'a' }, { title: 'b', links: [{ url }] }]
+      })
+      assert.equal(invalid.code, 'INVALID_ARGUMENTS')
+      assert.match(String(invalid.message), /^items\[1\]\.links\[0\]\.url:/)
+      assert.ok(!String(invalid.message).includes('private'))
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP round-trips literal notes, stars and label brackets, including a default link label', async () => {
+  const { ctrl, cleanup } = fixture()
+  try {
+    const call = ctrl.callAgentTool
+    const { ledgerId } = await call('agent_todos_list', {})
+    const title = 'Review | Note: *.ts *'
+    const source = 'Team (release) | Note: alpha'
+    const urls = ['https://example.com/(a)', 'https://example.com/b']
+    const result = await call('agent_todos_add', {
+      ledgerId, requestId: 'add', items: [{ title, source, suggestedBot: 'reviewer',
+        links: [{ url: urls[0], label: '[P0]\nRelease' }, { url: urls[1] }] }]
+    })
+    assert.ok(result.ok, String(result.message))
+    const [item] = (await ctrl.handleLoad()).items
+    assert.equal(item.title, title)
+    assert.equal(item.source, source)
+    assert.equal(item.note, '')
+    assert.equal(item.suggestedBot, 'reviewer')
+    assert.deepEqual(item.links, [{ label: '[P0] Release', url: urls[0] }, { label: 'Link', url: urls[1] }])
+    const patch = { appendLinks: [{ url: 'https://example.com/c' }] }
+    const updated = await call('agent_todos_update', { ledgerId, id: item.id, expectedRev: item.rev, requestId: 'edit', patch })
+    assert.ok(updated.ok)
+    assert.equal((await ctrl.handleLoad()).items[0].links.at(-1)?.label, 'Link')
+  } finally {
+    cleanup()
+  }
+})
+
+test('no-op updates preserve ledger inode, timestamp and broadcast count, and still replay receipts', async () => {
+  const { ctrl, file, cleanup, events } = fixture()
+  try {
+    const text = '# Tasks\n> Last updated: 2024-01-01 12:00\n## 🟡 Todo\n- [ ] **Review** → [Doc](https://example.com/doc)\n'
+    writeFileSync(file, text)
+    const before = statSync(file)
+    const [item] = (await ctrl.handleLoad()).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const args = { ledgerId, id: item.id, expectedRev: item.rev, requestId: 'noop', patch: {} }
+    const count = events.length
+    const update = (input: unknown) => ctrl.callAgentTool('agent_todos_update', input)
+    const ok = { ok: true, id: item.id, rev: item.rev }
+    assert.deepEqual(await update(args), ok)
+    assert.deepEqual(await update({ ...args, requestId: 'same', patch: {
+      title: 'Review', appendLinks: [{ url: 'https://example.com/doc' }]
+    } }), ok)
+    assert.equal(events.length, count)
+    assert.equal(readFileSync(file, 'utf8'), text)
+    assert.equal(statSync(file).ino, before.ino)
+    assert.equal(statSync(file).mtimeMs, before.mtimeMs)
+    const conflict = await update({ ...args, patch: { title: 'Changed' } })
+    assert.equal(conflict.code, 'REQUEST_ID_CONFLICT')
+    assert.ok(conflict.message)
+    assert.ok((await update({ ...args, requestId: 'real', patch: { title: 'Changed' } })).ok)
+    assert.deepEqual(await update(args), ok)
+  } finally {
+    cleanup()
+  }
+})

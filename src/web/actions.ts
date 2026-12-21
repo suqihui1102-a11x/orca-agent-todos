@@ -1,9 +1,10 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type SaveSettingsInput, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
+import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type PendingSnapshot, type SaveSettingsInput, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
 import { deriveBoardView, initialDispatchTarget, parseQuickCapture, resolveItemChatTarget } from './selectors'
 import {
   createDefaultCollapsedSections,
   createEmptyDraft,
+  draftCacheKey,
   PAGE_LIMIT,
   type AppState,
   type FilterTab,
@@ -212,10 +213,6 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.renderToast()
   }
 
-  function draftCacheKey(filePath: string, itemId: string | null): string {
-    return `${filePath || '__default__'}::${itemId || 'create'}`
-  }
-
   /** 切到设置/委派/专注模式时保留未提交草稿及原 rev，返回编辑时严格校验版本防静默覆盖外部更新 */
   function stashCurrentDraft(): void {
     if (!state.creating && !state.editingId) return
@@ -272,6 +269,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (nextVer > state.lastAppliedVersion) {
       state.lastAppliedVersion = nextVer
     }
+    if (state.board?.filePath !== next.filePath) state.inlineNotes = {}
     state.board = next
     if (state.settingsOpen && !state.settingsBaseline) initSettingsDraft(next)
     syncQuickCaptureForPath(next.filePath)
@@ -394,6 +392,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
     // 跨台账切换时，立即使旧台账的删除确认、行内备注焦点与派发抽屉失效并强制重绘，杜绝旧列表残留误操作
     if (pathSwitched) {
+      state.inlineNotes = {}
       deferredBoardRender = false
       if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement && document.activeElement.closest('.inline-note-wrap')) {
         document.activeElement.blur()
@@ -725,6 +724,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (state.busy) return
     const s = t()
     const dispatchGen = state.dispatchGen
+    const key = draftCacheKey(boundFilePath, item.id)
+    const submitted = state.inlineNotes[key]
     state.busy = true
     try {
       const nextBoard = await orca.plugin.request('todos.upsert', {
@@ -743,6 +744,13 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       if (state.board?.filePath !== boundFilePath) return
       if (applyBoardResponse(nextBoard)) {
         const { lastMutatedId, lastMutatedRev } = nextBoard
+        const currentDraft = state.inlineNotes[key]
+        if (currentDraft === submitted) delete state.inlineNotes[key]
+        else if (currentDraft && currentDraft.item.rev === item.rev) {
+          // 保存回执到达前继续输入的部分仍是草稿，只推进本次确认的版本。
+          const saved = nextBoard.items.find((i) => i.id === lastMutatedId && i.rev === lastMutatedRev)
+          if (saved) currentDraft.item = saved
+        }
         if (lastMutatedId && state.dispatchGen === dispatchGen && nextBoard.filePath === boundFilePath) {
           state.expandedId = lastMutatedId
           state.activeId = lastMutatedId
@@ -757,7 +765,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       } else if (nextBoard.conflict && nextBoard.filePath === boundFilePath) {
         // 保留起草时的快照和版本，覆盖最新内容仍需人工确认。
         prepareEdit(item, true)
-        state.draft.note = nextNote
+        state.draft.note = state.inlineNotes[key]?.value ?? nextNote
+        delete state.inlineNotes[key]
         state.editConflict = nextBoard.conflict
         ui.updateTopbar()
       }
@@ -1029,6 +1038,14 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (applyBoardResponse(next)) {
         if (next.lastMutatedId) state.activeId = next.lastMutatedId
+        const key = draftCacheKey(boundFilePath, item.id)
+        const draft = state.inlineNotes[key]
+        const moved = next.items.find((i) => i.id === next.lastMutatedId && i.rev === next.lastMutatedRev)
+        if (draft?.item.rev === item.rev && moved && next.filePath === boundFilePath) {
+          delete state.inlineNotes[key]
+          state.inlineNotes[draftCacheKey(boundFilePath, moved.id)] = { item: moved, value: draft.value }
+          if (state.expandedId === item.id) state.expandedId = moved.id
+        }
         showToast({ message: target === 'urgent' ? s.toastUrgent : target === 'doing' ? s.toastDoing : s.toastTodo })
       }
     } catch (e) {
@@ -1058,6 +1075,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       })
       if (applyBoardResponse(next)) {
         if (state.expandedId === target.id) state.expandedId = null
+        delete state.inlineNotes[draftCacheKey(target.filePath, target.id)]
         if (state.activeId === target.id) state.activeId = null
         showToast({ message: s.toastDeleted })
       }
@@ -1152,7 +1170,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
-  async function syncPending(boundFilePath: string, boundBot: string, expectedChangeIds: string[]): Promise<void> {
+  async function syncPending(boundFilePath: string, boundBot: string, pendingSnapshot: PendingSnapshot): Promise<void> {
     if (state.syncingPending) return
     const s = t()
     if (state.board?.truncatedMeta) {
@@ -1176,7 +1194,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         expectedFilePath: boundFilePath,
         instruction: '',
         clearPendingChanges: true,
-        expectedChangeIds
+        pendingSnapshot
       })
       if (res.board) applyBoardResponse(res.board)
       showToast({ message: res.ok && !res.warning ? s.toastSynced(boundBot) : res.message }, 4200)
@@ -1188,7 +1206,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
-  async function clearPending(boundFilePath: string, extra?: { adoptLegacy?: boolean; dismissLegacy?: boolean }): Promise<void> {
+  async function clearPending(boundFilePath: string, extra: { pendingSnapshot?: PendingSnapshot; adoptLegacy?: boolean; dismissLegacy?: boolean }): Promise<void> {
+    if (extra.pendingSnapshot && state.board?.truncatedMeta) {
+      showToast({ message: t().truncatedMetaHint }, 5000)
+      return
+    }
     try {
       const next = await orca.plugin.request('todos.clearPending', {
         expectedFilePath: boundFilePath,
@@ -1291,6 +1313,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   function setSemanticChip(chip: SemanticChip): void {
+    state.searchCollapsedOverrides = {}
     state.semanticChip = chip
     state.visibleLimit = PAGE_LIMIT
     state.menuOpenId = null
@@ -1315,7 +1338,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   function toggleSectionCollapse(section: TodoSection): void {
     if (state.tab !== 'open' || !COLLAPSIBLE_SECTIONS.includes(section)) return
-    if (state.search.trim()) {
+    if (state.search.trim() || state.botFilter !== 'all' || state.semanticChip !== 'all') {
       const nextCollapsed = !Boolean(state.searchCollapsedOverrides[section])
       const next = { ...state.searchCollapsedOverrides }
       if (nextCollapsed) {
@@ -1342,6 +1365,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   function setBotFilter(bot: string): void {
+    state.searchCollapsedOverrides = {}
     state.botFilter = bot
     state.visibleLimit = PAGE_LIMIT
     state.menuOpenId = null
@@ -1381,6 +1405,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   function selectActive(itemId: string): void {
     if (state.activeId === itemId) return
+    if (state.menuOpenId) state.confirmDelete = null
+    state.menuOpenId = null
     state.activeId = itemId
     ui.updateActiveAndDock(false)
   }
@@ -1394,6 +1420,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       ui.renderBoard()
       return
     }
+    if (state.menuOpenId) state.confirmDelete = null
+    state.menuOpenId = null
     let items = ui.getVisibleItems()
     if (items.length === 0) return
     const idx = state.activeId ? items.findIndex((i) => i.id === state.activeId) : -1
@@ -1416,8 +1444,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       return items[idx]
     }
     const items = ui.getVisibleItems()
-    if (!state.activeId) return items[0]
-    return items.find((i) => i.id === state.activeId) ?? items[0]
+    return items.find((i) => i.id === state.activeId)
   }
 
   function toggleTriage(): void {

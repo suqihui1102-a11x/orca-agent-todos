@@ -1,5 +1,5 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import type { TodoItem, TodoSection } from '../protocol'
+import type { PendingSnapshot, TodoItem, TodoSection } from '../protocol'
 import { buildCard, buildDispatchDrawer, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
 import { el, ICONS, svgIcon } from './dom'
 import { buildEditorForm } from './editor'
@@ -118,8 +118,8 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
 export interface BoardHandlers {
   card: CardHandlers
   settings: SettingsHandlers
-  onSyncPending: (boundFilePath: string, boundBot: string, expectedChangeIds: string[]) => void
-  onClearPending: (boundFilePath: string) => void
+  onSyncPending: (boundFilePath: string, boundBot: string, pendingSnapshot: PendingSnapshot) => void
+  onClearPending: (boundFilePath: string, pendingSnapshot: PendingSnapshot) => void
   onAdoptLegacy: (boundFilePath: string) => void
   onDismissLegacy: (boundFilePath: string) => void
   onJumpToDone: () => void
@@ -187,7 +187,7 @@ export function createBoardController(
       state.confirmDelete.filePath === boundFilePath
 
     // 编辑态、派发抽屉、菜单或确认删除态需实时反映表单/草稿，不走静态缓存；其余所有兄弟卡片直接复用原 DOM
-    const cacheable = !isEditing && !isDispatchingThis && !isMenuOpen && !isConfirmingThis
+    const cacheable = !isEditing && !isExpanded && !isMenuOpen && !isConfirmingThis
     const cacheKey = `${boundFilePath}:${item.id}`
     const chatTarget = resolveItemChatTarget(item, state.board)
     const chatSig = `${state.board?.lastDispatches?.[item.id]?.at ?? ''}:${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
@@ -361,6 +361,13 @@ export function createBoardController(
     for (const node of Array.from(cards)) {
       const isMatch = Boolean(state.activeId && node.dataset.itemId === state.activeId)
       node.classList.toggle('is-active', isMatch)
+      if (node.classList.contains('is-menu-open') && state.menuOpenId !== node.dataset.itemId) {
+        node.classList.remove('is-menu-open')
+        node.querySelector('.row-menu')?.remove()
+        const trigger = node.querySelector('.menu-trigger')
+        trigger?.classList.remove('active')
+        trigger?.setAttribute('aria-expanded', 'false')
+      }
       if (isMatch && scrollIntoView) {
         node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
       }
@@ -527,7 +534,9 @@ export function createBoardController(
     if (pending.length > 0) {
       const realPending = pending.filter((p) => !p.overflowOnly)
       const latest = realPending.at(-1)
-      const expectedChangeIds = pending.map((p) => p.id)
+      const pendingSnapshot = pending.map(({ id, overflowGeneration }) =>
+        overflowGeneration === undefined ? { id } : { id, overflowGeneration })
+      const disabled = state.syncingPending || Boolean(board?.truncatedMeta)
       const banner = el(
         'div',
         { class: 'sync-banner' },
@@ -548,19 +557,19 @@ export function createBoardController(
                   {
                     class: 'btn btn-soft btn-xs',
                     type: 'button',
-                    disabled: state.syncingPending || Boolean(board?.truncatedMeta)
+                    disabled
                   },
                   svgIcon(ICONS.send, 11),
                   state.syncingPending ? s.syncing : s.notifyBot(defBot)
                 )
                 // 绑定渲染时的台账路径、目标 Bot 与精确待同步变更集合
-                notifyBtn.addEventListener('click', () => handlers.onSyncPending(boundFilePath, defBot, expectedChangeIds))
+                notifyBtn.addEventListener('click', () => handlers.onSyncPending(boundFilePath, defBot, pendingSnapshot))
                 return notifyBtn
               })()
             : null,
           (() => {
-            const dismissBtn = el('button', { class: 'ghost-btn', type: 'button', title: s.dismissPendingTip }, '×')
-            dismissBtn.addEventListener('click', () => handlers.onClearPending(boundFilePath))
+            const dismissBtn = el('button', { class: 'ghost-btn', type: 'button', title: s.dismissPendingTip, 'aria-label': s.dismissPendingTip, disabled }, '×')
+            dismissBtn.addEventListener('click', () => handlers.onClearPending(boundFilePath, pendingSnapshot))
             return dismissBtn
           })()
         )
@@ -575,7 +584,7 @@ export function createBoardController(
     const sections = selectFilteredSections(view, state.tab, state.search, state.botFilter, state.semanticChip)
     const isCollapsibleTab = state.tab === 'open'
     const isCollapsedSec = (key: TodoSection) =>
-      isSectionCollapsedInView(state.tab, key, state.search, state.collapsedSections, state.searchCollapsedOverrides)
+      isSectionCollapsedInView(state.tab, key, state.search, state.collapsedSections, state.searchCollapsedOverrides, state.botFilter, state.semanticChip)
     const totalMatched = sections.reduce((sum, sec) => sum + sec.items.length, 0)
     lastVisibleItems = sections.flatMap((sec) => (isCollapsedSec(sec.key) ? [] : sec.items))
     lastRenderedItems = []
@@ -746,6 +755,13 @@ export function createBoardController(
     frag.append(content)
     commitMount(frag)
     renderDock(s)
+    if (state.menuOpenId) {
+      const menu = mount.querySelector<HTMLElement>('.row-menu')
+      const bottom = dockMount.firstElementChild?.getBoundingClientRect().top ?? window.innerHeight
+      if (menu && menu.getBoundingClientRect().bottom > bottom) {
+        menu.classList.add('opens-up')
+      }
+    }
     } finally {
       mount.style.minHeight = ''
     }

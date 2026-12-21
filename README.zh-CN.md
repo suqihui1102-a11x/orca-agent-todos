@@ -72,6 +72,8 @@ Orca 1.4.276 及以上版本可向本机启动的 Agent 提供内置的 `agent-t
 
 六个工具均以 `agent_todos_` 开头：`list`、`search`、`get`、`add`、`update`、`set_status`，只操作当前配置的台账。先列出或搜索获取 `ledgerId`，修改时带上最新的 `expectedRev`。同一次写入重试需沿用相同参数和 `requestId`（保留最近 50 次回执）。每次最多新增 20 条，自动与全文件及同批待办查重，已完成项不会自动重开。老板备注只读，Agent 写入不会进入手动同步队列。
 
+`list` 和 `search` 都支持翻页。将返回的 `nextCursor` 作为下次调用的 `cursor`，保留原有筛选条件（如 `query`、`urls`、`sections`）和 `limit`（1–50，默认 20）。没有 `nextCursor` 时已到末页。
+
 服务只监听 `http://127.0.0.1:47921/mcp`，校验 Host 并拒绝带 Origin 的请求。本机其他进程也可免令牌调用，可通过 `agentAccess` 限制访问。端口占用时面板提示警告，其他功能照常可用。
 
 ## 与你的 Orca Bot 协作（推荐写入 `SOUL.md`）

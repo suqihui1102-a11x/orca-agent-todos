@@ -195,6 +195,9 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
 
   // 分组折叠判定：仅「未完成」视图生效；关键词搜索时默认展开且仅受临时覆盖控制
   assert.equal(isSectionCollapsedInView('open', 'doing', '', { doing: true }, {}), true)
+  assert.equal(isSectionCollapsedInView('open', 'doing', '', { doing: true }, {}, 'reviewer'), false)
+  assert.equal(isSectionCollapsedInView('open', 'doing', '', { doing: true }, {}, 'all', 'promised'), false)
+  assert.equal(isSectionCollapsedInView('open', 'doing', '', {}, { doing: true }, 'reviewer'), true)
   assert.equal(isSectionCollapsedInView('open', 'urgent', '', { doing: true }, {}), false)
   assert.equal(isSectionCollapsedInView('doing', 'doing', '', { doing: true }, {}), false)
   assert.equal(isSectionCollapsedInView('done', 'done', '', { done: true }, {}), false)

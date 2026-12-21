@@ -88,6 +88,8 @@ Orca 1.4.276+ offers the built-in `agent-todos` Streamable HTTP MCP server to ag
 
 The six tools (`list`, `search`, `get`, `add`, `update`, `set_status`, all prefixed with `agent_todos_`) work only on the configured ledger. List or search first for `ledgerId`. Edits require the current `expectedRev`. Reuse a write's `requestId` only for identical retries (last 50 receipts). Adds check up to 20 tasks per call against the entire ledger and the batch. Completed matches stay closed. Owner notes are read-only. Agent edits never enter the manual sync queue.
 
+For both `list` and `search`, pass `nextCursor` as `cursor` with the same filters (including `query`, `urls`, `sections`) and `limit` (1–50, default 20). Stop when `nextCursor` is absent.
+
 The endpoint `http://127.0.0.1:47921/mcp` rejects browser origins and checks the Host header. Other local processes can also call it without a token. Set `agentAccess` to `read` or `off` to restrict access. If the port is busy, the panel shows a warning and continues working.
 
 ## Shared Markdown Contract (`TODO.md`)

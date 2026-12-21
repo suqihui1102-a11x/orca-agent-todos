@@ -18,6 +18,8 @@ const quickMount = document.createElement('div')
 const boardMount = document.createElement('div')
 const dockMount = document.createElement('div')
 const toastMount = document.createElement('div')
+toastMount.setAttribute('role', 'status')
+toastMount.setAttribute('aria-live', 'polite')
 appRoot.append(topbarMount, quickMount, boardMount, dockMount, toastMount)
 document.body.append(appRoot)
 
@@ -98,9 +100,9 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
     onClose: actions.toggleSettings,
     onSave: () => void actions.saveSettings()
   },
-  onSyncPending: (boundPath, boundBot, expectedChangeIds) =>
-    void actions.syncPending(boundPath, boundBot, expectedChangeIds),
-  onClearPending: (boundPath) => void actions.clearPending(boundPath),
+  onSyncPending: (boundPath, boundBot, pendingSnapshot) =>
+    void actions.syncPending(boundPath, boundBot, pendingSnapshot),
+  onClearPending: (boundPath, pendingSnapshot) => void actions.clearPending(boundPath, { pendingSnapshot }),
   onAdoptLegacy: (boundPath) => void actions.clearPending(boundPath, { adoptLegacy: true }),
   onDismissLegacy: (boundPath) => void actions.clearPending(boundPath, { dismissLegacy: true }),
   onJumpToDone: () => actions.setTab('done'),
@@ -179,9 +181,11 @@ document.addEventListener('keydown', (e) => {
     return
   }
 
-  if (inEditable || state.settingsOpen || state.creating || state.editingId) return
+  if (inEditable || state.dispatchId || state.settingsOpen || state.creating || state.editingId) return
 
   const key = e.key.toLowerCase()
+  if (e.repeat && ['x', 'i', 'p', 'a', 'c'].includes(key)) return
+  if (state.menuOpenId && !['j', 'k', 'arrowup', 'arrowdown'].includes(key)) return
   const inInteractive = Boolean(target?.closest('button, a, summary, [role="button"], [role="menuitem"]'))
   if (key === '/' && !state.triageMode) {
     e.preventDefault()

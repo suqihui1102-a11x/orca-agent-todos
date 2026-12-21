@@ -418,3 +418,20 @@ test('v0.5.0: parses & serializes In Progress (doing) cleanly, omits empty doing
   assert.ok(roundEn.includes('## Things worth doing someday'))
   assert.ok(roundEn.includes('- [x] Custom prose checklist'))
 })
+
+test('literal note delimiters and trailing stars round-trip independently of real notes in either style', () => {
+  const [base] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Review**\n').items
+  for (const style of ['en', 'zh'] as const) {
+    for (const title of ['*', 'Review *', 'Review **', 'Review ***', 'Plan | Note: literal']) {
+      const item = { ...base, title, source: 'Team | Note: literal', note: 'Actual', detail: 'Details', suggestedBot: 'reviewer' }
+      const [round] = parseTodoMarkdown(serializeTodoMarkdown([item], '', style), style).items
+      assert.equal(round.title, title)
+      assert.equal(round.source, item.source)
+      assert.equal(round.note, item.note)
+      assert.equal(round.detail, item.detail)
+      assert.equal(round.suggestedBot, item.suggestedBot)
+    }
+  }
+  const [inline] = parseTodoMarkdown('## 🟡 Todo\n- [ ] **Plan | Note: literal** (source | Note: literal) | Note: actual\n').items
+  assert.equal(inline.note, 'actual')
+})
