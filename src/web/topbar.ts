@@ -68,8 +68,11 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       }
     }
 
-    const settingsBtn = mount.querySelector<HTMLElement>('#settings-btn')
-    settingsBtn?.classList.toggle('active', state.settingsOpen)
+    const settingsBtn = mount.querySelector<HTMLButtonElement>('#settings-btn')
+    if (settingsBtn) {
+      settingsBtn.disabled = !state.board
+      settingsBtn.classList.toggle('active', state.settingsOpen)
+    }
 
     const navWrap = mount.querySelector<HTMLElement>('#topbar-nav-wrap')
     if (navWrap) {

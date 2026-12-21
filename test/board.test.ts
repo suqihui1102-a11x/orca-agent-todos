@@ -62,6 +62,8 @@ test('extreme metadata fallback clamps oversized config.defaultBot and updatedAt
   const hugeBot = 'B'.repeat(900_000)
   const board = makeSampleBoard(5, {
     updatedAt: 'U'.repeat(900_000),
+    pendingOverflow: true,
+    pendingChanges: [{ id: 'ovf_3', at: '', summary: 'Earlier edits truncated', overflowOnly: true, overflow: true, overflowGeneration: 3 }],
     effectiveDefaultBot: hugeBot,
     config: {
       todoFilePath: '~/orca/TODO.md',
@@ -79,6 +81,8 @@ test('extreme metadata fallback clamps oversized config.defaultBot and updatedAt
   assert.ok(Buffer.byteLength(JSON.stringify(post), 'utf8') <= POST_MAX_BYTES)
   assert.ok(Buffer.byteLength(JSON.stringify(resp), 'utf8') <= RESPONSE_MAX_BYTES)
   assert.ok(post.config.defaultBot.length <= 64)
+  assert.deepEqual(post.pendingChanges, board.pendingChanges)
+  assert.deepEqual(resp.pendingChanges, board.pendingChanges)
   assert.equal(post.truncatedMeta, true)
   assert.equal(resp.truncatedMeta, true)
 })

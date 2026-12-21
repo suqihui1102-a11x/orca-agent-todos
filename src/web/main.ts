@@ -95,12 +95,7 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
     onDispatchSend: (itemId) => void actions.sendDispatch(itemId)
   },
   settings: {
-    onClose: () => {
-      state.settingsOpen = false
-      topbar.updateMetaAndCounts()
-      quickCapture.sync()
-      renderBoard()
-    },
+    onClose: actions.toggleSettings,
     onSave: () => void actions.saveSettings()
   },
   onSyncPending: (boundPath, boundBot, expectedChangeIds) =>

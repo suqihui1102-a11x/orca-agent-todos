@@ -67,7 +67,8 @@ export const agentTools = [
 function valid(schema: Schema, value: unknown): boolean {
   switch (schema.type) {
     case 'string':
-      return typeof value === 'string' && (!schema.minLength || !!value.trim()) && (!schema.enum || schema.enum.includes(value))
+      return typeof value === 'string' && !/[\uD800-\uDFFF]/u.test(value) &&
+        (!schema.minLength || !!value.trim()) && (!schema.enum || schema.enum.includes(value))
     case 'integer':
       return typeof value === 'number' && Number.isInteger(value) && value >= schema.minimum && value <= schema.maximum
     case 'array':
@@ -92,7 +93,7 @@ type Receipt = { key: string; hash: string; result: ToolResult }
 type Ledger = {
   ledgerId: string
   doc: ParsedTodoDoc
-  commit: (items: TodoItem[], targets: TodoItem[]) => { saved?: Map<string, TodoItem>; conflict?: string }
+  commit: (items: TodoItem[]) => Promise<{ saved?: Map<string, TodoItem>; conflict?: string; warning?: string }>
 }
 
 function summary({ id, rev, section, checked, timestamp, title, source, suggestedBot, links, note }: TodoItem) {
@@ -121,7 +122,7 @@ function listItems(name: string, args: Args, { ledgerId, doc }: Ledger): ToolRes
   }
 }
 
-function addItems(args: Args, { doc, commit }: Ledger): ToolResult {
+async function addItems(args: Args, { doc, commit }: Ledger, receiptBudget: number): Promise<ToolResult> {
   const index = createDedupeIndex(doc.items)
   const added: TodoItem[] = []
   const matches: TodoItem[][] = []
@@ -137,8 +138,11 @@ function addItems(args: Args, { doc, commit }: Ledger): ToolResult {
       index.add(candidate)
     }
   }
-  // 序列化按分区重新排序，回执必须把批内临时 ID 映射到写盘后的真实 ID。
-  const { saved, conflict } = added.length ? commit([...added, ...doc.items], added) : { saved: new Map<string, TodoItem>() }
+  // 最多 20 条固定回执和警告预留 4 KiB，另为每个候选 ID（含序号和两层 JSON 转义）预留 32 字节。
+  const candidates = matches.reduce((count, found) => count + (found.length > 1 ? found.length : 0), 0)
+  if (4096 + candidates * 32 > receiptBudget) return { ok: false, code: 'RESPONSE_LIMIT' }
+  // 分区重排可能改变已有任务的 ID，新增和查重回执都取写盘后的映射。
+  const { saved, conflict, warning } = added.length ? await commit([...added, ...doc.items]) : { saved: new Map<string, TodoItem>(), warning: undefined }
   if (!saved) return { ok: false, code: 'WRITE_CONFLICT', message: conflict ?? 'Save failed' }
   const resolve = (item: TodoItem) => saved.get(item.id) ?? item
   let next = 0
@@ -151,10 +155,10 @@ function addItems(args: Args, { doc, commit }: Ledger): ToolResult {
     const item = resolve(found[0])
     return { status: item.checked ? 'already_done' : 'duplicate', matchedId: item.id }
   })
-  return { ok: true, results }
+  return { ok: true, results, ...(warning ? { warning } : {}) }
 }
 
-function editItem(name: string, args: Args, { doc, commit }: Ledger): ToolResult {
+async function editItem(name: string, args: Args, { doc, commit }: Ledger): Promise<ToolResult> {
   const existing = doc.items.find((item) => item.id === args.id)
   if (!existing) return { ok: false, code: 'NOT_FOUND' }
   if (args.expectedRev !== existing.rev) return { ok: false, code: 'REV_CONFLICT', latest: summary(existing) }
@@ -172,17 +176,24 @@ function editItem(name: string, args: Args, { doc, commit }: Ledger): ToolResult
         attachmentLinks: args.patch.appendLinks && [...(existing.attachmentLinks ?? []), ...args.patch.appendLinks]
       })
   if (!outcome.items) return { ok: false, code: 'INVALID_ARGUMENTS', message: outcome.error ?? 'Invalid input' }
-  const target = outcome.items.find((item) => item.id === id)!
-  const result = commit(outcome.items, [target])
+  const result = await commit(outcome.items)
   const saved = result.saved?.get(id)
-  return saved ? { ok: true, id: saved.id, rev: saved.rev } : { ok: false, code: 'WRITE_CONFLICT', message: result.conflict ?? 'Save failed' }
+  return saved
+    ? { ok: true, id: saved.id, rev: saved.rev, ...(result.warning ? { warning: result.warning } : {}) }
+    : { ok: false, code: 'WRITE_CONFLICT', message: result.conflict ?? 'Save failed' }
+}
+
+export function isReadOnlyTool(name: string): boolean {
+  return name === 'agent_todos_list' || name === 'agent_todos_search' || name === 'agent_todos_get'
 }
 
 export function createAgentTools(orca: OrcaWorkerApi) {
   const storageKey = 'agentWriteReceipts'
   let receipts: Receipt[] | undefined
-  return async function call(name: string, input: unknown, access: AgentAccess, read: () => Ledger): Promise<ToolResult> {
-    const writes = !['agent_todos_list', 'agent_todos_search', 'agent_todos_get'].includes(name)
+  return async function call(
+    name: string, input: unknown, access: AgentAccess, read: () => Ledger, receiptBudget = Infinity
+  ): Promise<ToolResult> {
+    const writes = !isReadOnlyTool(name)
     if (access === 'off' || (writes && access !== 'read-write')) return { ok: false, code: 'ACCESS_DENIED' }
     const tool = agentTools.find((t) => t.name === name)
     if (!tool) return { ok: false, code: 'UNKNOWN_TOOL' }
@@ -205,16 +216,16 @@ export function createAgentTools(orca: OrcaWorkerApi) {
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value))
     const prior = receipts!.find((r) => r.key === key)
-    if (prior) return prior.hash === hash ? prior.result : { ok: false, code: 'REQUEST_ID_CONFLICT' }
+    if (prior) return prior.hash === hash ? { ...prior.result } : { ok: false, code: 'REQUEST_ID_CONFLICT' }
     if (ledger.doc.hasUnclosedFence) return { ok: false, code: 'WRITE_CONFLICT', message: 'Unclosed Markdown fence.' }
-    const result = name === 'agent_todos_add' ? addItems(args, ledger) : editItem(name, args, ledger)
+    const result = name === 'agent_todos_add' ? await addItems(args, ledger, receiptBudget) : await editItem(name, args, ledger)
     if (!result.ok) return result
     receipts = [...receipts!.slice(-49), { key, hash, result }]
     try {
       await orca.storage.set(storageKey, receipts)
     } catch {
-      result.warning = 'Receipt saved in memory only. Do not resend after restart.'
+      result.warning = ['Receipt saved in memory only. Do not resend after restart.', result.warning].filter(Boolean).join(' ')
     }
-    return result
+    return { ...result }
   }
 }

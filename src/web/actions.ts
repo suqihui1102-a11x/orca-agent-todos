@@ -1,5 +1,5 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
-import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
+import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type SaveSettingsInput, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
 import { deriveBoardView, initialDispatchTarget, parseQuickCapture, resolveItemChatTarget } from './selectors'
 import {
   createDefaultCollapsedSections,
@@ -253,6 +253,15 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
+  function initSettingsDraft(board: TodoBoard): void {
+    const { todoFilePath, defaultBot, language, agentAccess, notifyOnUrgent, pollIntervalSec } = board.config
+    state.settingsDraft = { todoFilePath, defaultBot, language, agentAccess, notifyOnUrgent, pollIntervalSec }
+    state.settingsTouched = new Set()
+    if (board.accessBlocked) state.settingsTouched.add('agentAccess')
+    state.settingsBaseline = { ...state.settingsDraft }
+    state.settingsBaselineFilePath = board.filePath
+  }
+
   /** 统一快照写入门禁：严格校验单调 snapshotVersion 与请求序号，彻底阻止旧文件迟到响应覆盖当前面板 */
   function acceptSnapshot(next: TodoBoard, reqSeq?: number): boolean {
     if (reqSeq !== undefined && reqSeq < state.loadReqSeq) return false
@@ -264,6 +273,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       state.lastAppliedVersion = nextVer
     }
     state.board = next
+    if (state.settingsOpen && !state.settingsBaseline) initSettingsDraft(next)
     syncQuickCaptureForPath(next.filePath)
     ui.updateTopbar()
     ui.syncQuickCapture()
@@ -406,6 +416,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       return
     }
 
+    if (state.settingsOpen && !state.settingsBaseline) {
+      initSettingsDraft(nextBoard)
+      ui.renderBoard()
+      return
+    }
     syncDispatchAfterDiscovery(prevBoard, nextBoard)
 
     const typingInlineNote =
@@ -442,7 +457,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
     stashCurrentDraft()
     state.creating = true
-    state.settingsOpen = false
+    closeSettings()
     state.triageMode = false
     state.editingId = null
     state.editingRev = ''
@@ -478,11 +493,20 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.renderBoard()
   }
 
+  function closeSettings(): void {
+    state.settingsOpen = false
+    state.settingsTouched = undefined
+    state.settingsBaseline = undefined
+    state.settingsBaselineFilePath = undefined
+  }
+
   function toggleSettings(): void {
-    if (!state.settingsOpen) {
+    if (state.settingsOpen) closeSettings()
+    else {
       stashCurrentDraft()
+      state.settingsOpen = true
+      if (state.board) initSettingsDraft(state.board)
     }
-    state.settingsOpen = !state.settingsOpen
     state.creating = false
     state.editingId = null
     state.editingItemSnapshot = null
@@ -490,16 +514,6 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.editConflictCrossFile = false
     state.dispatchId = null
     state.menuOpenId = null
-    if (state.settingsOpen && state.board) {
-      state.settingsDraft = {
-        todoFilePath: state.board.config.todoFilePath,
-        defaultBot: state.board.config.defaultBot,
-        language: state.board.config.language,
-        agentAccess: state.board.config.agentAccess,
-        notifyOnUrgent: state.board.config.notifyOnUrgent,
-        pollIntervalSec: state.board.config.pollIntervalSec
-      }
-    }
     ui.updateTopbar()
     ui.syncQuickCapture()
     ui.renderBoard()
@@ -517,7 +531,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.editConflictCrossFile = false
     state.draftFilePath = filePath
     state.creating = false
-    state.settingsOpen = false
+    closeSettings()
     state.triageMode = false
     state.dispatchId = null
     state.menuOpenId = null
@@ -596,7 +610,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.editConflict = null
     state.editConflictCrossFile = false
     state.creating = false
-    state.settingsOpen = false
+    closeSettings()
     state.menuOpenId = null
     state.confirmDelete = null
     state.dispatchIntentTouched = false
@@ -1188,26 +1202,32 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   async function saveSettings(): Promise<void> {
-    if (state.busy) return
+    const baseline = state.settingsBaseline
+    if (state.busy || !baseline) return
     state.busy = true
     ui.renderBoard()
     try {
-      const next = await orca.plugin.request('todos.saveSettings', {
-        todoFilePath: state.settingsDraft.todoFilePath,
-        defaultBot: state.settingsDraft.defaultBot,
-        language: state.settingsDraft.language,
-        agentAccess: state.settingsDraft.agentAccess,
-        notifyOnUrgent: state.settingsDraft.notifyOnUrgent,
-        pollIntervalSec: state.settingsDraft.pollIntervalSec
-      })
-      acceptSnapshot(next)
-      state.settingsOpen = false
+      // 请求失败时部分字段可能已经落盘，改回原值也要重提这些字段。
+      const touched = state.settingsTouched ??= new Set()
+      const keys = Object.keys(state.settingsDraft) as (keyof typeof baseline)[]
+      for (const key of keys) {
+        if (state.settingsDraft[key] !== baseline[key]) touched.add(key)
+      }
+      const changes: SaveSettingsInput = Object.fromEntries([...touched].map((key) => [key, state.settingsDraft[key]]))
+      if (changes.todoFilePath === undefined && (changes.agentAccess !== undefined || changes.defaultBot !== undefined)) {
+        changes.expectedFilePath = state.settingsBaselineFilePath
+      } else if (changes.todoFilePath !== undefined && changes.agentAccess === undefined) {
+        changes.expectedAgentAccess = baseline.agentAccess
+      }
+      const next = await orca.plugin.request('todos.saveSettings', changes)
+      const saved = applyBoardResponse(next)
+      closeSettings()
       ui.invalidateTopbarLocale()
       ui.renderTopbar()
       ui.syncQuickCapture()
       ui.renderBoard()
       ui.renderToast()
-      showToast({ message: t().toastSettingsSaved })
+      if (saved) showToast({ message: t().toastSettingsSaved })
     } catch (e) {
       showToast({ message: `Settings save failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
     } finally {
@@ -1405,7 +1425,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       stashCurrentDraft()
       state.creating = false
       state.editingId = null
-      state.settingsOpen = false
+      closeSettings()
       state.menuOpenId = null
       state.dispatchId = null
       state.triageIndex = 0

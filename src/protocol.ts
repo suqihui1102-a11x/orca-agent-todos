@@ -60,6 +60,19 @@ export type PendingChange = {
   summary: string
   itemId?: string
   previousItemId?: string
+  previousRev?: string
+  afterRev?: string
+  /** 记录产生时的封链纪元，用于隔离跨非面板换位前后的备注归属。 */
+  editEpoch?: number
+  /** 经由非面板提交改名或删改后，该条记录对应任务当前的实时 ID（已删除时为空字符串）及生效纪元。 */
+  noteOwnerId?: string
+  noteEpoch?: number
+  /** 已持久化到本条记录的封链批次 ID，防止写盘超时重放时重复换位。 */
+  sealIds?: string[]
+  /** 跨编辑合并清空 previousItemId 后，仍需透传的早期未撤回备注记录 ID。 */
+  carriedNoteId?: string
+  /** 删除记录若被同种子顺移的幸存任务立即占回原 ID，记下该幸存任务的 rev 以精确区分外部删改与重号占位。 */
+  reoccupiedRev?: string
   kind?: 'add' | 'update' | 'move' | 'complete' | 'reopen' | 'delete'
   section?: TodoSection
   title?: string
@@ -67,6 +80,8 @@ export type PendingChange = {
   notePreview?: string
   /** 队首之前有因容量限制丢弃的编辑，随批量回执一起清除。 */
   overflow?: boolean
+  overflowGeneration?: number
+  overflowOnly?: true
 }
 
 export type AgentAccess = 'read-write' | 'read' | 'off'
@@ -109,6 +124,8 @@ export type TodoBoard = {
   lastMutatedChangeId?: string
   conflict?: string
   configWarning?: string
+  /** 权限撤销写入失败导致本地强制熔断为 off，需用户在设置中显式确认。 */
+  accessBlocked?: boolean
   storageError?: string
   error?: string
 }
@@ -203,6 +220,8 @@ export type OpenChatResult = {
 }
 
 export type SaveSettingsInput = {
+  expectedAgentAccess?: AgentAccess
+  expectedFilePath?: string
   agentAccess?: AgentAccess
   todoFilePath?: string
   defaultBot?: string

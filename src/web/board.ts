@@ -525,7 +525,8 @@ export function createBoardController(
 
     const pending = board?.pendingChanges ?? []
     if (pending.length > 0) {
-      const latest = pending[pending.length - 1]
+      const realPending = pending.filter((p) => !p.overflowOnly)
+      const latest = realPending.at(-1)
       const expectedChangeIds = pending.map((p) => p.id)
       const banner = el(
         'div',
@@ -533,9 +534,9 @@ export function createBoardController(
         el(
           'div',
           { class: 'sync-banner-text' },
-          el('div', { style: 'font-weight:600;' }, s.pendingTitle(pending.length)),
-          board?.pendingOverflow ? el('div', { class: 'sync-banner-sub' }, s.pendingOverflow) : null,
-          el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary))
+          el('div', { style: 'font-weight:600;' }, latest ? s.pendingTitle(realPending.length) : s.pendingOverflow),
+          latest && board?.pendingOverflow ? el('div', { class: 'sync-banner-sub' }, s.pendingOverflow) : null,
+          latest ? el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary)) : null
         ),
         el(
           'div',

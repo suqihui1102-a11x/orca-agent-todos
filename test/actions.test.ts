@@ -1,10 +1,12 @@
 import { assert, test } from 'orca/testing'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
-import { createQuickCaptureController } from '../src/web/board'
+import { createBoardController, createQuickCaptureController, type BoardHandlers } from '../src/web/board'
+import { getStrings } from '../src/i18n'
 import { buildCard, type CardHandlers } from '../src/web/card'
 import { buildEditorForm, type EditorHandlers } from '../src/web/editor'
 import { createInitialState } from '../src/web/state'
+import { createTopbarController } from '../src/web/topbar'
 
 function makeBoard(overrides: Partial<TodoBoard> = {}): TodoBoard {
   return {
@@ -673,6 +675,10 @@ test('v0.6: a closed item chat updates the open drawer without retrying or losin
 
 // 只模拟控件、焦点与事件，卡片和编辑器均走实际构造函数。
 class TestControl extends EventTarget {
+  style = {}
+  textContent = ''
+  id = ''
+  disabled = false
   className = ''
   value = ''
   placeholder = ''
@@ -680,7 +686,7 @@ class TestControl extends EventTarget {
   classList = { toggle: () => undefined }
   constructor(readonly tag: string) { super() }
   setAttribute(name: string, value: string) {
-    if (name === 'value' || name === 'placeholder') this[name] = value
+    if (name === 'value' || name === 'placeholder' || name === 'id') this[name] = value
   }
   append(...nodes: TestControl[]) { this.children.push(...nodes) }
   replaceChildren(...nodes: TestControl[]) { this.children = nodes }
@@ -708,7 +714,8 @@ function panelFixture(
       return node
     },
     createElementNS: () => new TestControl('svg'),
-    createTextNode: () => new TestControl('text')
+    createDocumentFragment: () => new TestControl('fragment'),
+    createTextNode: (textContent: string) => Object.assign(new TestControl('text'), { textContent })
   }
   Object.assign(globals, { orca: { locale: 'en', plugin: { request } }, document: doc, Node: TestControl, HTMLElement: TestControl })
   const state = createInitialState()
@@ -1117,6 +1124,260 @@ test('same-path broadcast preserves composition', async () => {
     a.key('Enter')
     await submitted()
     assert.deepEqual(calls, [{ expectedFilePath: board.filePath, section: 'urgent', title: 'A中', suggestedBot: 'secretary' }])
+  } finally {
+    restore()
+  }
+})
+
+test('settings submit only edits since opening, including explicit access changes', async () => {
+  const saves: unknown[] = []
+  const config = { ...makeBoard().config, agentAccess: 'off' as const, defaultBot: 'other' }
+  const { actions, state, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.saveSettings') saves.push(input)
+    return makeBoard({ config, snapshotVersion: 2 + saves.length })
+  })
+  try {
+    actions.toggleSettings()
+    state.settingsDraft.pollIntervalSec = 30
+    actions.handleBoardBroadcast(makeBoard({ config, snapshotVersion: 2 }))
+    await actions.saveSettings()
+    actions.toggleSettings()
+    state.settingsDraft.agentAccess = 'read'
+    await actions.saveSettings()
+    assert.deepEqual(saves, [{ pollIntervalSec: 30 }, { agentAccess: 'read', expectedFilePath: config.resolvedFilePath }])
+  } finally {
+    restore()
+  }
+})
+
+test('access draft keeps the original ledger across broadcasts and a conflict closes the drawer', async () => {
+  const saves: unknown[] = []
+  const next = makeBoard({ snapshotVersion: 2, filePath: '/tmp/ledger-B.md' })
+  next.config = { ...next.config, todoFilePath: next.filePath, resolvedFilePath: next.filePath, agentAccess: 'off' }
+  const conflict = 'Reopen Settings to confirm access.'
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    return { ...next, snapshotVersion: 3, conflict, updatedAt: 'latest' }
+  })
+  try {
+    const original = state.board!.filePath
+    actions.toggleSettings()
+    state.settingsDraft.agentAccess = 'read'
+    actions.handleBoardBroadcast(next)
+    await actions.saveSettings()
+    assert.deepEqual(saves, [{ agentAccess: 'read', expectedFilePath: original }])
+    assert.equal(state.toast?.message, conflict)
+    assert.equal(state.board?.updatedAt, 'latest')
+    assert.equal(state.settingsOpen, false)
+    assert.equal(state.settingsBaseline, undefined)
+    assert.equal(state.settingsBaselineFilePath, undefined)
+    actions.toggleSettings()
+    assert.equal(state.settingsDraft.agentAccess, 'off')
+    assert.equal(state.settingsBaselineFilePath, next.filePath)
+    state.settingsDraft.todoFilePath = original
+    state.settingsDraft.agentAccess = 'read'
+    await actions.saveSettings()
+    assert.deepEqual(saves[1], { todoFilePath: original, agentAccess: 'read' })
+  } finally {
+    restore()
+  }
+})
+
+test('Settings stays disabled before load and an early drawer hydrates from either first snapshot', async () => {
+  const board = makeBoard()
+  board.config.agentAccess = 'off'
+  const saves: unknown[] = []
+  const { controls, restore } = panelFixture(async (method, input) => {
+    if (method === 'todos.saveSettings') saves.push(input)
+    return board
+  })
+  try {
+    for (const first of ['load', 'broadcast']) {
+      const state = createInitialState()
+      const noop = () => undefined
+      const mount = Object.assign(document.createElement('div'), {
+        querySelector: (selector: string) => selector === '#settings-btn' ? controls.filter((c) => c.id === 'settings-btn').at(-1) : null
+      })
+      const topbar = createTopbarController(mount, state, {
+        onNew: noop, onRefresh: noop, onOpenFile: noop, onToggleSettings: noop, onToggleTriage: noop,
+        onTabChange: noop, onChipChange: noop, onSearchChange: noop, onBotFilterChange: noop
+      })
+      let renderedAccess = ''
+      const actions = dispatchActions(state, {
+        renderTopbar: topbar.ensure, updateTopbar: topbar.updateMetaAndCounts,
+        renderBoard: () => { renderedAccess = state.settingsDraft.agentAccess }
+      })
+      topbar.ensure()
+      assert.equal(mount.querySelector<HTMLButtonElement>('#settings-btn')?.disabled, true)
+      const loading = first === 'load' ? actions.loadBoard() : undefined
+      actions.toggleSettings()
+      if (loading) await loading
+      else actions.handleBoardBroadcast(board)
+      assert.equal(mount.querySelector<HTMLButtonElement>('#settings-btn')?.disabled, false)
+      assert.equal(renderedAccess, 'off')
+      assert.equal(state.settingsBaselineFilePath, board.filePath)
+      assert.deepEqual(state.settingsBaseline, state.settingsDraft)
+      state.settingsDraft.agentAccess = 'read'
+      await actions.saveSettings()
+    }
+    assert.deepEqual(saves, Array(2).fill({ agentAccess: 'read', expectedFilePath: board.filePath }))
+  } finally {
+    restore()
+  }
+})
+
+test('path-only settings carry the original access even after another panel changes it', async () => {
+  const saves: unknown[] = []
+  const changed = makeBoard({ snapshotVersion: 3 })
+  const { state, actions, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    return { ...changed, conflict: 'Access changed' }
+  })
+  try {
+    actions.handleBoardBroadcast(makeBoard({
+      snapshotVersion: 2, config: { ...changed.config, agentAccess: 'off' }
+    }))
+    actions.toggleSettings()
+    state.settingsDraft.todoFilePath = '/tmp/new.md'
+    actions.handleBoardBroadcast(changed)
+    await actions.saveSettings()
+    assert.deepEqual(saves, [{ todoFilePath: '/tmp/new.md', expectedAgentAccess: 'off' }])
+    assert.equal(state.toast?.message, 'Access changed')
+    assert.equal(state.settingsOpen, false)
+  } finally {
+    restore()
+  }
+})
+
+test('pending banner counts only real edits and preserves sync and clear actions for notices', () => {
+  const { state, controls, restore } = panelFixture(async () => undefined)
+  const notice = { id: 'ovf_3', at: '', summary: 'Earlier edits truncated', overflowOnly: true as const,
+    overflow: true, overflowGeneration: 3 }
+  const edit = { id: 'edit', at: '', summary: 'Real edit' }
+  const sync: unknown[] = []
+  const clear: string[] = []
+  try {
+    const board = createBoardController(document.createElement('div'), document.createElement('div'), state, {
+      onSyncPending: (path, bot, ids) => { sync.push([path, bot, ids]) },
+      onClearPending: (path) => { clear.push(path) }
+    } as BoardHandlers)
+    for (const language of ['en', 'zh-CN'] as const) {
+      const s = getStrings(language)
+      for (const pendingChanges of [[notice], [edit, notice]]) {
+        state.board = makeBoard({ items: [], totalItems: 0, pendingChanges, pendingOverflow: true,
+          config: { ...makeBoard().config, language } })
+        board.render(s)
+        const [text, buttons] = controls.filter((node) => node.className === 'sync-banner').at(-1)!.children
+        assert.deepEqual(text.children.map((node) => node.children[0].textContent),
+          pendingChanges.length === 1 ? [s.pendingOverflow] : [s.pendingTitle(1), s.pendingOverflow, s.pendingLatest(edit.summary)])
+        buttons.children[0].dispatchEvent(new Event('click'))
+        buttons.children[1].dispatchEvent(new Event('click'))
+        assert.deepEqual(sync.at(-1), [state.board.filePath, state.board.effectiveDefaultBot, pendingChanges.map((c) => c.id)])
+        assert.equal(clear.at(-1), state.board.filePath)
+      }
+    }
+    assert.equal(clear.length, 4)
+    assert.equal(sync.length, 4)
+  } finally {
+    restore()
+  }
+})
+
+test('retry after a lost settings response resubmits reverted access without touching other settings', async () => {
+  const board = makeBoard({ snapshotVersion: 2 })
+  board.config.agentAccess = 'off'
+  const persisted = { ...board.config }
+  const saves: unknown[] = []
+  const { state, actions, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    Object.assign(persisted, input)
+    if (saves.length === 1) throw new Error('panels.post failed')
+    return { ...board, config: persisted, snapshotVersion: 3 }
+  })
+  try {
+    actions.handleBoardBroadcast(board)
+    actions.toggleSettings()
+    state.settingsDraft.agentAccess = 'read-write'
+    await actions.saveSettings()
+    assert.equal(persisted.agentAccess, 'read-write')
+    assert.ok(state.settingsOpen)
+    assert.match(state.toast?.message ?? '', /panels.post failed/)
+    state.settingsDraft.agentAccess = 'off'
+    await actions.saveSettings()
+    assert.deepEqual(saves, [
+      { agentAccess: 'read-write', expectedFilePath: board.filePath },
+      { agentAccess: 'off', expectedFilePath: board.filePath }
+    ])
+    assert.equal(persisted.agentAccess, 'off')
+    assert.equal(state.settingsTouched, undefined)
+    assert.equal(state.settingsOpen, false)
+  } finally {
+    restore()
+  }
+})
+
+test('a settings warning explicitly confirms local off, and a bot-only edit keeps its opening ledger', async () => {
+  const original = makeBoard({ snapshotVersion: 2, configWarning: 'Agent access blocked locally.', accessBlocked: true })
+  original.config.agentAccess = 'off'
+  const confirmed = { ...original, configWarning: undefined, accessBlocked: undefined, snapshotVersion: 3 }
+  const saves: unknown[] = []
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    return confirmed
+  })
+  try {
+    actions.handleBoardBroadcast(original)
+    actions.toggleSettings()
+    await actions.saveSettings()
+    actions.toggleSettings()
+    state.settingsDraft.defaultBot = 'planner'
+    actions.handleBoardBroadcast(makeBoard({ snapshotVersion: 4, filePath: '/tmp/other.md' }))
+    await actions.saveSettings()
+    assert.deepEqual(saves, [
+      { agentAccess: 'off', expectedFilePath: original.filePath },
+      { defaultBot: 'planner', expectedFilePath: original.filePath }
+    ])
+  } finally {
+    restore()
+  }
+})
+
+test('an unrelated configWarning with read-write does not resubmit agentAccess on poll edit', async () => {
+  const warned = makeBoard({ snapshotVersion: 2, configWarning: 'Settings read warning (defaultBot): timeout' })
+  warned.config.agentAccess = 'read-write'
+  const closed = makeBoard({ snapshotVersion: 3 })
+  closed.config.agentAccess = 'off'
+  const saves: unknown[] = []
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    return closed
+  })
+  try {
+    actions.handleBoardBroadcast(warned)
+    actions.toggleSettings()
+    actions.handleBoardBroadcast(closed)
+    state.settingsDraft.pollIntervalSec = 30
+    await actions.saveSettings()
+    assert.deepEqual(saves, [{ pollIntervalSec: 30 }])
+  } finally {
+    restore()
+  }
+})
+
+test('an agentAccess read warning without accessBlocked does not submit agentAccess: off on poll edit', async () => {
+  const warned = makeBoard({ snapshotVersion: 2, configWarning: 'Settings read warning (agentAccess): timeout' })
+  warned.config.agentAccess = 'off'
+  const saves: unknown[] = []
+  const { actions, state, restore } = panelFixture(async (_, input) => {
+    saves.push(input)
+    return { ...warned, snapshotVersion: 3 }
+  })
+  try {
+    actions.handleBoardBroadcast(warned)
+    actions.toggleSettings()
+    state.settingsDraft.pollIntervalSec = 45
+    await actions.saveSettings()
+    assert.deepEqual(saves, [{ pollIntervalSec: 45 }])
   } finally {
     restore()
   }

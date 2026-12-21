@@ -1,9 +1,12 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DispatchIntent, TodoBoard, TodoItem } from '../protocol'
 import { canonicalAnchor } from './dedupe'
 import { hashText } from './disk'
 
 const MAX_TRACKED_ITEMS = 120
+const MAX_MIGRATIONS = 20
 const MAX_BATCH_SYNC_SENDS = 30
 
 export type SavedChatEntry = {
@@ -21,12 +24,8 @@ export type SavedChatEntry = {
   primaryUrl?: string
 }
 
-export interface ItemChatMeta {
-  title?: string
-  primaryUrl?: string
-}
-
 export type LedgerChatBindings = {
+  appliedMigrations?: string[]
   items: Record<string, Record<string, SavedChatEntry>>
   batchSync: Record<string, { chatId: string; createdAt?: number; updatedAt: number; sendCount?: number }>
 }
@@ -62,6 +61,9 @@ function normalizeBindings(raw: unknown): LedgerChatBindings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
   const rec = raw as Record<string, unknown>
 
+  if (Array.isArray(rec.appliedMigrations)) {
+    out.appliedMigrations = rec.appliedMigrations.filter((id): id is string => typeof id === 'string').slice(-MAX_MIGRATIONS)
+  }
   if (rec.items && typeof rec.items === 'object' && !Array.isArray(rec.items)) {
     for (const [itemId, botMap] of Object.entries(rec.items as Record<string, unknown>)) {
       if (!itemId || !botMap || typeof botMap !== 'object' || Array.isArray(botMap)) continue
@@ -110,24 +112,49 @@ export function uniqueAnchors(items: TodoItem[]): Set<string> {
   return seen
 }
 
-// 记录唯一命中的旧键。同一 Bot 有多个候选时，即使会话相同也不能确定来源。
-function legacyAliases(data: LedgerChatBindings, item: TodoItem, anchors: Set<string>, liveIds: Set<string>) {
-  const urls = new Set(item.links.map((link) => link.url).filter((url) => anchors.has(url)))
-  const aliases = new Map<string, string | null>()
+// 只有同一 Bot、同一唯一链接且版本仍匹配的父键才是延迟清理的副本。
+function currentAlias(entries: Map<string, SavedChatEntry>): string | undefined {
+  const candidates = new Set(entries.keys())
+  for (const child of entries.values()) {
+    if (!child.migratedFrom) continue
+    const parent = entries.get(child.migratedFrom)
+    if (parent && parent.primaryUrl === child.primaryUrl && parent.updatedAt === child.migratedFromUpdatedAt) {
+      candidates.delete(child.migratedFrom)
+    }
+  }
+  return candidates.size === 1 ? candidates.values().next().value : undefined
+}
+
+function itemUrls(item: TodoItem, anchors: Set<string>) {
+  return new Set(item.links.map((link) => link.url).filter((url) => anchors.has(url)))
+}
+
+function legacyAliases(
+  data: LedgerChatBindings, urls: Set<string>,
+  eligible: (id: string, url: string) => boolean
+) {
+  const aliases = new Map<string, Map<string, SavedChatEntry>>()
   if (!urls.size) return aliases
   for (const [id, botMap] of Object.entries(data.items)) {
-    if (id === item.id || liveIds.has(id)) continue
     for (const [bot, entry] of Object.entries(botMap)) {
-      if (!entry.primaryUrl || !urls.has(entry.primaryUrl)) continue
-      aliases.set(bot, aliases.has(bot) ? null : id)
+      if (!entry.primaryUrl || !urls.has(entry.primaryUrl) || !eligible(id, entry.primaryUrl)) continue
+      const entries = aliases.get(bot) ?? new Map<string, SavedChatEntry>()
+      entries.set(id, entry)
+      aliases.set(bot, entries)
     }
   }
   return aliases
 }
 
+function removeBinding(items: LedgerChatBindings['items'], id: string, bot: string) {
+  delete items[id][bot]
+  if (!Object.keys(items[id]).length) delete items[id]
+}
+
 function resolveEntriesForItem(data: LedgerChatBindings, item: TodoItem, anchors: Set<string>, liveIds: Set<string>) {
   const matched: Record<string, SavedChatEntry & { sourceItemId?: string }> = { ...data.items[item.id] }
-  for (const [bot, id] of legacyAliases(data, item, anchors, liveIds)) {
+  for (const [bot, entries] of legacyAliases(data, itemUrls(item, anchors), (id) => !liveIds.has(id))) {
+    const id = currentAlias(entries)
     if (id) matched[bot] ??= { ...data.items[id][bot], sourceItemId: id }
   }
   return matched
@@ -147,12 +174,242 @@ function pruneBindings(b: LedgerChatBindings): LedgerChatBindings {
     .slice(0, MAX_TRACKED_ITEMS)
   const prunedItems: Record<string, Record<string, SavedChatEntry>> = {}
   for (const r of ranked) prunedItems[r.itemId] = r.botMap
-  return { items: prunedItems, batchSync: b.batchSync }
+  return { ...b, items: prunedItems }
+}
+
+type PendingMigration = {
+  id: string
+  moves: [string, string][]
+  refreshes: string[]
+  deleted: Set<string>
+  deletedAnchors: Map<string, Set<string>>
+  inserted: Set<string>
+  prevUrlsById: Map<string, Set<string>>
+  prevAllUrlsById: Map<string, Set<string>>
+  anchors: Set<string>
+  items: Map<string, { id: string; title: string; urls: string[]; allUrls: Set<string> }>
+}
+
+function linksChanged(before: TodoItem, after: TodoItem) {
+  return before.links.length !== after.links.length || before.links.some(({ url }, i) => url !== after.links[i].url)
+}
+
+// 重放只需要变更前的链接归属和提交后的唯一锚点，不保留整份任务正文。
+export function createChatMigration(
+  saved: Map<string, TodoItem>, prevItems: TodoItem[], items: TodoItem[]
+): PendingMigration {
+  const anchors = uniqueAnchors(items)
+  const prevAnchors = uniqueAnchors(prevItems)
+  const moves: [string, string][] = []
+  for (const [id, item] of saved) {
+    if (id !== item.id) moves.push([id, item.id])
+  }
+  const refreshes: string[] = []
+  for (const item of prevItems) {
+    const after = saved.get(item.id)
+    if (after?.id !== item.id) continue
+    // 其他任务增删同一链接，也会改变本任务的唯一锚点。
+    if (linksChanged(item, after) || item.links.some(({ url }) => prevAnchors.has(url) !== anchors.has(url))) {
+      refreshes.push(item.id)
+    }
+  }
+  const kept = new Set(prevItems.map((item) => saved.get(item.id)?.id).filter((id): id is string => !!id))
+  const deletedItems = prevItems.filter((item) => !saved.has(item.id))
+  const deletedAnchors = new Map<string, Set<string>>()
+  for (const item of deletedItems) {
+    const urls = itemUrls(item, prevAnchors)
+    if (urls.size) deletedAnchors.set(item.id, urls)
+  }
+  return {
+    id: randomUUID().slice(0, 12),
+    moves,
+    refreshes,
+    deleted: new Set(deletedItems.map((item) => item.id)),
+    deletedAnchors,
+    inserted: new Set(items.filter((item) => !kept.has(item.id)).map((item) => item.id)),
+    prevUrlsById: new Map(prevItems.map((item) => [item.id, itemUrls(item, anchors)])),
+    prevAllUrlsById: new Map(prevItems.map((item) => [item.id, new Set(item.links.map((link) => link.url))])),
+    anchors,
+    items: new Map(items.map((item) => [item.id, {
+      id: item.id, title: item.title, urls: [...itemUrls(item, anchors)],
+      allUrls: new Set(item.links.map((link) => link.url))
+    }]))
+  }
+}
+
+// 所有来源都从旧快照取，目标键可能正好是另一条待办的来源键。
+function applyMigration(data: LedgerChatBindings, migration: PendingMigration): boolean {
+  if (data.appliedMigrations?.includes(migration.id)) return false
+  const { moves, refreshes, deleted, deletedAnchors, inserted, prevUrlsById, prevAllUrlsById, anchors, items } = migration
+  const old = data.items
+  const baseId = (id: string) => id.replace(/^(td_[0-9a-f]{10})_\d+$/, '$1')
+  // 只有同种子组成员变化（删、增、改名进出）触发后缀顺移时才可能存在占位挤占；纯分区换位或正常改名的存活任务不借出会话。
+  const changedBases = new Set([
+    ...deleted,
+    ...inserted,
+    ...moves.filter(([a, b]) => baseId(a) !== baseId(b)).flatMap(([a, b]) => [a, b])
+  ].map(baseId))
+  const shifted = new Set(moves.filter(([a, b]) => baseId(a) === baseId(b) && changedBases.has(baseId(a))).map(([a]) => a))
+  const sameSeedTargets = new Set(moves.filter(([a, b]) => baseId(a) === baseId(b)).map(([, b]) => b))
+  const shiftedTargets = new Set(moves.filter(([a]) => shifted.has(a)).map(([, b]) => b))
+  // 只有顺移后恰好回到原被占键（id === ownerId）且唯一链接匹配的同种子项，才确认为原任务归位。
+  const canRescueFor = (id: string, ownerId: string) => id === ownerId && shiftedTargets.has(ownerId)
+  const vacated = new Set([...deleted, ...shifted])
+  const affected = new Set([...deleted, ...moves.map(([id]) => id), ...moves.map(([, id]) => id)])
+  if (![...affected, ...refreshes].some((id) => old[id]) && !deletedAnchors.size) return false
+  const next = { ...old }
+  for (const id of affected) delete next[id]
+  const pruneChain = (startId: string, bot: string, startEntry: SavedChatEntry) => {
+    let cur = startEntry
+    const seen = new Set<string>([startId])
+    while (cur.migratedFrom && !seen.has(cur.migratedFrom)) {
+      const parentId = cur.migratedFrom
+      seen.add(parentId)
+      if (prevAllUrlsById.has(parentId) && !deleted.has(parentId)) break
+      const parent = old[parentId]?.[bot]
+      if (!parent || parent.updatedAt !== cur.migratedFromUpdatedAt) break
+      if (next[parentId]?.[bot] === parent) {
+        next[parentId] = { ...next[parentId] }
+        removeBinding(next, parentId, bot)
+      }
+      cur = parent
+    }
+  }
+  // 删除任务时一并清理直接绑定与经由唯一链接关联的已核实迁移链，避免旧键被后续新建同链接任务错误继承。
+  for (const delId of deleted) {
+    for (const [bot, entry] of Object.entries(old[delId] ?? {})) {
+      pruneChain(delId, bot, entry)
+    }
+    const delUrls = deletedAnchors.get(delId)
+    if (!delUrls?.size) continue
+    for (const [bot, entries] of legacyAliases(data, delUrls, (id) => !prevAllUrlsById.has(id))) {
+      if (old[delId]?.[bot]) continue
+      const source = currentAlias(entries)
+      if (!source) continue
+      const entry = entries.get(source)!
+      if (next[source]?.[bot] === entry) {
+        next[source] = { ...next[source] }
+        removeBinding(next, source, bot)
+      }
+      pruneChain(source, bot, entry)
+    }
+  }
+
+  const sameBaseHasUrl = (id: string, url: string, checkRescue = false) => {
+    const base = baseId(id)
+    for (const item of items.values()) {
+      if (baseId(item.id) !== base || !item.allUrls.has(url)) continue
+      if (checkRescue ? !canRescueFor(id, item.id) : !sameSeedTargets.has(item.id)) continue
+      return true
+    }
+    return false
+  }
+  // 旧 ID 被挤占时，唯一链接不属于占位任务的会话只能按链接找回本次顺移方向一致的同种子兄弟任务；纯换位无法确认归属时不自动转交。
+  function eligible(id: string, url: string, ownerId?: string) {
+    const prevUrls = prevUrlsById.get(id)
+    if (!prevUrls) return true
+    if (!vacated.has(id) || prevUrls.has(url)) return false
+    return ownerId ? canRescueFor(id, ownerId) : sameBaseHasUrl(id, url, true)
+  }
+  const hasVerifiedTargetBinding = (target: string, item: { id: string; urls: string[]; allUrls: Set<string> }) => {
+    if (!prevAllUrlsById.has(target)) {
+      for (const entry of Object.values(old[target] ?? {})) {
+        if (entry.primaryUrl && item.allUrls.has(entry.primaryUrl)) return true
+      }
+    }
+    return item.urls.length > 0 && legacyAliases(data, new Set(item.urls), (k, url) => eligible(k, url, item.id)).size > 0
+  }
+  const unverified = new Set<string>()
+  const unverifiedOwners = new Set<string>()
+  for (const [id, target] of moves) {
+    if (!old[id]) continue
+    const item = items.get(target)!
+    const entries = Object.entries(old[id])
+    const sourceHasMismatch = entries.some(([, e]) => !!(e.primaryUrl && !prevAllUrlsById.get(id)?.has(e.primaryUrl)))
+    // 同种子顺移且来源存在链接失配时，先保护目标键上未失配的孤立绑定，避免被已删除任务的失配会话覆盖。
+    if (shifted.has(id) && sourceHasMismatch && !prevAllUrlsById.has(target) && old[target]) {
+      for (const [tBot, tEntry] of Object.entries(old[target])) {
+        if (tEntry.primaryUrl && !item.allUrls.has(tEntry.primaryUrl)) continue
+        if (tEntry.primaryUrl && anchors.has(tEntry.primaryUrl)) continue
+        next[target] ??= {}
+        next[target][tBot] = normalizeEntry({ ...tEntry, title: item.title, primaryUrl: item.urls[0] })
+      }
+    }
+    for (const [bot, entry] of entries) {
+      const verifiedSource = !!(entry.primaryUrl && prevAllUrlsById.get(id)?.has(entry.primaryUrl))
+      const mismatch = !!(entry.primaryUrl && !verifiedSource)
+      const displaced = shifted.has(id) && mismatch
+      const swapAmbiguous = !displaced && baseId(id) === baseId(target) && mismatch && sameBaseHasUrl(id, entry.primaryUrl!)
+      const unprovenShift = shifted.has(id) && !verifiedSource
+      // 同种子顺移或同种子换位且旧链接落在兄弟任务上时，来源绑定归属不明一律停迁，顺移场景再由唯一锚点找回。
+      if (displaced || swapAmbiguous) continue
+      const targetEntry = unprovenShift && !prevAllUrlsById.has(target) ? old[target]?.[bot] : undefined
+      if (targetEntry?.primaryUrl && item.allUrls.has(targetEntry.primaryUrl) && !anchors.has(targetEntry.primaryUrl)) {
+        next[target] ??= {}
+        next[target][bot] = normalizeEntry({ ...targetEntry, title: item.title, primaryUrl: item.urls[0] })
+        continue
+      }
+      if (unprovenShift && (hasVerifiedTargetBinding(target, item) || (!prevAllUrlsById.has(target) && !!old[target]))) continue
+      next[target] ??= {}
+      next[target][bot] = normalizeEntry({ ...entry, title: item.title, primaryUrl: item.urls[0] })
+      if (unprovenShift) {
+        unverified.add(`${target}\0${bot}`)
+        unverifiedOwners.add(target)
+      }
+    }
+  }
+
+  for (const id of refreshes) {
+    if (!old[id]) continue
+    const primaryUrl = items.get(id)!.urls[0]
+    for (const [bot, entry] of Object.entries(old[id])) {
+      if (entry.primaryUrl === primaryUrl || (entry.primaryUrl && !prevAllUrlsById.get(id)?.has(entry.primaryUrl))) continue
+      if (next[id] === old[id]) next[id] = { ...old[id] }
+      next[id][bot] = normalizeEntry({ ...entry, primaryUrl })
+    }
+  }
+
+  const affectedUrls = new Set<string>()
+  for (const id of affected) {
+    for (const { primaryUrl } of Object.values(old[id] ?? {})) {
+      if (primaryUrl && anchors.has(primaryUrl) && eligible(id, primaryUrl)) affectedUrls.add(primaryUrl)
+    }
+  }
+  for (const owner of items.values()) {
+    if (!owner.urls.some((url) => affectedUrls.has(url)) && !unverifiedOwners.has(owner.id)) continue
+    const primaryUrl = owner.urls[0]
+    for (const [bot, entries] of legacyAliases(data, new Set(owner.urls), (id, url) => eligible(id, url, owner.id))) {
+      const replace = unverified.has(`${owner.id}\0${bot}`)
+      if (!replace && ![...entries.keys()].some((id) => affected.has(id))) continue
+      const source = currentAlias(entries)
+      // 被覆盖的是独立候选时，不能让剩余旧键变成唯一匹配。只清理旧快照中的同组条目。
+      for (const [id, entry] of entries) {
+        if (next[id]?.[bot] !== entry) continue
+        next[id] = { ...next[id] }
+        removeBinding(next, id, bot)
+      }
+      if (!source) {
+        if (replace && next[owner.id]?.[bot]) removeBinding(next, owner.id, bot)
+        continue
+      }
+      if (next[owner.id]?.[bot] && !replace) continue
+      const entry = entries.get(source)!
+      next[owner.id] = {
+        ...next[owner.id],
+        [bot]: normalizeEntry({ ...entry, title: owner.title, primaryUrl })
+      }
+    }
+  }
+  if (isDeepStrictEqual(next, old)) return false
+  data.items = next
+  data.appliedMigrations = [...(data.appliedMigrations ?? []).slice(1 - MAX_MIGRATIONS), migration.id]
+  return true
 }
 
 /** 持久化管理「待办/批量同步 ↔ Bot 独立会话 ID」绑定，空闲轮询零 storage.get */
 export function createDispatchChatStore(orca: OrcaWorkerApi) {
   const cache = new Map<string, LedgerChatBindings>()
+  const failedSyncChats = new Set<string>()
 
   function invalidateCache(ledgerPath?: string): void {
     if (ledgerPath) cache.delete(chatStorageKey(ledgerPath))
@@ -160,27 +417,76 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
   }
 
   const writes = new Map<string, Promise<void>>()
+  const pendingMigrations = new Map<string, PendingMigration[]>()
 
-  async function read(ledgerPath: string, useCache = false): Promise<LedgerChatBindings> {
-    const key = chatStorageKey(ledgerPath)
-    await writes.get(key)
-    if (useCache && cache.has(key)) return cache.get(key)!
-    const data = normalizeBindings(await orca.storage.get(key))
-    if (!writes.has(key)) cache.set(key, data)
-    return data
+  function replay(ledgerPath: string, data: LedgerChatBindings): boolean {
+    const pending = pendingMigrations.get(ledgerPath)
+    if (!pending) return false
+    // 先核对持久化回执，不能把本次内存重放生成的 ID 当作写入成功。
+    // 同一台账按序写入，最后一条已确认回执之前的空操作也已完成。
+    let start = pending.length
+    while (start && !data.appliedMigrations?.includes(pending[start - 1].id)) start--
+    if (start) pending.splice(0, start)
+    if (!pending.length) {
+      pendingMigrations.delete(ledgerPath)
+      return false
+    }
+    let changed = false
+    for (const migration of pending) {
+      if (applyMigration(data, migration)) changed = true
+    }
+    return changed
   }
 
-  // 仅读改写持有同一台账的队列。读失败不得用空数据覆盖持久化记录。
-  async function update(ledgerPath: string, mutate: (data: LedgerChatBindings) => boolean): Promise<void> {
+  async function read(
+    ledgerPath: string, options: { useCache?: boolean; allowCachedOnError?: boolean } = {}
+  ): Promise<LedgerChatBindings> {
+    const key = chatStorageKey(ledgerPath)
+    await writes.get(key)
+    let data = options.useCache ? cache.get(key) : undefined
+    if (!data) {
+      try {
+        data = normalizeBindings(await orca.storage.get(key))
+        if (!writes.has(key)) cache.set(key, data)
+      } catch (e) {
+        data = options.allowCachedOnError ? cache.get(key) : undefined
+        if (!data) throw e
+      }
+    }
+    // 缓存只存已落盘的快照，避免重复读取时再次交换 ID。
+    if (!pendingMigrations.has(ledgerPath)) return data
+    const view = { ...data }
+    replay(ledgerPath, view)
+    return view
+  }
+
+  // 失败迁移在释放队列前入队，之后的写入必须先重放，不能用空数据覆盖持久化记录。
+  async function update(
+    ledgerPath: string, change: PendingMigration | ((data: LedgerChatBindings) => boolean)
+  ): Promise<void> {
     const key = chatStorageKey(ledgerPath)
     const op = (writes.get(key) ?? Promise.resolve()).then(async () => {
       const data = normalizeBindings(await orca.storage.get(key))
-      if (!mutate(data)) return
+      if (typeof change !== 'function') cache.set(key, { ...data })
+      else if (pendingMigrations.has(ledgerPath)) cache.set(key, structuredClone(data))
+      const hadPending = replay(ledgerPath, data)
+      const changed = typeof change === 'function' ? change(data) : applyMigration(data, change)
+      if (!changed && !hadPending) {
+        pendingMigrations.delete(ledgerPath)
+        return
+      }
       const next = pruneBindings(data)
       await orca.storage.set(key, next)
+      pendingMigrations.delete(ledgerPath)
       cache.set(key, next)
     })
-    const tail = op.catch(() => undefined)
+    const tail = op.catch(() => {
+      if (typeof change !== 'function' && (change.moves.length || change.deleted.size || change.refreshes.length)) {
+        const pending = pendingMigrations.get(ledgerPath) ?? []
+        pending.push(change)
+        pendingMigrations.set(ledgerPath, pending)
+      }
+    })
     writes.set(key, tail)
     try {
       await op
@@ -204,7 +510,8 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     const deferPrune = options.deferPrune || !liveIds.has(item.id)
     await update(ledgerPath, (data) => {
       const exact = data.items[item.id]?.[bot]
-      const candidate = legacyAliases(data, item, anchors, liveIds).get(bot)
+      const aliases = legacyAliases(data, itemUrls(item, anchors), (id) => id !== item.id && !liveIds.has(id)).get(bot)
+      const candidate = aliases && currentAlias(aliases)
       // 延迟清理只认实际迁移过的版本，旧键有新派发时保留。
       const aliasId = candidate && (!exact || (exact.migratedFrom === candidate &&
         exact.migratedFromUpdatedAt === data.items[candidate][bot].updatedAt)) ? candidate : undefined
@@ -227,26 +534,38 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
         chatIds: [...chatIds], itemNumbers: [...itemNumbers],
         lastDispatchedAt: now, ...(intent ? { lastIntent: intent } : {})
       }
-      if (aliasId && !deferPrune) {
-        delete data.items[aliasId][bot]
-        if (!Object.keys(data.items[aliasId]).length) delete data.items[aliasId]
+      if (aliasId && aliases && !deferPrune) {
+        for (const id of aliases.keys()) removeBinding(data.items, id, bot)
       }
       return true
     })
   }
 
-  async function migrateItemChats(ledgerPath: string, oldId: string, newId: string, meta: ItemChatMeta): Promise<void> {
-    await update(ledgerPath, (data) => {
-      const prevMap = data.items[oldId]
-      if (!prevMap) return false
-      const merged = data.items[newId] ?? {}
-      for (const [bot, entry] of Object.entries(prevMap)) {
-        if (!merged[bot] || entry.updatedAt >= merged[bot].updatedAt) merged[bot] = normalizeEntry({ ...entry, ...meta })
-      }
-      data.items[newId] = merged
-      delete data.items[oldId]
-      return true
+  function needsMigration(saved: Map<string, TodoItem>, prevItems: TodoItem[], items: TodoItem[]) {
+    return prevItems.length !== items.length || prevItems.some((item) => {
+      const after = saved.get(item.id)
+      return after?.id !== item.id || linksChanged(item, after)
     })
+  }
+
+  // 队列满时，下一次变更 ID 或链接前必须先落盘。
+  function flushIfFull(ledgerPath: string, saved: Map<string, TodoItem>, prevItems: TodoItem[], items: TodoItem[]) {
+    if ((pendingMigrations.get(ledgerPath)?.length ?? 0) >= MAX_MIGRATIONS && needsMigration(saved, prevItems, items)) {
+      return update(ledgerPath, () => false)
+    }
+  }
+
+  async function migrateItemChats(
+    ledgerPath: string,
+    saved: Map<string, TodoItem>,
+    prevItems: TodoItem[],
+    items: TodoItem[]
+  ): Promise<void> {
+    if (!needsMigration(saved, prevItems, items)) {
+      if (pendingMigrations.has(ledgerPath)) await update(ledgerPath, () => false)
+      return
+    }
+    await update(ledgerPath, createChatMigration(saved, prevItems, items))
   }
 
   async function clearItemChat(ledgerPath: string, itemId: string, bot: string, chatId: string): Promise<void> {
@@ -266,7 +585,8 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
   async function getBatchSyncChat(ledgerPath: string, bot: string): Promise<string> {
     const entry = (await read(ledgerPath)).batchSync[bot]
     const now = Date.now()
-    if (!entry || new Date(entry.createdAt ?? entry.updatedAt).toDateString() !== new Date(now).toDateString() ||
+    if (!entry || failedSyncChats.has(JSON.stringify([ledgerPath, bot, entry.chatId])) ||
+        new Date(entry.createdAt ?? entry.updatedAt).toDateString() !== new Date(now).toDateString() ||
         (entry.sendCount ?? 1) >= MAX_BATCH_SYNC_SENDS) return ''
     return entry.chatId
   }
@@ -282,6 +602,10 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
         sendCount: reuse ? (prev.sendCount ?? 1) + 1 : 1
       }
       return true
+    }).catch((e) => {
+      // 消息已送达但计数未落盘，本进程不再复用该会话。
+      failedSyncChats.add(JSON.stringify([ledgerPath, bot, chatId]))
+      throw e
     })
   }
 
@@ -290,7 +614,7 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     items: TodoItem[],
     options: { useCache?: boolean } = {}
   ): Promise<Pick<TodoBoard, 'itemChats' | 'lastDispatches'>> {
-    const data = await read(ledgerPath, options.useCache).catch(() => cache.get(chatStorageKey(ledgerPath)))
+    const data = await read(ledgerPath, { ...options, allowCachedOnError: true }).catch(() => undefined)
     if (!data || !Object.keys(data.items).length) return {}
     const anchors = uniqueAnchors(items)
     const liveIds = new Set(items.map((i) => i.id))
@@ -320,6 +644,7 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     getItemEntries,
     setItemChat,
     migrateItemChats,
+    flushIfFull,
     clearItemChat,
     getBatchSyncChat,
     setBatchSyncChat,

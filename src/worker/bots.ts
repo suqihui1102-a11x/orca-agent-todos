@@ -287,35 +287,30 @@ export function createBotService(runner: CliRunner) {
     instruction: string,
     isZh: boolean,
     overflow = changes.some((c) => c.overflow)
-  ): { subject: string; body: string } {
-    const edits = coalesceChanges(changes)
+  ) {
+    const edits = coalesceChanges(changes.filter((c) => !c.overflowOnly))
     const subject = isZh ? `TODO.md 变更同步（${edits.length} 项）` : `TODO.md sync (${edits.length} edits)`
     const lines = [`${isZh ? '面板变更记录' : 'Recent edits'} · \`${ledgerPath}\``]
-    const groups = {
-      Completed: { label: '已完成', rows: [] as string[] },
-      'In Progress': { label: '进行中', rows: [] as string[] },
-      Urgent: { label: '紧急', rows: [] as string[] },
-      Added: { label: '新增', rows: [] as string[] },
-      Updated: { label: '已更新', rows: [] as string[] },
-      Deleted: { label: '已删除', rows: [] as string[] }
-    }
+    // 按编辑时间分段，避免跨版本未合并的旧状态排在最终状态后面。
+    let lastGroup = ''
     for (const c of edits) {
-      let group = groups.Updated
-      if (c.kind === 'delete') group = groups.Deleted
-      else if (c.kind === 'complete' || c.section === 'done') group = groups.Completed
-      else if (c.section === 'doing') group = groups['In Progress']
-      else if (c.section === 'urgent') group = groups.Urgent
-      else if (c.kind === 'add') group = groups.Added
+      let group = isZh ? '已更新' : 'Updated'
+      if (c.kind === 'delete') group = isZh ? '已删除' : 'Deleted'
+      else if (c.section === 'done' || (!c.section && c.kind === 'complete')) group = isZh ? '已完成' : 'Completed'
+      else if (c.section === 'doing') group = isZh ? '进行中' : 'In Progress'
+      else if (c.section === 'urgent') group = isZh ? '紧急' : 'Urgent'
+      else if (c.kind === 'add') group = isZh ? '新增' : 'Added'
+      if (group !== lastGroup) lines.push('', `**${group}**`)
+      lastGroup = group
 
       const fields = c.changedFields?.filter((key) => key !== 'note') ?? []
       if (c.kind === 'reopen') fields.push(isZh ? '重新打开' : 'reopened')
-      if (group === groups.Updated && (c.kind === 'move' || c.kind === 'reopen')) fields.push(isZh ? '普通' : 'todo')
-      if (c.notePreview !== undefined) fields.push(`${isZh ? '备注' : 'note'}: ${c.notePreview || '—'}`)
-      const suffix = group !== groups.Deleted && fields.length ? ` (${fields.join(', ')})` : ''
-      group.rows.push(`- ${c.title || c.summary}${suffix}`.replace(/[\r\n]+/g, ' '))
-    }
-    for (const [name, { label, rows }] of Object.entries(groups)) {
-      if (rows.length) lines.push('', `**${isZh ? label : name}**`, ...rows)
+      if (c.section === 'todo' && c.kind !== 'add') fields.push(isZh ? '普通' : 'todo')
+      if (c.notePreview !== undefined) {
+        fields.push(`${isZh ? '备注' : 'note'}: ${c.notePreview || '—'}`)
+      }
+      const suffix = c.kind !== 'delete' && fields.length ? ` (${fields.join(', ')})` : ''
+      lines.push(`- ${c.title || c.summary}${suffix}`.replace(/[\r\n]+/g, ' '))
     }
     if (instruction) lines.push('', instruction)
     lines.push('', overflow
@@ -324,7 +319,7 @@ export function createBotService(runner: CliRunner) {
     lines.push('', isZh
       ? '仅同步状态，不得创建 Bot Item、启动 Worker、派发或转交任务、修改 TODO.md。`plugin:agent-todos` 是侧栏插件而非终端，请勿调用 `orca orchestration reply`。'
       : 'State awareness only. Do not create Bot Items, spawn Workers, dispatch or relay tasks, or modify TODO.md. `plugin:agent-todos` is a sidebar plugin, not a terminal. Do NOT call `orca orchestration reply`.')
-    return { subject, body: lines.join('\n').replace(/https?:\/\/[^\s<>]+/gi, '[link]') }
+    return { subject, editCount: edits.length, body: lines.join('\n').replace(/https?:\/\/[^\s<>]+/gi, '[link]') }
   }
 
   async function sendHandoff(targetBot: string, subject: string, body: string, options: SendHandoffOptions) {

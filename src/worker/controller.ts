@@ -43,7 +43,7 @@ import {
 } from './board'
 import { canContinueItem } from '../protocol'
 import { createBotService, extractDelegatedBotFromNote, findHomeBotChat, findMatchingBotChat, type BotChatSummary } from './bots'
-import { createDispatchChatStore, isItemAnchor, uniqueAnchors } from './chats'
+import { createDispatchChatStore, uniqueAnchors } from './chats'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import {
   applyDeleteMutation,
@@ -67,6 +67,14 @@ function clampPollSec(v: unknown): number {
   return Math.max(2, Math.min(120, n))
 }
 
+function normalizeTodoPath(value: unknown): string {
+  return typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_TODO_PATH
+}
+
+function normalizeAgentAccess(value: unknown): PluginConfig['agentAccess'] {
+  return value == null || value === 'read-write' ? 'read-write' : value === 'read' ? 'read' : 'off'
+}
+
 function normalizeLanguage(v: unknown): LanguageMode {
   return v === 'en' || v === 'zh-CN' || v === 'auto' ? v : 'auto'
 }
@@ -88,7 +96,20 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   const botsService = createBotService(runner)
   const statusService = createStatusService(orca)
   // 并发防重锁：覆盖单条待办派发（含普通待办与带 ackChangeId）及批量同步（含自定义补充指令），杜绝双击/并发起双会话
-  const inFlightDispatches = new Map<string, number>()
+  type Dispatch = {
+    ok: true
+    ledgerPath: string
+    targetBot: string
+    subject: string
+    body: string
+    sentChangeIds: string[]
+    chatArg: string
+    isZh: boolean
+  } & (
+    { kind: 'item'; lockItemId: string; current: TodoItem | undefined; item: TodoItem; items: TodoItem[] } |
+    { kind: 'batch'; overflowGeneration?: number }
+  )
+  const inFlightDispatches = new Set<Dispatch>()
 
   let docStyle: DocStyle = 'en'
   let clientLocale: ResolvedLocale | undefined
@@ -101,6 +122,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   let mcp: Awaited<ReturnType<typeof startMcpServer>> | undefined
   let mcpWarning: string | undefined
   let configWarning: string | undefined
+  let accessBlocked = false
   let snapshotVersion = 0
   let disposed = false
   const externalDisposables: (() => void)[] = []
@@ -177,11 +199,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       configWarning = undefined
     }
 
-    const todoFilePath = fpRes.ok
-      ? typeof fpRes.value === 'string' && fpRes.value.trim()
-        ? fpRes.value.trim()
-        : DEFAULT_TODO_PATH
-      : config.todoFilePath
+    const todoFilePath = fpRes.ok ? normalizeTodoPath(fpRes.value) : config.todoFilePath
     const nextResolved = expandUserPath(todoFilePath)
 
     if (nextResolved !== config.resolvedFilePath) {
@@ -192,14 +210,15 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       cachedParsed = null
     }
 
+    // 关闭权限写入失败时，后续 onDidChange 也不能重新开放未确认的组合。
+    if (accessRes.ok && accessRes.value === 'off') accessBlocked = false
+    if (accessBlocked) configWarning = 'Failed to disable agent access. Agent access blocked locally. Confirm access in Settings.'
     config = {
       todoFilePath,
       resolvedFilePath: nextResolved,
       defaultBot: botRes.ok ? (typeof botRes.value === 'string' ? botRes.value.trim() : '') : config.defaultBot,
       language: langRes.ok ? normalizeLanguage(langRes.value) : config.language,
-      agentAccess: !accessRes.ok || !fpRes.ok ? 'off'
-        : accessRes.value == null || accessRes.value === 'read-write' ? 'read-write'
-        : accessRes.value === 'read' ? 'read' : 'off',
+      agentAccess: !accessBlocked && accessRes.ok && fpRes.ok ? normalizeAgentAccess(accessRes.value) : 'off',
       notifyOnUrgent: notifyRes.ok ? notifyRes.value !== false : config.notifyOnUrgent,
       pollIntervalSec: pollRes.ok ? clampPollSec(pollRes.value) : config.pollIntervalSec
     }
@@ -285,6 +304,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         ...itemChats,
         mcpWarning,
         configWarning,
+        accessBlocked,
         storageError: options.extraStorageError || (pendingRes.ok ? undefined : `Pending queue read failed: ${pendingRes.error}`)
       }
     )
@@ -313,27 +333,43 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
   }
 
   // 面板和 MCP 共用一次序列化、逐项往返校验和原子写入，校验完成前不产生副作用。
-  function commitLedger(snap: DiskSnapshot, parsed: ParsedTodoDoc, items: TodoItem[], targets: TodoItem[]) {
+  async function commitLedger(snap: DiskSnapshot, parsed: ParsedTodoDoc, items: TodoItem[]) {
     const writeStyle: DocStyle = config.language === 'zh-CN' ? 'zh' : config.language === 'en' ? 'en' : parsed.style
-    const { markdown: nextMd, emittedIds } = serializeTodoMarkdownDetailed(
+    const { markdown, emittedIds } = serializeTodoMarkdownDetailed(
       items, formatNowLocal(), writeStyle, snap.fileExists ? parsed : undefined
     )
+    const nextMd = Buffer.from(markdown, 'utf8').toString('utf8')
+    if (nextMd !== markdown) return { conflict: 'Aborted save: text cannot round-trip through UTF-8.' }
     const reparsed = parseTodoMarkdown(nextMd, writeStyle)
     if (reparsed.hasUnclosedFence || reparsed.items.length !== items.length) {
       return { conflict: 'Aborted save: serialized Markdown round-trip item count mismatch (possible malformed fence/structure).' }
     }
-    const saved = new Map<string, TodoItem>()
-    for (const target of targets) {
-      const round = reparsed.items[emittedIds.indexOf(target.id)]
+    const saved = new Map(emittedIds.map((id, i) => [id, reparsed.items[i]]))
+    for (const target of items) {
+      const round = saved.get(target.id)
       if (!round || round.title !== target.title || round.section !== target.section || round.checked !== target.checked ||
           round.note !== target.note || round.detail !== target.detail || round.source !== target.source ||
           round.timestamp !== target.timestamp || round.suggestedBot !== target.suggestedBot ||
           JSON.stringify(round.attachmentLinks ?? []) !== JSON.stringify(target.attachmentLinks ?? [])) {
-        return { conflict: 'Aborted save: Markdown serialization could not round-trip the edited fields losslessly.' }
+        return { conflict: 'Aborted save: Markdown serialization could not round-trip all fields losslessly.' }
       }
-      saved.set(target.id, round)
     }
 
+    const flush = chatStore.flushIfFull(snap.targetPath, saved, parsed.items, reparsed.items)
+    if (flush) {
+      try {
+        await flush
+      } catch {
+        return { conflict: 'Chat migration queue full. Restore storage before saving more changes.' }
+      }
+    }
+    const needsSeal = parsed.items.some((item) => {
+      const s = saved.get(item.id)
+      return s?.id !== item.id || s.rev !== item.rev
+    })
+    if (needsSeal && !(await pendingStore.flushSealsIfFull(snap.targetPath)).ok) {
+      return { conflict: 'Pending sync seal queue full. Restore storage before saving more changes.' }
+    }
     try {
       writeAtomicSync(
         snap.targetPath,
@@ -365,22 +401,30 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     cachedParsed = reparsed
     docStyle = reparsed.style
 
-    return { saved, reparsed, nextSnap }
+    // 只跟随提交前仍匹配的身份。删除或外部改写后即使旧 ID 重现也不再绑定。
+    for (const dispatch of inFlightDispatches) {
+      if (dispatch.kind !== 'item' || dispatch.ledgerPath !== snap.targetPath || !dispatch.current) continue
+      const { id, rev } = dispatch.current
+      dispatch.current = parsed.itemOriginalRev.get(id) === rev ? saved.get(id) : undefined
+      // 失去回执归属时仍锁住最后一次确认的 ID，直到本次发送结束。
+      if (dispatch.current) dispatch.lockItemId = dispatch.current.id
+    }
+    const migrateChats = async () => {
+      try {
+        await chatStore.migrateItemChats(snap.targetPath, saved, parsed.items, reparsed.items)
+      } catch (e) {
+        orca.log('Chat migration failed: ' + (e instanceof Error ? e.message : String(e)))
+        return 'Chat bindings queued in memory; storage update failed.'
+      }
+    }
+    return { saved, reparsed, nextSnap, migrateChats }
   }
 
-  async function migrateChat(ledgerPath: string, oldId: string, item: TodoItem) {
-    if (oldId === item.id) return
-    await chatStore.migrateItemChats(ledgerPath, oldId, item.id, {
-      title: item.title,
-      primaryUrl: item.links.find((l) => isItemAnchor(l.url))?.url
-    }).catch((e) => orca.log('Failed to migrate chat binding: ' + String(e)))
-  }
-
-  async function callAgentTool(name: string, args: unknown): Promise<ToolResult> {
+  async function callAgentTool(name: string, args: unknown, receiptBudget?: number): Promise<ToolResult> {
     await ensureInitialized()
     return withTxLock(async () => {
       if (disposed) return { ok: false, code: 'ACCESS_DENIED' }
-      let committed: { path: string; saved: Map<string, TodoItem> } | undefined
+      let committed = false
       try {
         const result = await agentTools(name, args, config.agentAccess, () => {
           if (disposed) throw new Error('Worker stopped')
@@ -389,20 +433,38 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           const doc = parseCached(snap)
           return {
             ledgerId: hashText(snap.targetPath).slice(0, 16), doc,
-            commit(items, targets) {
-              const write = commitLedger(snap, doc, items, targets)
-              if (write.saved) committed = { path: snap.targetPath, saved: write.saved }
-              return write
+            async commit(items) {
+              const write = await commitLedger(snap, doc, items)
+              if (!write.saved) return write
+              committed = true
+              // MCP 不追加面板变更，先封链并迁移会话，把潜在告警一并写入持久化回执。
+              const affectedIds = new Set<string>()
+              const movedIds = new Map<string, string>()
+              const prevRevs = new Map<string, string>()
+              for (const item of doc.items) {
+                const saved = write.saved.get(item.id)
+                if (saved?.id !== item.id) {
+                  affectedIds.add(item.id)
+                  movedIds.set(item.id, saved?.id ?? '')
+                  prevRevs.set(item.id, item.rev)
+                } else if (saved.rev !== item.rev) {
+                  affectedIds.add(item.id)
+                  prevRevs.set(item.id, item.rev)
+                }
+              }
+              const { storageError } = await pendingStore.sealItems(snap.targetPath, affectedIds, movedIds, prevRevs)
+              if (storageError) orca.log('Pending sync chain seal failed: ' + storageError)
+              const migrationWarning = await write.migrateChats()
+              const warning = [storageError && 'Pending sync chain sealed in memory; storage update failed.', migrationWarning]
+                .filter(Boolean).join(' ')
+              return warning ? { ...write, warning } : write
             }
           }
-        })
+        }, receiptBudget)
         if (committed) {
-          if (name !== 'agent_todos_add') {
-            for (const [id, item] of committed.saved) await migrateChat(committed.path, id, item)
-          }
           await refreshInternal({ broadcastOnly: true, checkNewUrgent: true }).catch((e) => {
             orca.log('MCP refresh failed: ' + String(e))
-            result.warning = 'Saved. Panel refresh failed.'
+            result.warning = [result.warning, 'Saved. Panel refresh failed.'].filter(Boolean).join(' ')
           })
         }
         return result
@@ -455,18 +517,36 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       }
 
       const before = parsed.items.find((item) => item.id === outcome.trackInputId)
-      const target = outcome.items.find((item) => item.id === outcome.trackInputId)
-      const result = commitLedger(snap, parsed, outcome.items, target ? [target] : [])
+      const result = await commitLedger(snap, parsed, outcome.items)
       if (!result.saved) {
         const { responseBoard } = await refreshInternal({ broadcast: true, checkNewUrgent: true })
         return { ...responseBoard, conflict: result.conflict }
       }
       const { nextSnap, reparsed } = result
-      const after = target && result.saved.get(target.id)
+      const after = outcome.trackInputId ? result.saved.get(outcome.trackInputId) : undefined
       const lastMutatedId = after?.id
       const lastMutatedRev = after?.rev
       if (after?.section === 'urgent' && !after.checked) statusService.recordSelfUrgent(ledgerPath, after.id)
-      if (before && after) await migrateChat(ledgerPath, before.id, after)
+      const migrationError = await result.migrateChats()
+      // 面板写入可能引起其他任务 ID 顺移，或无摘要变更（如自动移入进行中）改变了目标 ID/rev，均需封住旧版本链。
+      const nonTargetAffected = new Set<string>()
+      const nonTargetMoved = new Map<string, string>()
+      const nonTargetPrevRevs = new Map<string, string>()
+      for (const item of parsed.items) {
+        const s = result.saved.get(item.id)
+        if (item.id === outcome.trackInputId && outcome.summary) continue
+        if (s?.id !== item.id) {
+          nonTargetAffected.add(item.id)
+          nonTargetMoved.set(item.id, s?.id ?? '')
+          nonTargetPrevRevs.set(item.id, item.rev)
+        } else if (s.rev !== item.rev) {
+          nonTargetAffected.add(item.id)
+          nonTargetPrevRevs.set(item.id, item.rev)
+        }
+      }
+      const sealRes = !outcome.summary && nonTargetAffected.size
+        ? await pendingStore.sealItems(ledgerPath, nonTargetAffected, nonTargetMoved, nonTargetPrevRevs)
+        : {}
       const changedFields = before && after
         ? (['title', 'source', 'detail', 'suggestedBot', 'note', 'timestamp', 'attachmentLinks'] as const)
             .filter((field) => JSON.stringify(before[field]) !== JSON.stringify(after[field]))
@@ -476,6 +556,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           ? pendingStore.append(ledgerPath, outcome.summary, {
               itemId: after?.id ?? before?.id,
               previousItemId: before?.id,
+              previousRev: before?.rev,
+              afterRev: after?.rev,
+              reoccupiedRev: !after && before ? reparsed.items.find((item) => item.id === before.id)?.rev : undefined,
               kind: !after ? 'delete' : !before ? 'add' : before.checked !== after.checked
                 ? after.checked ? 'complete' : 'reopen'
                 : before.section !== after.section ? 'move' : 'update',
@@ -484,7 +567,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
               changedFields,
               notePreview: after && (changedFields.includes('note') || (!before && after.note))
                 ? after.note.slice(0, 100) : undefined
-            })
+            }, nonTargetAffected.size ? { affected: nonTargetAffected, moved: nonTargetMoved, prevRevs: nonTargetPrevRevs } : undefined)
           : pendingStore.read(ledgerPath).then((r) => ({ items: r.items, addedId: undefined, storageError: r.ok ? undefined : r.error })),
         pendingStore.readLegacy({ useCache: true }),
         chatStore.getVisibleItemChats(ledgerPath, reparsed.items, { useCache: true })
@@ -509,7 +592,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           ...itemChats,
           mcpWarning,
           configWarning,
-          storageError: pendingResult.storageError
+          accessBlocked,
+          storageError: [migrationError, sealRes.storageError, pendingResult.storageError].filter(Boolean).join(' ')
         }
       )
 
@@ -811,18 +895,14 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
     const bots = await botsService.discover(false)
 
     type NotifyPrep =
-      | { ok: false; error: string }
-      | ({
-          ok: true
-          dispatchKey: string
-          ledgerPath: string
-          targetBot: string
-          subject: string
-          body: string
-          sentChangeIds: string[]
-          chatArg: string
-          isZh: boolean
-        } & ({ kind: 'item'; item: TodoItem; items: TodoItem[] } | { kind: 'batch' }))
+      | { ok: false; error: string; targetBot?: string; storageError?: string }
+      | Dispatch
+
+    function register(dispatch: Dispatch) {
+      inFlightDispatches.add(dispatch)
+      if (dispatch.sentChangeIds.length) pendingStore.markInFlight(dispatch.ledgerPath, dispatch.sentChangeIds)
+      return dispatch
+    }
 
     const prep: NotifyPrep = await withTxLock(async (): Promise<NotifyPrep> => {
       const snap = disk.readSync(config.resolvedFilePath, { useStatCache: false })
@@ -863,8 +943,9 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           }
         }
 
-        const dispatchKey = `item:${ledgerPath}::${item.id}::${targetBot}`
-        if (inFlightDispatches.has(dispatchKey)) {
+        if ([...inFlightDispatches].some((d) => d.kind === 'item' && d.ledgerPath === ledgerPath &&
+            d.targetBot === targetBot && (d.current?.id === item.id || d.lockItemId === item.id ||
+              (d.item.id === item.id && d.item.rev === item.rev)))) {
           return {
             ok: false,
             error: isZh
@@ -892,13 +973,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         if (input.chatMode !== undefined && !['new', 'reuse', 'item'].includes(input.chatMode)) {
           return { ok: false, error: 'Invalid chat mode.' }
         }
-        inFlightDispatches.set(dispatchKey, Date.now())
-        if (ackIds.length > 0) pendingStore.markInFlight(ledgerPath, ackIds)
         const msg = botsService.buildItemMessage(item, ledgerPath, instruction, isZh, input.intent)
-        return {
+        return register({
           ok: true,
           kind: 'item',
-          dispatchKey,
+          lockItemId: item.id,
+          current: item,
           ledgerPath,
           targetBot,
           item,
@@ -908,11 +988,10 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
           sentChangeIds: ackIds,
           chatArg: 'new',
           isZh
-        }
+        })
       }
 
-      const dispatchKey = `batch:${ledgerPath}::${targetBot}`
-      if (inFlightDispatches.has(dispatchKey)) {
+      if ([...inFlightDispatches].some((d) => d.kind === 'batch' && d.ledgerPath === ledgerPath && d.targetBot === targetBot)) {
         return {
           ok: false,
           error: isZh
@@ -945,20 +1024,30 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
       // 批量同步默认走目标 Bot 的专用同步会话（同自然日内复用，跨日或单会话满 30 次时轮换新会话）
       if (input.chatMode === 'item') return { ok: false, error: 'Item routing requires a TODO.' }
+      const sentChangeIds = eligible.map((c) => c.id)
+      const overflowGeneration = pendingRes.items[0]?.overflowGeneration
+      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh, overflowGeneration !== undefined)
+      if (!msg.editCount && !instruction && overflowGeneration === undefined) {
+        const ack = input.clearPendingChanges ? await pendingStore.ackSentIds(ledgerPath, sentChangeIds) : undefined
+        const cleared = ack && !ack.storageError
+        return {
+          ok: false, targetBot, storageError: ack?.storageError,
+          error: isZh
+            ? cleared ? '编辑已相互抵消，已清除记录，未通知 Bot。' : '编辑已相互抵消，记录未清除，未通知 Bot。'
+            : cleared ? 'Edits cancelled out and were cleared without notifying the bot.'
+              : 'Edits cancelled out. Records kept, bot not notified.'
+        }
+      }
       const savedSync = input.chatMode === 'new' ? '' : await chatStore.getBatchSyncChat(ledgerPath, targetBot).catch(() => null)
       if (savedSync === null) return { ok: false, error: isZh ? '读取同步会话失败。' : 'Cannot read the sync chat.' }
       if (input.chatMode === 'reuse' && savedSync && input.chatId && input.chatId !== savedSync) {
         return { ok: false, error: isZh ? '无法验证同步会话。' : 'Cannot verify the sync chat.' }
       }
 
-      const sentChangeIds = eligible.map((c) => c.id)
-      inFlightDispatches.set(dispatchKey, Date.now())
-      if (sentChangeIds.length > 0) pendingStore.markInFlight(ledgerPath, sentChangeIds)
-      const msg = botsService.buildBatchSyncMessage(eligible, ledgerPath, instruction, isZh, !!pendingRes.items[0]?.overflow)
-      return {
+      return register({
         ok: true,
         kind: 'batch',
-        dispatchKey,
+        overflowGeneration,
         ledgerPath,
         targetBot,
         subject: msg.subject,
@@ -966,12 +1055,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         sentChangeIds,
         chatArg: savedSync || 'new',
         isZh
-      }
+      })
     })
 
     if (!prep.ok) {
-      const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
-      return { ok: false, targetBot: input.targetBot || '', message: prep.error, board: responseBoard }
+      const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true, extraStorageError: prep.storageError }))
+      return { ok: false, targetBot: prep.targetBot ?? input.targetBot ?? '', message: prep.error, board: responseBoard }
     }
 
     try {
@@ -1024,7 +1113,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         if (latest.error || latest.targetPath !== ledgerPath) return unavailable
         if (prep.kind === 'item') {
           const { items } = parseCached(latest)
-          if (!items.some((i) => i.id === prep.item.id && i.rev === prep.item.rev) ||
+          if (prep.current?.id !== prep.item.id || prep.current.rev !== prep.item.rev ||
+              !items.some((i) => i.id === prep.item.id && i.rev === prep.item.rev) ||
               (bindingId !== prep.item.id && items.some((i) => i.id === bindingId)) ||
               (matchedAnchor && !uniqueAnchors(items).has(matchedAnchor))) return unavailable
         }
@@ -1054,15 +1144,22 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       if (resolvedChatId) {
         try {
           if (prep.kind === 'item') {
-            const latest = disk.readSync(ledgerPath, { useStatCache: false })
-            const parsed = latest.error ? undefined : parseCached(latest)
-            const items = parsed?.items ?? prep.items
-            await chatStore.setItemChat(ledgerPath, prep.item, targetBot, resolvedChatId, {
-              anchors: uniqueAnchors(items),
-              intent: input.intent,
-              itemNumber: input.chatMode === 'item' ? input.itemNumber : undefined,
-              liveIds: new Set(items.map((i) => i.id)),
-              deferPrune: input.boardTruncated || !parsed || parsed.hasUnclosedFence
+            await withTxLock(async () => {
+              const latest = disk.readSync(ledgerPath, { useStatCache: false })
+              const current = prep.current
+              const doc = !latest.error && latest.targetPath === ledgerPath ? parseCached(latest) : undefined
+              const item = current && doc?.items.find((i) => i.id === current.id && i.rev === current.rev)
+              if (!doc || !item) {
+                warning = true
+                return
+              }
+              await chatStore.setItemChat(ledgerPath, item, targetBot, resolvedChatId, {
+                anchors: uniqueAnchors(doc.items),
+                intent: input.intent,
+                itemNumber: input.chatMode === 'item' ? input.itemNumber : undefined,
+                liveIds: new Set(doc.items.map((i) => i.id)),
+                deferPrune: input.boardTruncated || doc.hasUnclosedFence
+              })
             })
           } else {
             await chatStore.setBatchSyncChat(ledgerPath, targetBot, resolvedChatId, usedChatArg === 'new')
@@ -1079,7 +1176,8 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
       if ((input.clearPendingChanges || input.ackChangeId) && prep.sentChangeIds.length > 0) {
         updatedBoard = await withTxLock(async () => {
-          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds, prep.kind === 'batch')
+          const ack = await pendingStore.ackSentIds(prep.ledgerPath, prep.sentChangeIds,
+            prep.kind === 'batch' ? prep.overflowGeneration : undefined)
           const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
           return responseBoard
         })
@@ -1088,12 +1186,12 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
       // 发送已经成功，台账冲突与关联存储失败都不能触发重复派发。
       if (prep.kind === 'item' && input.moveToDoing && prep.item.section !== 'doing') {
         try {
-          const movedBoard = await mutateTodoLedger(prep.ledgerPath, (doc) =>
-            applyDispatchDoingMutation(doc, {
-              id: prep.item.id,
-              expectedRev: prep.item.rev
-            })
-          )
+          const movedBoard = await mutateTodoLedger(prep.ledgerPath, (doc) => {
+            if (!prep.current || prep.current.rev !== prep.item.rev) {
+              return { conflict: 'Dispatched item was modified or removed.' }
+            }
+            return applyDispatchDoingMutation(doc, { id: prep.current.id, expectedRev: prep.current.rev })
+          })
           updatedBoard = movedBoard
           if (movedBoard.conflict || movedBoard.error) {
             finalMessage = prep.isZh
@@ -1123,7 +1221,7 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
         ...(updatedBoard ? { board: updatedBoard } : {})
       }
     } finally {
-      inFlightDispatches.delete(prep.dispatchKey)
+      inFlightDispatches.delete(prep)
       if (prep.sentChangeIds.length > 0) {
         pendingStore.releaseInFlight(prep.ledgerPath, prep.sentChangeIds)
       }
@@ -1152,37 +1250,152 @@ export function createTodoController(orca: OrcaWorkerApi, runner: CliRunner = de
 
   async function handleSaveSettings(input: SaveSettingsInput): Promise<TodoBoard> {
     await ensureInitialized()
-    const prevResolved = config.resolvedFilePath
-    const prevPoll = config.pollIntervalSec
     const res = await withTxLock(async () => {
-      if (input.todoFilePath !== undefined) {
-        await orca.settings.set('todoFilePath', input.todoFilePath.trim() || DEFAULT_TODO_PATH)
+      const prevResolved = config.resolvedFilePath
+      const prevPoll = config.pollIntervalSec
+      let conflict: 'path' | 'access' | undefined
+      let exposed = false
+      async function failClosedAccess() {
+        // 不能回写旧路径或旧权限，外部可能已切换台账并收紧权限。
+        try {
+          await orca.settings.set('agentAccess', 'off')
+        } catch {
+          accessBlocked = true
+        }
       }
-      if (input.defaultBot !== undefined) {
-        await orca.settings.set('defaultBot', input.defaultBot.trim())
-      }
-      if (input.language !== undefined) {
-        await orca.settings.set('language', normalizeLanguage(input.language))
-      }
-      if (input.agentAccess !== undefined) {
-        await orca.settings.set('agentAccess', input.agentAccess)
-      }
-      if (input.notifyOnUrgent !== undefined) {
-        await orca.settings.set('notifyOnUrgent', Boolean(input.notifyOnUrgent))
-      }
-      if (input.pollIntervalSec !== undefined) {
-        await orca.settings.set('pollIntervalSec', clampPollSec(input.pollIntervalSec))
-      }
-      await loadSettingsPreserveOnFailure()
-      if (!disposed && (config.resolvedFilePath !== prevResolved || config.pollIntervalSec !== prevPoll)) {
-        ledgerWatcher.restart()
+      try {
+        const rank = { off: 0, read: 1, 'read-write': 2 }
+        const access = input.agentAccess
+        if (access !== undefined && (typeof access !== 'string' || !Object.hasOwn(rank, access))) {
+          throw new Error('Invalid agent access mode.')
+        }
+
+        const switching = input.todoFilePath !== undefined
+        if (switching && typeof input.todoFilePath !== 'string') throw new Error('Invalid TODO file path.')
+        const needStoredAccess = (access !== undefined && access !== 'off') || (switching && access === undefined)
+        const storedAccess = needStoredAccess ? normalizeAgentAccess(await orca.settings.get('agentAccess')) : 'off'
+        const tighten = access === 'read' && rank[access] < rank[storedAccess]
+        const tightenHere = !switching && tighten
+        const revokeFirst = access === 'off' || (switching && tighten)
+        const beforeGrant = revokeFirst ? 'off' : storedAccess
+        let expectedTargetPath = input.expectedFilePath
+
+        function resolveTarget(raw: unknown) {
+          return resolveSymlinkTargetSync(expandUserPath(normalizeTodoPath(raw)))
+        }
+        let verifyPath = true
+        if (switching) {
+          const target = resolveTarget(input.todoFilePath)
+          if (!target.ok) throw new Error(target.error)
+          expectedTargetPath = target.targetPath
+          if (access === undefined && input.expectedAgentAccess !== undefined && storedAccess !== input.expectedAgentAccess) {
+            conflict = 'access'
+          }
+        } else if (access === 'off' && input.defaultBot === undefined) {
+          const current = await orca.settings.get('todoFilePath').then(resolveTarget, () => ({ ok: false as const }))
+          if (current.ok) {
+            if (expectedTargetPath && current.targetPath !== expectedTargetPath) conflict = 'path'
+            else expectedTargetPath = current.targetPath
+          } else {
+            // 当前台账路径不可解析时仍允许纯关闭 Agent 访问，避免文件系统故障永久阻止撤权。
+            verifyPath = false
+          }
+        } else if (access !== undefined || input.defaultBot !== undefined) {
+          const current = resolveTarget(await orca.settings.get('todoFilePath'))
+          if (!current.ok || (expectedTargetPath && current.targetPath !== expectedTargetPath)) conflict = 'path'
+          else expectedTargetPath = current.targetPath
+        }
+
+        // 外部设置不受 withTxLock 保护。切换后、授权前后都核对同一组目标。
+        async function verifyTarget(expectedAccess: PluginConfig['agentAccess']) {
+          const [permission, path] = await Promise.allSettled(
+            ['agentAccess', 'todoFilePath'].map(async (key) => orca.settings.get(key))
+          )
+          if (verifyPath) {
+            if (path.status === 'rejected') return 'path'
+            const current = resolveTarget(path.value)
+            if (!current.ok || current.targetPath !== expectedTargetPath) return 'path'
+          }
+          if (permission.status === 'rejected' || normalizeAgentAccess(permission.value) !== expectedAccess) return 'access'
+        }
+
+        if (!conflict) {
+          // 切换时先撤权或保留原来的较低权限，任何非 off 授权都等目标台账确认后再写。
+          if (revokeFirst) await orca.settings.set('agentAccess', 'off')
+          if (switching) {
+            exposed = true
+            await orca.settings.set('todoFilePath', normalizeTodoPath(input.todoFilePath))
+          }
+          if (switching || revokeFirst || tightenHere) conflict = await verifyTarget(beforeGrant)
+          if (!conflict && tightenHere) {
+            exposed = true
+            await orca.settings.set('agentAccess', 'read')
+            conflict = await verifyTarget('read')
+          }
+          let wrote = exposed || revokeFirst
+          let ordinaryWrote = false
+          if (!conflict) {
+            const settings = {
+              defaultBot: input.defaultBot?.trim(),
+              language: input.language === undefined ? undefined : normalizeLanguage(input.language),
+              notifyOnUrgent: input.notifyOnUrgent === undefined ? undefined : Boolean(input.notifyOnUrgent),
+              pollIntervalSec: input.pollIntervalSec === undefined ? undefined : clampPollSec(input.pollIntervalSec)
+            }
+            for (const [key, value] of Object.entries(settings)) {
+              if (value === undefined) continue
+              await orca.settings.set(key, value)
+              wrote = true
+              ordinaryWrote = true
+              if (key === 'defaultBot' && expectedTargetPath) {
+                const current = await orca.settings.get('todoFilePath').then(resolveTarget, () => ({ ok: false as const }))
+                if (!current.ok || current.targetPath !== expectedTargetPath) {
+                  conflict = 'path'
+                  break
+                }
+              }
+            }
+          }
+          if (!conflict && access !== undefined && access !== 'off' && !tightenHere) {
+            conflict = await verifyTarget(beforeGrant)
+            if (!conflict) {
+              exposed = true
+              await orca.settings.set('agentAccess', access)
+              wrote = true
+              conflict = await verifyTarget(access)
+            }
+          } else if (!conflict && ordinaryWrote && (revokeFirst || tightenHere || switching)) {
+            conflict = await verifyTarget(tightenHere ? 'read' : beforeGrant)
+          } else if (!conflict && ordinaryWrote && input.defaultBot !== undefined && expectedTargetPath) {
+            const current = await orca.settings.get('todoFilePath').then(resolveTarget, () => ({ ok: false as const }))
+            if (!current.ok || current.targetPath !== expectedTargetPath) conflict = 'path'
+          }
+          if (conflict && (exposed || revokeFirst || (wrote && access !== undefined))) await failClosedAccess()
+          if (!conflict && access !== undefined) accessBlocked = false
+        }
+      } catch (e) {
+        if (exposed) await failClosedAccess()
+        throw e
+      } finally {
+        await loadSettingsPreserveOnFailure()
+        if (!disposed && (config.resolvedFilePath !== prevResolved || config.pollIntervalSec !== prevPoll)) {
+          ledgerWatcher.restart()
+        }
       }
       const { responseBoard } = await refreshInternal({
         broadcast: true,
         refreshBots: false,
         initUrgentBaseline: config.resolvedFilePath !== prevResolved
       })
-      return responseBoard
+      if (!conflict) return responseBoard
+      const isZh = getEffectiveLocale(config.language, clientLocale) === 'zh-CN'
+      const reason = conflict === 'path'
+        ? isZh ? '台账路径已切换' : 'Active TODO file changed'
+        : isZh ? 'Agent 访问权限已变化' : 'Agent access changed'
+      return {
+        ...responseBoard,
+        conflict: isZh ? reason + '，部分设置可能未保存。请重新打开设置并确认权限。'
+          : reason + '. Some settings may not have been saved. Reopen Settings to confirm access.'
+      }
     })
     // 后台刷新 Bot 列表（不阻塞设置保存响应）
     if (!disposed) {

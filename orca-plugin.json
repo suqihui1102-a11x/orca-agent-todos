@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "agent-todos",
   "name": "Agent Todos",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Global sidebar & status-bar task board synced bidirectionally with any Markdown TODO file: edit, prioritize, annotate, and dispatch tasks directly to your Orca bots.",
   "author": {
     "name": "suqihui1102-a11x",

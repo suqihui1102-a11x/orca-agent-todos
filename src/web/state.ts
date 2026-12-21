@@ -108,6 +108,9 @@ export interface AppState {
   confirmDelete: ConfirmDeleteTarget | null
   toast: ToastState | null
   draft: EditorDraft
+  settingsTouched?: Set<keyof SettingsDraft>
+  settingsBaseline?: SettingsDraft
+  settingsBaselineFilePath?: string
   settingsDraft: SettingsDraft
   /** 单调快照版本与请求代次，彻底杜绝旧文件迟到响应覆盖当前面板 */
   lastAppliedVersion: number

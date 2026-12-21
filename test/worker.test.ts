@@ -13,6 +13,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { mock } from 'node:test'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { parseTodoMarkdown, serializeTodoMarkdown } from '../src/parser'
@@ -21,7 +22,7 @@ import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
 import { createBotService, findMatchingBotChat } from '../src/worker/bots'
-import { createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
+import { createChatMigration, createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
 import { hashText } from '../src/worker/disk'
 import { coalesceChanges, createPendingStore } from '../src/worker/pending'
 import { createStatusService } from '../src/worker/status'
@@ -29,6 +30,7 @@ import { createStatusService } from '../src/worker/status'
 function makeFakeOrca(opts: {
   settingsMap: Record<string, unknown>
   storageMap?: Map<string, unknown>
+  settingsGetError?: (key: string) => Error | null
   storageGetError?: () => Error | null
   storageSetError?: () => Error | null
   onHostCall?: (method: string, params: unknown) => void
@@ -37,7 +39,11 @@ function makeFakeOrca(opts: {
   const store = opts.storageMap ?? new Map<string, unknown>()
   return {
     settings: {
-      get: async (k: string) => opts.settingsMap[k],
+      get: async (k: string) => {
+        const err = opts.settingsGetError?.(k)
+        if (err) throw err
+        return opts.settingsMap[k]
+      },
       set: async (k: string, v: unknown) => {
         opts.settingsMap[k] = v
       }
@@ -1107,7 +1113,12 @@ test('v0.4.0 REGRESSIONS: stop guard, idle zero-storage poll, read-only intent s
     assert.equal(movedInDoing.section, 'doing')
     assert.equal(movedInDoing.checked, false)
     assert.equal(movedInDoing.note, '原备注第一行')
-    assert.deepEqual(delegateRes.board?.pendingChanges, notedUrgent.pendingChanges)
+    assert.equal(delegateRes.board?.pendingChanges.length, notedUrgent.pendingChanges.length)
+    assert.deepEqual(delegateRes.board?.pendingChanges.slice(0, -1), notedUrgent.pendingChanges.slice(0, -1))
+    assert.deepEqual(
+      { ...delegateRes.board?.pendingChanges.at(-1), sealIds: undefined },
+      { ...notedUrgent.pendingChanges.at(-1), afterRev: '', sealIds: undefined }
+    )
     assert.ok(statusCalls.some((s) => s.text?.includes('进行中 1') && !s.text?.includes('紧急')))
 
     // 6. 外部一次性新增 4 条紧急待办：首次弹窗失败不吞掉，恢复后聚合成 1 条汇总通知
@@ -1675,18 +1686,23 @@ test('OPEN CHAT: opens saved chat, survives external timestamp/detail edit via u
   }
 })
 
-function createHandoffFixture(language: string) {
+function createHandoffFixture(
+  language: string, onSend?: () => Promise<void>, settingsGetError?: (key: string) => Error | null
+) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-handoff-')))
   const file = join(dir, 'TODO.md')
   const calls: string[][] = []
   const otherCalls: string[][] = []
   let nextChatSeq = 1
+  const storageMap = new Map<string, unknown>()
   const host = makeFakeOrca({
+    storageMap, settingsGetError,
     settingsMap: { todoFilePath: file, language, defaultBot: 'planner', pollIntervalSec: 60, notifyOnUrgent: false }
   })
   const ctrl = createTodoController(host, async (args) => {
     if (args[0] === 'orchestration' && args[1] === 'send') {
       calls.push(args)
+      await onSend?.()
       // 模拟新会话回执，额外的 needs-you 状态不应触发台账更新。
       const chatArg = args[args.indexOf('--chat') + 1]
       const chatId = chatArg === 'new' ? `11111111-2222-3333-4444-${String(nextChatSeq++).padStart(12, '0')}` : chatArg
@@ -1704,7 +1720,7 @@ function createHandoffFixture(language: string) {
     // Bot 发现会在后台执行，避免在异步 runner 中抛出未捕获的断言错误。
     for (const args of otherCalls) assert.deepEqual(args, ['bot', 'list', '--json'])
   }
-  return { file, calls, ctrl, cleanup }
+  return { file, calls, ctrl, cleanup, storageMap, host }
 }
 
 function assertPluginReplyBoundary(body: string, zh: boolean) {
@@ -2455,7 +2471,7 @@ test('v0.7: queue compacts before overflow, protects in-flight IDs and retains l
   assert.match(digest.body, /old 1/)
   await store.ackSentIds('file', [last.addedId!])
   assert.ok((await store.read('file')).items.some((item) => item.summary === 'next'))
-  await store.ackSentIds('file', items.map((c) => c.id))
+  await store.ackSentIds('file', items.map((c) => c.id), items[0].overflowGeneration)
   assert.equal((await store.read('file')).items.length, 0)
 })
 
@@ -2504,6 +2520,3255 @@ test('v0.7.1: overflow reaches the board and digest, and the 31st send opens a f
       assert.ok(sent.ok)
       assert.equal(calls[i][calls[i].indexOf('--chat') + 1], i === 30 ? 'new' : first.chatId)
     }
+  } finally {
+    cleanup()
+  }
+})
+
+test('settings switch keeps both ledgers safe on every partial write and reloads persisted access', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-settings-')))
+  const oldPath = join(dir, 'old.md')
+  const newPath = join(dir, 'new.md')
+  try {
+    for (const [from, to, revokeFirst] of [
+      ['read-write', 'off', true], ['read-write', 'read', true], ['read', 'off', true], ['off', 'off', true],
+      ['off', 'read-write', false], ['off', 'read', false], ['read', 'read-write', false], ['read', 'read', false]
+    ] as const) {
+      const sequence = [...(revokeFirst ? ['off'] : []), newPath, 'bot', 'en', false, 8, ...(to === 'off' ? [] : [to])]
+      for (let failAt = 0; failAt <= sequence.length; failAt++) {
+        const settingsMap = { todoFilePath: oldPath, agentAccess: from }
+        const host = makeFakeOrca({ settingsMap })
+        const writes: unknown[] = []
+        const set = host.settings.set
+        host.settings.set = async (key, value) => {
+          writes.push(value)
+          if (writes.length === failAt + 1) throw new Error('settings failed')
+          await set(key, value)
+        }
+        const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+        try {
+          const saving = ctrl.handleSaveSettings({
+            todoFilePath: newPath, agentAccess: to, defaultBot: 'bot', language: 'en', notifyOnUrgent: false, pollIntervalSec: 8
+          })
+          if (failAt === sequence.length) {
+            await saving
+            assert.deepEqual(writes, sequence)
+            assert.equal(settingsMap.agentAccess, to)
+          } else {
+            await assert.rejects(saving, /settings failed/)
+            const exposed = failAt >= sequence.indexOf(newPath)
+            assert.deepEqual(writes, [...sequence.slice(0, failAt + 1), ...(exposed ? ['off'] : [])])
+            assert.equal(settingsMap.agentAccess, exposed || (revokeFirst && failAt > 0) ? 'off' : from)
+          }
+          const board = await ctrl.handleLoad()
+          assert.equal(board.filePath, settingsMap.todoFilePath)
+          assert.equal(board.config.agentAccess, settingsMap.agentAccess)
+          assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).ok, settingsMap.agentAccess !== 'off')
+        } finally {
+          ctrl.stop()
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('unknown stored access blocks ledger switches and fails closed until settings recover', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-access-')))
+  let failRead = false
+  let access = 'read-write'
+  const settingsMap = {
+    todoFilePath: join(dir, 'before.md'),
+    get agentAccess() {
+      if (failRead) throw new Error('read failed')
+      return access
+    },
+    set agentAccess(value: string) { access = value }
+  }
+  const host = makeFakeOrca({ settingsMap })
+  const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+  try {
+    await ctrl.start()
+    const todoFilePath = join(dir, 'after.md')
+    failRead = true
+    await assert.rejects(ctrl.handleSaveSettings({ todoFilePath, agentAccess: 'read' }), /read failed/)
+    assert.equal(settingsMap.todoFilePath, join(dir, 'before.md'))
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+    failRead = false
+    await assert.rejects(ctrl.handleSaveSettings({ todoFilePath, agentAccess: null as never }), /Invalid agent access/)
+    assert.equal(settingsMap.todoFilePath, join(dir, 'before.md'))
+    const board = await ctrl.handleSaveSettings({ todoFilePath, agentAccess: 'read' })
+    assert.equal(board.filePath, todoFilePath)
+    assert.equal(board.config.agentAccess, 'read')
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('receipt and refresh failures both survive a successful MCP write', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-warnings-')))
+  const file = join(dir, 'TODO.md')
+  let fail = false
+  const host = makeFakeOrca({
+    settingsMap: { todoFilePath: file },
+    storageSetError: () => fail ? new Error('receipt failed') : null,
+    onPanelPost: () => { if (fail) throw new Error('panel failed') }
+  })
+  const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+  try {
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    fail = true
+    const result = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'write', items: [{ title: 'Saved' }] })
+    assert.ok(result.ok)
+    assert.match(String(result.warning), /Receipt saved in memory only.*Panel refresh failed/)
+    assert.match(readFileSync(file, 'utf8'), /Saved/)
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('panel reordering swaps complete chat histories atomically and never merges bots', async () => {
+  const { file, ctrl, storageMap, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Urgent\n- [ ] **Same**\n  - Note: first\n## Todo\n- [ ] **Same**\n  - Note: second\n## Done\n')
+    const [a, b] = (await ctrl.handleLoad()).items
+    const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+    const first = { chatId: 'first', chatIds: ['prior', 'first'], itemNumbers: [1], updatedAt: 1 }
+    const second = { chatId: 'second', itemNumbers: [2], updatedAt: 2 }
+    storageMap.set(key, { items: { [a.id]: { bot: first }, [b.id]: { bot: second, extra: second } } })
+    const moved = await ctrl.handleToggle({ id: a.id, checked: true })
+    assert.equal(moved.lastMutatedId, b.id)
+    assert.equal(moved.items[0].note, 'second')
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {
+      [a.id]: { bot: { ...second, title: 'Same' }, extra: { ...second, title: 'Same' } },
+      [b.id]: { bot: { ...first, title: 'Same' } }
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('in-flight receipt and dispatch lock follow MCP rename and panel ID shift, never a reused ID', async () => {
+  let duringSend: () => Promise<void>
+  const { ctrl, file, cleanup } = createHandoffFixture('en', () => duringSend())
+  try {
+    const input = { title: 'Original', section: 'todo' as const, timestamp: '11:00' }
+    const [original] = (await ctrl.handleUpsert(input)).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const request = { itemId: original.id, instruction: '', targetBot: 'planner' }
+    duringSend = async () => {
+      const updated = await ctrl.callAgentTool('agent_todos_update', {
+        ledgerId, id: original.id, expectedRev: original.rev, requestId: 'rename', patch: { title: 'Renamed' }
+      })
+      assert.ok(updated.ok)
+      await ctrl.handleUpsert(input)
+      const shifted = await ctrl.handleUpsert({ ...input, title: 'Renamed', note: 'different' })
+      const target = shifted.items.find((i) => i.title === 'Renamed' && !i.note)!
+      assert.equal(target.id, updated.id + '_2')
+      duringSend = async () => assert.fail('duplicate send')
+      const duplicate = await ctrl.notifyAgent({ ...request, itemId: target.id })
+      assert.match(duplicate.message, /already being dispatched/)
+    }
+    const sent = await ctrl.notifyAgent(request)
+    assert.ok(sent.ok && sent.chatId && !sent.warning)
+    const board = await ctrl.handleLoad()
+    const target = board.items.find((i) => i.title === 'Renamed' && !i.note)!
+    assert.deepEqual(board.itemChats, { [target.id]: { planner: sent.chatId } })
+
+    duringSend = async () => {
+      await ctrl.handleDelete({ id: original.id })
+      const recreated = await ctrl.handleUpsert(input)
+      assert.equal(recreated.lastMutatedRev, original.rev)
+    }
+    const deleted = await ctrl.notifyAgent(request)
+    assert.ok(deleted.ok && deleted.warning)
+    assert.equal(deleted.board?.itemChats?.[original.id], undefined)
+    duringSend = async () => {
+      writeFileSync(file, '## Todo\n- [ ] [11:00] **Original**\n  - Note: external\n')
+    }
+    const external = await ctrl.notifyAgent(request)
+    assert.ok(external.ok && external.warning)
+    assert.equal(external.board?.items[0].id, original.id)
+    assert.equal(external.board?.itemChats?.[original.id], undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('failed persistence of send 30 retires only that batch chat in memory', async () => {
+  const storageMap = new Map<string, unknown>()
+  const key = 'dispatchChats:' + hashText('file').slice(0, 16)
+  const entry = { chatId: 'old', sendCount: 29, updatedAt: Date.now() }
+  storageMap.set(key, { batchSync: { bot: entry, other: entry } })
+  let fail = true
+  const store = createDispatchChatStore(makeFakeOrca({ settingsMap: {}, storageMap,
+    storageSetError: () => fail ? new Error('save failed') : null }))
+  await assert.rejects(store.setBatchSyncChat('file', 'bot', 'old'), /save failed/)
+  store.invalidateCache()
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), '')
+  assert.equal(await store.getBatchSyncChat('file', 'other'), 'old')
+  fail = false
+  await store.setBatchSyncChat('file', 'bot', 'new-chat', true)
+  assert.equal(await store.getBatchSyncChat('file', 'bot'), 'new-chat')
+})
+
+test('an older batch ack preserves overflow first raised or raised again while sending', async () => {
+  for (const alreadyOverflowed of [false, true]) {
+    let append = true
+    const { file, ctrl, calls, storageMap, cleanup } = createHandoffFixture('en', async () => {
+      if (append) await ctrl.handleUpsert({ title: 'During send', section: 'todo' })
+    })
+    try {
+      const records = Array.from({ length: 25 }, (_, i) => ({ at: '', id: String(i), summary: 'Edit ' + i }))
+      if (alreadyOverflowed) Object.assign(records[0], { overflow: true })
+      storageMap.set('pending:' + hashText(file).slice(0, 16), records)
+      const input = { instruction: '', clearPendingChanges: true }
+      const first = await ctrl.notifyAgent(input)
+      assert.equal(first.board?.pendingOverflow, true)
+      assert.equal(first.board?.pendingChanges.length, 1)
+      assert.equal(first.board?.pendingChanges[0].title, 'During send')
+      assert.ok(first.board!.pendingChanges[0].overflowGeneration! > 0)
+      assert.equal(calls[0].join(' ').includes('Overflow:'), alreadyOverflowed)
+      append = false
+      await ctrl.handleUpsert({ title: 'Later', section: 'todo' })
+      const second = await ctrl.notifyAgent({ ...input, expectedChangeIds: [first.board!.pendingChanges[0].id] })
+      assert.match(calls[1].join(' '), /Overflow:/)
+      assert.equal(second.board?.pendingChanges[0].title, 'Later')
+      assert.ok(!second.board?.pendingOverflow)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('overflow generations survive restarts, item acks and stale scoped batch acks', async () => {
+  const host = makeFakeOrca({ settingsMap: {} })
+  const records = Array.from({ length: 26 }, (_, i) => ({ at: '', id: String(i), summary: 'Edit ' + i }))
+  const first = await createPendingStore(host).write('file', records)
+  assert.ok(first.ok)
+  const generation = first.items[0].overflowGeneration!
+  const store = createPendingStore(host)
+  const next = await store.append('file', 'next')
+  const current = next.items[0].overflowGeneration!
+  assert.ok(current > generation)
+  await store.ackSentIds('file', [next.items[0].id], generation)
+  assert.equal((await store.read('file')).items[0].overflowGeneration, current)
+  await store.ackSentIds('file', [next.items[1].id])
+  assert.equal((await store.read('file')).items[0].overflowGeneration, current)
+  await store.ackSentIds('file', [next.addedId!], current)
+  assert.ok(!(await store.read('file')).items[0].overflow)
+})
+
+test('MCP reopen breaks completion continuity and the digest ends with the actual section', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const [task] = (await ctrl.handleUpsert({ title: 'Review', section: 'todo' })).items
+    await ctrl.handleClearPending()
+    const [done] = (await ctrl.handleToggle({ id: task.id })).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const reopened = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, id: done.id, expectedRev: done.rev, requestId: 'reopen', section: 'todo'
+    })
+    assert.ok(reopened.ok)
+    const board = await ctrl.handleUpsert({ id: done.id, title: task.title, section: 'todo', note: 'check again' })
+    const [complete, update] = board.pendingChanges
+    assert.equal(complete.afterRev, '')
+    assert.equal(update.previousRev, reopened.rev)
+    assert.notEqual(complete.afterRev, update.previousRev)
+    assert.deepEqual(coalesceChanges(board.pendingChanges), [complete, update])
+    const legacy = coalesceChanges([{ ...complete, afterRev: undefined }, { ...update, previousRev: undefined }])
+    assert.equal(legacy[0].kind, 'update')
+    await ctrl.notifyAgent({ instruction: '' })
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.match(body, /Completed[\s\S]+Review[\s\S]+Updated[\s\S]+Review.*todo.*check again/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('interleaved edits fold continuous chains and preserve chronology across external revisions', () => {
+  const service = createBotService(async () => { throw new Error() })
+  const move = { at: '', summary: '', kind: 'move' as const, itemId: 'a', title: 'Task A' }
+  for (const [first, final] of [['urgent', 'doing'], ['doing', 'urgent']] as const) {
+    const a = { ...move, id: '1', section: first, previousRev: 'old', afterRev: 'middle' }
+    const b = { ...move, id: '2', itemId: 'b', title: 'Task B', section: 'todo' as const }
+    const last = { ...move, id: '3', section: final, previousRev: 'middle', afterRev: 'new' }
+    const edits = [a, b, last]
+    const compact = coalesceChanges(edits)
+    assert.deepEqual(compact.map((c) => c.id), ['2', '3'])
+    assert.equal(compact[1].previousRev, '')
+    assert.equal(compact[1].previousItemId, undefined)
+    assert.equal(compact[1].section, final)
+    assert.equal(coalesceChanges(edits, new Set(['1'])).length, 3)
+    const heading = final === 'doing' ? 'In Progress' : 'Urgent'
+    const folded = service.buildBatchSyncMessage(edits, 'file', '', false).body
+    assert.equal(folded.match(/Task A/g)?.length, 1)
+    assert.ok(folded.includes('**' + heading + '**\n- Task A'))
+    const broken = service.buildBatchSyncMessage([a, b, { ...last, previousRev: 'external' }], 'file', '', false).body
+    assert.equal(broken.match(/Task A/g)?.length, 2)
+    assert.ok(broken.indexOf('Task A') < broken.indexOf('Task B') && broken.indexOf('Task B') < broken.indexOf(heading))
+  }
+})
+
+test('cancelled batch skips the bot and sync chat, clearing only requested records when asked', async () => {
+  for (const language of ['en', 'zh-CN']) {
+    const { file, ctrl, calls, storageMap, cleanup } = createHandoffFixture(language)
+    try {
+      const chatKey = 'dispatchChats:' + hashText(file).slice(0, 16)
+      const chat = { batchSync: { planner: { chatId: 'sync', sendCount: 29, updatedAt: Date.now() } } }
+      storageMap.set(chatKey, chat)
+      const created = await ctrl.handleUpsert({ title: 'Temporary', section: 'todo' })
+      const canceled = await ctrl.handleDelete({ id: created.lastMutatedId! })
+      await ctrl.handleUpsert({ title: 'Keep', section: 'todo' })
+      const input = { instruction: '', expectedChangeIds: canceled.pendingChanges.map((c) => c.id) }
+      const kept = await ctrl.notifyAgent(input)
+      assert.equal(kept.ok, false)
+      assert.equal(kept.board?.pendingChanges.length, 3)
+      const cleared = await ctrl.notifyAgent({ ...input, clearPendingChanges: true })
+      assert.equal(cleared.ok, false)
+      assert.equal(cleared.targetBot, 'planner')
+      assert.match(cleared.message, language === 'en' ? /cancelled.*cleared without notifying/ : /抵消.*已清除.*未通知/)
+      assert.deepEqual(cleared.board?.pendingChanges.map((c) => c.title), ['Keep'])
+      assert.equal(calls.length, 0)
+      assert.deepEqual(storageMap.get(chatKey), chat)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('invalid optional pending metadata is stripped and message failures leave both dispatch locks free', async () => {
+  const { file, ctrl, calls, storageMap, cleanup } = createHandoffFixture('en')
+  try {
+    const created = await ctrl.handleUpsert({ title: 'Task', section: 'todo' })
+    const record = { id: 'broken', at: '', summary: 'Legacy edit' }
+    storageMap.set('pending:' + hashText(file).slice(0, 16), [null, {
+      ...record, title: {}, kind: 'invalid', section: 'invalid', itemId: 1, previousItemId: [],
+      changedFields: ['note', 1], notePreview: 1, previousRev: {}, afterRev: [], overflow: 'false'
+    }, { ...record, id: 'other', changedFields: 'detail' }])
+    assert.deepEqual((await ctrl.handleLoad()).pendingChanges, [record, { ...record, id: 'other' }])
+    // 在构造正文时抛错，重试必须能拿到同一条变更和同一目标的锁。
+    const instruction = { trim: () => ({ toString() { throw new Error('render failed') } }) } as unknown as string
+    const item = { itemId: created.lastMutatedId, ackChangeId: record.id }
+    await assert.rejects(ctrl.notifyAgent({ ...item, instruction }), /render failed/)
+    await assert.rejects(ctrl.notifyAgent({ instruction }), /render failed/)
+    assert.equal(calls.length, 0)
+    const synced = await ctrl.notifyAgent({ instruction: '' })
+    assert.ok(synced.ok)
+    assert.match(calls[0].join(' '), /2 edits.*Legacy edit/s)
+    assert.ok((await ctrl.notifyAgent({ ...item, instruction: '' })).ok)
+    assert.equal(calls.length, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test('access changes reject a stale resolved ledger before any setting is written, including symlink switches', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-ledger-access-')))
+  const a = join(dir, 'a.md')
+  const b = join(dir, 'b.md')
+  const link = join(dir, 'active.md')
+  const settingsMap = { todoFilePath: link, agentAccess: 'off', language: 'en' }
+  const host = makeFakeOrca({ settingsMap })
+  const writes: string[] = []
+  const set = host.settings.set
+  host.settings.set = async (key, value) => {
+    writes.push(key)
+    await set(key, value)
+  }
+  const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+  try {
+    writeFileSync(a, '## Todo\n- [ ] **A**\n')
+    writeFileSync(b, '## Todo\n- [ ] **B**\n')
+    symlinkSync(a, link)
+    const original = await ctrl.handleLoad()
+    assert.equal(original.filePath, a)
+    unlinkSync(link)
+    symlinkSync(b, link)
+    const rejected = await ctrl.handleSaveSettings({
+      expectedFilePath: original.filePath, agentAccess: 'read-write', defaultBot: 'other', language: 'zh-CN'
+    })
+    assert.match(rejected.conflict ?? '', /file changed/)
+    assert.equal(rejected.filePath, b)
+    assert.equal(rejected.items[0].title, 'B')
+    assert.deepEqual(writes, [])
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+    await ctrl.handleSaveSettings({ expectedFilePath: b, agentAccess: 'read' })
+    assert.deepEqual(writes, ['agentAccess'])
+    await ctrl.handleSaveSettings({ expectedFilePath: a, todoFilePath: a, agentAccess: 'off' })
+    assert.deepEqual(writes, ['agentAccess', 'agentAccess', 'todoFilePath'])
+    assert.ok((await ctrl.handleSaveSettings({ expectedFilePath: b, agentAccess: 'read' })).conflict)
+    assert.equal(settingsMap.agentAccess, 'off')
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('same-ledger tightening survives a later defaultBot failure', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-tighten-')))
+  const file = join(dir, 'TODO.md')
+  const settingsMap = { todoFilePath: file, agentAccess: 'read-write' }
+  const host = makeFakeOrca({ settingsMap })
+  const set = host.settings.set
+  host.settings.set = async (key, value) => {
+    if (key === 'defaultBot') throw new Error('bot rejected')
+    await set(key, value)
+  }
+  const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+  try {
+    await assert.rejects(ctrl.handleSaveSettings({
+      agentAccess: 'off', defaultBot: 'other', expectedFilePath: file
+    }), /bot rejected/)
+    assert.equal(settingsMap.agentAccess, 'off')
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('chat migration selects only a post-commit unique anchor and clears it when none remains', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const shared = { label: 'Shared', url: 'https://example.org/repo/issues/1' }
+  const unique = { label: 'Unique', url: 'https://example.org/repo/issues/2' }
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    await ctrl.handleUpsert({ title: 'Other', section: 'todo', links: [shared] })
+    const [task] = (await ctrl.handleUpsert({ title: 'First', section: 'todo', links: [unique] })).items
+    storageMap.set(key, { items: { [task.id]: { bot: { chatId: 'linked', updatedAt: 1 } } } })
+    const changed = await ctrl.handleUpsert({
+      id: task.id, title: 'Second', section: 'todo', links: [shared, unique]
+    })
+    const read = (id: string) => (storageMap.get(key) as LedgerChatBindings).items[id].bot
+    assert.equal(read(changed.lastMutatedId!).primaryUrl, unique.url)
+    const moved = await ctrl.handleUpsert({
+      id: changed.lastMutatedId, title: 'Third', section: 'todo', links: [shared]
+    })
+    assert.equal(read(moved.lastMutatedId!).chatId, 'linked')
+    assert.equal(read(moved.lastMutatedId!).primaryUrl, undefined)
+    await ctrl.handleDelete({ id: moved.lastMutatedId! })
+    assert.equal((await ctrl.handleLoad()).itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP rename back recovers only verified orphan bots and prefers the current exact binding', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const url = 'https://example.org/repo/pull/7'
+  const shared = 'https://example.org/repo/pull/8'
+  const original = '## Todo\n- [ ] **Original** → [shared](' + shared + ') [unique](' + url + ')\n' +
+    '- [ ] **Other** → [shared](' + shared + ')\n'
+  try {
+    writeFileSync(file, original)
+    const [old] = (await ctrl.handleLoad()).items
+    writeFileSync(file, original.replace('Original', 'External'))
+    const [live] = (await ctrl.handleLoad({ force: true })).items
+    const legacy = { chatId: 'verified', title: 'Prior', updatedAt: 9, primaryUrl: url, itemNumbers: [4] }
+    storageMap.set(key, { items: {
+      [old.id]: {
+        keep: legacy, bot: legacy, shared: { ...legacy, primaryUrl: shared },
+        unrelated: { ...legacy, primaryUrl: 'https://example.org/repo/pull/9' }, noUrl: { chatId: 'lost', updatedAt: 2 }
+      },
+      [live.id]: { bot: { chatId: 'current', updatedAt: 1 } }
+    } })
+    assert.equal((await ctrl.handleLoad()).itemChats?.[live.id]?.keep, 'verified')
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const updated = await ctrl.callAgentTool('agent_todos_update', {
+      requestId: 'back', ledgerId, id: live.id, expectedRev: live.rev, patch: { title: old.title }
+    })
+    assert.equal(updated.id, old.id)
+    const { items } = storageMap.get(key) as LedgerChatBindings
+    assert.equal(items[live.id], undefined)
+    assert.deepEqual(items[old.id], {
+      keep: { ...legacy, title: old.title },
+      bot: { chatId: 'current', updatedAt: 1, title: old.title, primaryUrl: url }
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('dispatch lock survives invalidation and restoration while receipts and auto-move stay invalid', async () => {
+  const original = '## Todo\n- [ ] **Task**\n'
+  const request = { itemId: parseTodoMarkdown(original).items[0].id, targetBot: 'planner', instruction: '' }
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en', async () => {
+    if (calls.length > 1) return
+    writeFileSync(file, original + '  - Note: external\n')
+    await ctrl.handleUpsert({ title: 'Another', section: 'todo' })
+    writeFileSync(file, original)
+    const blocked = await ctrl.notifyAgent(request)
+    assert.match(blocked.message, /already being dispatched/)
+  })
+  try {
+    writeFileSync(file, original)
+    const sent = await ctrl.notifyAgent({ ...request, moveToDoing: true })
+    assert.ok(sent.ok && sent.warning)
+    assert.equal(calls.length, 1)
+    assert.equal(sent.board?.items[0].section, 'todo')
+    assert.equal(sent.board?.itemChats, undefined)
+    assert.ok((await ctrl.notifyAgent(request)).ok)
+    assert.equal(calls.length, 2)
+  } finally {
+    cleanup()
+  }
+})
+
+test('compaction to zero preserves overflow through restart, subsequent edits and a scoped sync', async () => {
+  const { ctrl, file, calls, storageMap, cleanup } = createHandoffFixture('en')
+  const host = makeFakeOrca({ settingsMap: {}, storageMap })
+  try {
+    const changes = Array.from({ length: 13 }, (_, i) => {
+      const change = { at: '', summary: 'Cancelled', itemId: String(i) }
+      return [
+        { ...change, id: 'a' + i, kind: 'add' as const },
+        { ...change, id: 'd' + i, kind: 'delete' as const }
+      ]
+    }).flat()
+    Object.assign(changes[0], { overflow: true, overflowGeneration: 7 })
+    const saved = await createPendingStore(host).write(file, changes)
+    assert.ok(saved.ok)
+    const [notice] = saved.items
+    assert.equal(saved.items.length, 1)
+    assert.equal(notice.id, 'ovf_7')
+    assert.ok(notice.overflowOnly && notice.overflow)
+    const board = await ctrl.handleLoad()
+    assert.ok(board.pendingOverflow && board.pendingChanges[0].overflowOnly)
+    const edited = await ctrl.handleUpsert({ title: 'Real edit', section: 'todo' })
+    assert.equal(edited.pendingChanges.length, 1)
+    assert.equal(edited.pendingChanges[0].overflowOnly, undefined)
+    assert.equal(edited.pendingChanges[0].overflowGeneration, 7)
+    const sent = await ctrl.notifyAgent({
+      instruction: '', clearPendingChanges: true, expectedChangeIds: [edited.lastMutatedChangeId!]
+    })
+    assert.ok(sent.ok)
+    assert.match(calls[0].join(' '), /1 edits.*Real edit.*Overflow:/s)
+    assert.deepEqual(sent.board?.pendingChanges, [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('stale or item-only ack of the last ID leaves only an overflow notice until the right batch ack', async () => {
+  const { ctrl, file, calls, storageMap, cleanup } = createHandoffFixture('en', async () => {
+    const edited = await ctrl.handleUpsert({ title: 'Concurrent edit', section: 'todo' })
+    assert.deepEqual(edited.pendingChanges.map((c) => c.id), ['ovf_9', edited.lastMutatedChangeId])
+  })
+  try {
+    const store = createPendingStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+    for (const generation of [undefined, 8]) {
+      await store.write(file, [{ id: 'last', at: '', summary: 'Final', overflow: true, overflowGeneration: 9 }])
+      await store.ackSentIds(file, ['last'], generation)
+      const { items } = await store.read(file)
+      assert.equal(items.length, 1)
+      assert.ok(items[0].overflowOnly && items[0].overflow)
+      assert.equal(items[0].overflowGeneration, 9)
+    }
+    const sent = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(sent.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.match(body, /Overflow: earlier edits/)
+    assert.ok(!/Earlier edits truncated|^- /m.test(body))
+    assert.equal(sent.board?.pendingOverflow, undefined)
+    assert.deepEqual(sent.board?.pendingChanges.map((c) => c.title), ['Concurrent edit'])
+  } finally {
+    cleanup()
+  }
+})
+
+for (const field of ['agentAccess', 'todoFilePath'] as const) {
+  test('settings verify persisted ' + field + ' before any write, even after a failed read', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'todos-settings-baseline-')))
+    const a = join(dir, 'a.md')
+    const b = join(dir, 'b.md')
+    const settingsMap = { todoFilePath: a, agentAccess: 'off', language: 'en' }
+    const writes: string[] = []
+    let failRead = false
+    const host = makeFakeOrca({
+      settingsMap,
+      settingsGetError: (key) => failRead && key === field ? new Error('settings unavailable') : null
+    })
+    const set = host.settings.set
+    host.settings.set = async (key, value) => {
+      writes.push(key)
+      await set(key, value)
+    }
+    const ctrl = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    try {
+      const initial = await ctrl.handleLoad()
+      const request = field === 'agentAccess'
+        ? { todoFilePath: b, expectedAgentAccess: initial.config.agentAccess, defaultBot: 'other' }
+        : { agentAccess: 'read-write' as const, expectedFilePath: initial.filePath, defaultBot: 'other' }
+      // 模拟另一面板已写入，当前 Worker 因读取失败还保留旧快照。
+      if (field === 'agentAccess') settingsMap.agentAccess = 'read-write'
+      else settingsMap.todoFilePath = b
+      failRead = true
+      await ctrl.loadSettings()
+      assert.equal((await ctrl.handleLoad()).filePath, a)
+      await assert.rejects(ctrl.handleSaveSettings(request), /settings unavailable/)
+      assert.deepEqual(writes, [])
+      assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+
+      failRead = false
+      const rejected = await ctrl.handleSaveSettings(request)
+      assert.match(rejected.conflict ?? '', /Reopen Settings/)
+      assert.deepEqual(writes, [])
+      assert.equal(rejected.filePath, settingsMap.todoFilePath)
+      assert.equal(rejected.config.agentAccess, settingsMap.agentAccess)
+      assert.equal(rejected.config.defaultBot, '')
+      const confirmed = await ctrl.handleSaveSettings(field === 'agentAccess'
+        ? { todoFilePath: b, expectedAgentAccess: rejected.config.agentAccess }
+        : { agentAccess: 'read-write', expectedFilePath: rejected.filePath })
+      assert.equal(confirmed.conflict, undefined)
+      assert.equal(confirmed.filePath, b)
+      assert.equal(confirmed.config.agentAccess, 'read-write')
+    } finally {
+      ctrl.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+}
+
+test('dispatch locks the original revision across MCP rename and external revert, not a different revision', async () => {
+  const original = '## Todo\n- [ ] **Original**\n'
+  const [item] = parseTodoMarkdown(original).items
+  const input = { itemId: item.id, targetBot: 'planner', instruction: '' }
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en', async () => {
+    if (calls.length !== 1) return
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const renamed = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, id: item.id, expectedRev: item.rev, requestId: 'rename', patch: { title: 'Changed' }
+    })
+    assert.ok(renamed.ok && renamed.id !== item.id)
+    writeFileSync(file, original)
+    const blocked = await ctrl.notifyAgent({ ...input, expectedItemRev: item.rev })
+    assert.match(blocked.message, /already being dispatched/)
+    assert.equal(calls.length, 1)
+    writeFileSync(file, original + '  - Note: distinct\n')
+    const different = await ctrl.notifyAgent(input)
+    assert.ok(different.ok && different.chatId)
+    assert.equal(different.board?.itemChats?.[item.id]?.planner, different.chatId)
+  })
+  try {
+    writeFileSync(file, original)
+    const sent = await ctrl.notifyAgent(input)
+    assert.ok(sent.ok && sent.warning)
+    assert.equal(calls.length, 2)
+    assert.notEqual(sent.board?.itemChats?.[item.id]?.planner, sent.chatId)
+    writeFileSync(file, original)
+    assert.ok((await ctrl.notifyAgent(input)).ok)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a new task taking an orphan ID rescues chats only for their uniquely verified owner', async () => {
+  const { file, ctrl, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const url = 'https://example.org/repo/issues/11'
+  const otherUrl = 'https://example.org/repo/issues/12'
+  // 续行链接不参与 ID 种子，后来无链接的新任务可以占用旧键。
+  const original = '## Todo\n- [ ] [11:00] **Review**: start\n  > [first](' + url + ') [second](' + otherUrl + ')\n'
+  try {
+    writeFileSync(file, original)
+    const [old] = (await ctrl.handleLoad()).items
+    writeFileSync(file, original.replace('Review', 'Renamed'))
+    const [owner] = (await ctrl.handleLoad({ force: true })).items
+    const entry = { chatId: 'verified', updatedAt: 3, title: old.title, primaryUrl: otherUrl, itemNumbers: [7] }
+    const direct = { chatId: 'direct', updatedAt: 1 }
+    storageMap.set(key, { items: {
+      [old.id]: { keep: entry, exact: entry, ambiguous: entry, unrelated: { ...entry, primaryUrl: 'https://example.org/issues/42' } },
+      [owner.id]: { exact: direct },
+      orphan: { ambiguous: { ...entry, primaryUrl: url, chatId: 'second' } }
+    } })
+    const before = await ctrl.handleLoad()
+    assert.equal(before.itemChats?.[owner.id]?.keep, 'verified')
+    assert.equal(before.itemChats?.[owner.id]?.ambiguous, undefined)
+    const board = await ctrl.handleUpsert({ title: old.title, section: 'todo', timestamp: old.timestamp, detail: 'start' })
+    assert.equal(board.lastMutatedId, old.id)
+    assert.equal(board.itemChats?.[old.id], undefined)
+    const { items } = storageMap.get(key) as LedgerChatBindings
+    assert.equal(items[old.id], undefined)
+    assert.deepEqual(items[owner.id], { exact: direct, keep: { ...entry, title: owner.title, primaryUrl: url } })
+    assert.equal((await ctrl.handleLoad()).itemChats?.[owner.id]?.keep, 'verified')
+  } finally {
+    cleanup()
+  }
+})
+
+test('a concurrent bot acknowledging the same overflow removes the first in-flight notice immediately', async () => {
+  const { file, ctrl, storageMap, calls, cleanup } = createHandoffFixture('en', async () => {
+    if (calls.length !== 1) return
+    const edited = await ctrl.handleUpsert({ title: 'New edit', section: 'todo' })
+    assert.ok(edited.pendingChanges[0].overflowOnly)
+    const second = await ctrl.notifyAgent({ targetBot: 'reviewer', instruction: '', clearPendingChanges: true })
+    assert.ok(second.ok)
+    assert.deepEqual(second.board?.pendingChanges, [])
+    assert.deepEqual(storageMap.get(key), [])
+    await ctrl.handleUpsert({ title: 'Later', section: 'todo' })
+  })
+  const key = 'pending:' + hashText(file).slice(0, 16)
+  try {
+    storageMap.set(key, [{ id: 'ovf_7', at: '', summary: 'Earlier edits truncated',
+      overflow: true, overflowOnly: true, overflowGeneration: 7 }])
+    const result = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(result.ok)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(result.board?.pendingChanges.map((c) => c.title), ['Later'])
+    assert.equal(result.board?.pendingOverflow, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('flagless overflow placeholders cannot survive storage reads or in-flight writes', async () => {
+  const storageMap = new Map<string, unknown>()
+  const store = createPendingStore(makeFakeOrca({ settingsMap: {}, storageMap }))
+  const key = 'pending:' + hashText('file').slice(0, 16)
+  const notice = { id: 'ovf_8', at: '', summary: 'Earlier edits truncated', overflowOnly: true as const }
+  const real = { id: 'real', at: '', summary: 'Edit' }
+  storageMap.set(key, [notice, real])
+  assert.deepEqual((await store.read('file')).items, [real])
+  store.markInFlight('file', [notice.id])
+  await store.write('file', [notice, real])
+  assert.deepEqual(storageMap.get(key), [real])
+})
+
+test('switching ledgers writes the path before the bot and disables access on a mismatch or read failure', async () => {
+  for (const failure of ['path', 'access', 'read', 'off']) {
+    const writes: string[] = []
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en', undefined, (key) =>
+      failure === 'read' && key === 'agentAccess' && writes.length === 1 ? new Error('unavailable') : null)
+    const other = file + '.other'
+    try {
+      await ctrl.handleSaveSettings({ agentAccess: 'off' })
+      const { get, set } = host.settings
+      host.settings.set = async (key, value) => {
+        writes.push(key)
+        if (failure === 'path' && key === 'todoFilePath') throw new Error('path failed')
+        if (failure === 'off' && writes.length > 1) throw new Error('storage offline')
+        await set(key, value)
+        if (value === other && failure !== 'read') await set('agentAccess', 'read-write')
+      }
+      const saving = ctrl.handleSaveSettings({
+        todoFilePath: other, expectedAgentAccess: 'off', defaultBot: 'other', language: 'zh-CN', pollIntervalSec: 2
+      })
+      if (failure === 'path') {
+        await assert.rejects(saving, /path failed/)
+        assert.deepEqual(writes, ['todoFilePath', 'agentAccess'])
+      } else {
+        const board = await saving
+        assert.match(board.conflict ?? '', /access changed/)
+        assert.deepEqual(writes, ['todoFilePath', 'agentAccess'])
+        assert.equal(board.filePath, other)
+        assert.equal(board.config.agentAccess, 'off')
+        if (failure === 'off') assert.match(board.configWarning ?? '', /blocked locally/)
+        else assert.equal(await get('agentAccess'), 'off')
+        await ctrl.onSettingsChangedExternal()
+        assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+        if (failure === 'off') {
+          host.settings.set = set
+          const confirmed = await ctrl.handleSaveSettings({ expectedFilePath: other, agentAccess: 'off' })
+          assert.equal(confirmed.configWarning, undefined)
+          assert.equal(await get('agentAccess'), 'off')
+        }
+      }
+      assert.equal(await get('defaultBot'), 'planner')
+      assert.equal(await get('language'), 'en')
+      if (failure === 'path') assert.equal(await get('todoFilePath'), file)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('access grants verify the ledger after ordinary settings and again after the grant', async () => {
+  for (const failure of ['before', 'after', 'read', 'externalOff']) {
+    const writes: unknown[] = []
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en', undefined, (key) =>
+      failure === 'read' && key === 'todoFilePath' && writes.length === 2 ? new Error('unavailable') : null)
+    try {
+      await ctrl.handleSaveSettings({ agentAccess: 'read' })
+      const { set } = host.settings
+      host.settings.set = async (key, value) => {
+        writes.push(value)
+        await set(key, value)
+        if (key === (failure === 'before' ? 'pollIntervalSec' : 'agentAccess') && failure !== 'read') {
+          await set('todoFilePath', file + '.other')
+          if (failure === 'externalOff') await set('agentAccess', 'off')
+        }
+      }
+      const result = await ctrl.handleSaveSettings({ expectedFilePath: file, agentAccess: 'read-write', pollIntervalSec: 5 })
+      assert.match(result.conflict ?? '', /file changed/)
+      assert.deepEqual(writes, failure === 'before' ? [5, 'off'] : [5, 'read-write', 'off'])
+      assert.equal(result.config.agentAccess, 'off')
+      assert.equal(await host.settings.get('agentAccess'), 'off')
+      if (failure === 'externalOff') assert.equal(result.filePath, file + '.other')
+      assert.equal((await ctrl.callAgentTool('agent_todos_add', {})).code, 'ACCESS_DENIED')
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('queue compaction and digest never join One → Temp → Final to Two → One', async () => {
+  const { file, ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] **One**\n- [ ] **Two**\n')
+    const [one, two] = (await ctrl.handleLoad()).items
+    for (let i = 0; i < 22; i++) await ctrl.handleUpsert({ title: 'Filler ' + i, section: 'todo' })
+    const temp = await ctrl.handleUpsert({ id: one.id, section: 'todo', title: 'Temp' })
+    const reused = await ctrl.handleUpsert({ id: two.id, section: 'todo', title: 'One' })
+    assert.equal(reused.lastMutatedId, one.id)
+    assert.equal(reused.lastMutatedRev, one.rev)
+    await ctrl.handleUpsert({ id: temp.lastMutatedId, section: 'todo', title: 'Final' })
+    const { pendingChanges } = await ctrl.handleLoad()
+    assert.equal(pendingChanges.length, 24)
+    assert.deepEqual(pendingChanges.slice(-2).map((c) => c.title), ['One', 'Final'])
+    assert.equal(pendingChanges.at(-1)?.previousRev, '')
+    assert.equal(pendingChanges.at(-1)?.previousItemId, undefined)
+    assert.deepEqual(coalesceChanges(pendingChanges), pendingChanges)
+    assert.ok((await ctrl.notifyAgent({ instruction: '' })).ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.match(body, /- One.*\n- Final/)
+    const next = await ctrl.handleUpsert({ id: pendingChanges.at(-1)?.itemId, section: 'todo', title: 'Latest' })
+    assert.deepEqual(next.pendingChanges.slice(-2).map((c) => c.title), ['One', 'Latest'])
+    assert.equal(next.pendingChanges.at(-1)?.previousRev, '')
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP rename back keeps the deferred dispatch and never promotes an independent orphan', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const url = 'https://example.org/repo/issues/7'
+  const store = createDispatchChatStore(host)
+  function rename(title: string) {
+    const raw = '## Todo\n- [ ] **' + title + '** → [Issue](' + url + ')\n'
+    writeFileSync(file, raw)
+    return parseTodoMarkdown(raw).items[0]
+  }
+  try {
+    const first = rename('First')
+    const original = { chatId: 'chat-1', updatedAt: 1, primaryUrl: url }
+    storageMap.set(key, { items: { [first.id]: { bot: original, independent: original, stale: original } } })
+    const second = rename('Second')
+    await store.setItemChat(file, second, 'bot', 'chat-2', {
+      anchors: uniqueAnchors([second]), liveIds: new Set([second.id]), deferPrune: true
+    })
+    const before = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(before[second.id].bot.migratedFrom, first.id)
+    before[second.id].independent = { ...original, updatedAt: 2, chatId: 'unrelated' }
+    before[second.id].stale = { ...before[second.id].bot, migratedFromUpdatedAt: 0 }
+    const third = rename('Third')
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, { [third.id]: { bot: 'chat-2' } })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const saved = await ctrl.callAgentTool('agent_todos_update', {
+      requestId: 'back', ledgerId, id: third.id, expectedRev: third.rev, patch: { title: second.title }
+    })
+    assert.equal(saved.id, second.id)
+    const { items } = storageMap.get(key) as LedgerChatBindings
+    assert.equal(items[first.id], undefined)
+    assert.deepEqual(items[second.id].bot.chatIds, ['chat-1', 'chat-2'])
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, { [second.id]: { bot: 'chat-2' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a prepended duplicate rescues only a displaced unique link absent from the deleted task', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const first = 'https://example.org/repo/issues/1'
+  const second = 'https://example.org/repo/issues/2'
+  const shared = 'https://example.org/repo/issues/3'
+  const row = (url: string) => '- [ ] **Review**: start\n  > [Issue](' + url + ') [Shared](' + shared + ')\n'
+  try {
+    writeFileSync(file, '## Todo\n' + row(first))
+    const [original] = (await ctrl.handleLoad()).items
+    const history = { chatId: 'chat-1', updatedAt: 1, primaryUrl: first, itemNumbers: [7] }
+    storageMap.set(key, { items: { [original.id]: {
+      keep: history, noUrl: { chatId: 'deleted', updatedAt: 1 },
+      deleted: { ...history, primaryUrl: second }, shared: { ...history, primaryUrl: shared }
+    } } })
+    writeFileSync(file, '## Todo\n' + row(second) + row(first))
+    const [prepended, shifted] = (await ctrl.handleLoad({ force: true })).items
+    assert.equal(prepended.id, original.id)
+    assert.equal(shifted.id, original.id + '_2')
+    const deleted = await ctrl.handleDelete({ id: prepended.id, expectedRev: prepended.rev })
+    assert.equal(deleted.items[0].id, original.id)
+    assert.deepEqual(deleted.itemChats, { [original.id]: { keep: 'chat-1' } })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {
+      [original.id]: { keep: { ...history, title: 'Review' } }
+    })
+    await ctrl.handleDelete({ id: original.id })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {})
+  } finally {
+    cleanup()
+  }
+})
+
+test('failed swap is visible immediately and replays before delete without losing the survivor', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(file, '## Urgent\n- [ ] **Same**\n  - Note: first\n## Todo\n- [ ] **Same**\n  - Note: second\n## Done\n')
+    const [a, b] = (await ctrl.handleLoad()).items
+    const first = { chatId: 'first', chatIds: ['prior', 'first'], itemNumbers: [1], updatedAt: 1 }
+    const old = { [a.id]: { bot: first }, [b.id]: { bot: { chatId: 'second', updatedAt: 2 } } }
+    storageMap.set(key, { items: old })
+    const { set } = host.storage
+    host.storage.set = async (k, value) => {
+      if (k === key) throw new Error('swap failed')
+      if (k.startsWith('pending:')) throw new Error('pending failed')
+      await set(k, value)
+    }
+    const swapped = await ctrl.handleToggle({ id: a.id, checked: true })
+    assert.match(swapped.storageError ?? '', /Chat bindings queued.*storage update failed.*Pending queue.*pending failed/)
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, old)
+    assert.deepEqual(swapped.itemChats, { [a.id]: { bot: 'second' }, [b.id]: { bot: 'first' } })
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, swapped.itemChats)
+    host.storage.set = set
+    const remaining = await ctrl.handleDelete({ id: a.id })
+    assert.equal(remaining.storageError, undefined)
+    assert.equal(remaining.items[0].note, 'first')
+    assert.deepEqual(remaining.itemChats, { [a.id]: { bot: 'first' } })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {
+      [a.id]: { bot: { ...first, title: 'Same' } }
+    })
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, remaining.itemChats)
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP preserves receipt and refresh warnings alongside a failed chat migration', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(file, '## Todo\n- [ ] **Original**\n')
+    const [old] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [old.id]: { bot: { chatId: 'saved', updatedAt: 1 } } } })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    host.storage.set = async () => { throw new Error('offline') }
+    host.panels.post = () => { throw new Error('post failed') }
+    const saved = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, id: old.id, expectedRev: old.rev, requestId: 'rename', patch: { title: 'New' }
+    })
+    assert.ok(saved.ok && typeof saved.id === 'string')
+    assert.match(String(saved.warning), /Receipt saved.*Chat bindings queued.*storage update failed.*refresh failed/)
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, { [saved.id]: { bot: 'saved' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('queued read and write failures replay in order on a no-op chat write, once per ledger', async () => {
+  const file = 'ledger'
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const [a, b, c] = parseTodoMarkdown('## Todo\n- [ ] **A**\n- [ ] **B**\n- [ ] **C**\n').items
+  const entry = { chatId: 'linked', updatedAt: 1, itemNumbers: [9] }
+  const storageMap = new Map<string, unknown>([[key, { items: { [a.id]: { bot: entry } } }]])
+  let failure = ''
+  const store = createDispatchChatStore(makeFakeOrca({
+    settingsMap: {}, storageMap,
+    storageGetError: () => failure === 'get' ? new Error('read failed') : null,
+    storageSetError: () => failure === 'set' ? new Error('write failed') : null
+  }))
+  await store.getVisibleItemChats(file, [a])
+  failure = 'get'
+  await assert.rejects(store.migrateItemChats(file, new Map([[a.id, b]]), [a], [b]), /read failed/)
+  assert.deepEqual((await store.getVisibleItemChats(file, [b])).itemChats, { [b.id]: { bot: 'linked' } })
+  failure = 'set'
+  await assert.rejects(store.migrateItemChats(file, new Map([[b.id, c]]), [b], [c]), /write failed/)
+  failure = ''
+  await store.setBatchSyncChat('other', 'bot', 'batch')
+  const read = () => store.getItemEntries(file, c, new Set(), new Set([c.id]))
+  assert.equal((await read()).bot.chatId, 'linked')
+  await store.clearItemChat(file, a.id, 'bot', 'missing')
+  assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, { [c.id]: { bot: { ...entry, title: 'C' } } })
+  assert.equal((await read()).bot.chatId, 'linked')
+})
+
+test('compaction keeps a revision barrier even when the edit carrying it moves away', () => {
+  const edits = [
+    ['a', 'b', '1', '2'],
+    ['b', 'c', 'external', '4'],
+    ['d', 'e', '5', '6'],
+    ['c', 'f', '4', '7'],
+    ['b', 'g', '2', '8']
+  ].map(([previousItemId, itemId, previousRev, afterRev], i) => ({
+    id: String(i), at: '', summary: '', kind: 'update' as const, previousItemId, itemId, previousRev, afterRev
+  }))
+  const compact = coalesceChanges(edits)
+  assert.deepEqual(compact.map((entry) => entry.itemId), ['b', 'e', 'f', 'g'])
+  assert.deepEqual(coalesceChanges(compact), compact)
+})
+
+test('combined path and access saves reject external switches before or after the grant', async () => {
+  for (const trigger of ['todoFilePath', 'language', 'agentAccess', 'prematureGrant', 'tighten']) {
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+    const b = file + '.b'
+    const c = file + '.c'
+    try {
+      if (trigger !== 'tighten') await ctrl.handleSaveSettings({ agentAccess: 'off' })
+      const { set, get } = host.settings
+      const writes: unknown[] = []
+      host.settings.set = async (key, value) => {
+        writes.push(value)
+        await set(key, value)
+        if (key === trigger && value !== 'off') {
+          await set('todoFilePath', c)
+          await set('agentAccess', 'off')
+        } else if (key === 'todoFilePath' && (trigger === 'prematureGrant' || trigger === 'tighten')) {
+          await set('agentAccess', 'read-write')
+        }
+      }
+      const saved = await ctrl.handleSaveSettings({
+        todoFilePath: b, agentAccess: trigger === 'tighten' ? 'read' : 'read-write', language: 'en'
+      })
+      assert.ok(saved.conflict)
+      assert.equal(await get('todoFilePath'), ['prematureGrant', 'tighten'].includes(trigger) ? b : c)
+      assert.equal(await get('agentAccess'), 'off')
+      assert.equal(writes.at(-1), 'off')
+      assert.equal(writes.includes('read-write'), trigger === 'agentAccess')
+      assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('a bot-only draft cannot write to a different ledger, and invalid target paths reject before writing', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    const board = await ctrl.handleLoad()
+    await host.settings.set('todoFilePath', file + '.other')
+    const rejected = await ctrl.handleSaveSettings({ defaultBot: 'other', expectedFilePath: board.filePath })
+    assert.match(rejected.conflict ?? '', /file changed/)
+    assert.equal(await host.settings.get('defaultBot'), 'planner')
+    symlinkSync(file, file)
+    await assert.rejects(ctrl.handleSaveSettings({ todoFilePath: file, agentAccess: 'off' }), /symlink/i)
+    assert.equal(await host.settings.get('todoFilePath'), file + '.other')
+    assert.equal(await host.settings.get('agentAccess'), undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('three identical seeds recover both displaced chats when the prepended task is deleted', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const row = (issue: number) => '- [ ] **Review**: start\n  > [Issue](https://example.org/repo/issues/' + issue + ')\n'
+  try {
+    writeFileSync(file, '## Todo\n' + row(1) + row(2))
+    const [one, two] = (await ctrl.handleLoad()).items
+    const first = { chatId: 'chat-1', primaryUrl: one.links[0].url, updatedAt: 1, itemNumbers: [1] }
+    const second = { chatId: 'chat-2', primaryUrl: two.links[0].url, updatedAt: 2, itemNumbers: [2] }
+    storageMap.set(key, { items: { [one.id]: { bot: first }, [two.id]: { bot: second } } })
+    writeFileSync(file, '## Todo\n' + row(3) + row(1) + row(2))
+    const [prepended, shifted, last] = (await ctrl.handleLoad({ force: true })).items
+    assert.deepEqual([prepended.id, shifted.id, last.id], [one.id, two.id, one.id + '_3'])
+    const result = await ctrl.handleDelete({ id: prepended.id, expectedRev: prepended.rev })
+    assert.deepEqual(result.itemChats, { [one.id]: { bot: 'chat-1' }, [two.id]: { bot: 'chat-2' } })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {
+      [one.id]: { bot: { ...first, title: 'Review' } }, [two.id]: { bot: { ...second, title: 'Review' } }
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('write-then-timeout receipts prevent double swap on read and on the following delete', async () => {
+  for (const reload of [false, true]) {
+    const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+    const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+    try {
+      writeFileSync(file, '## Urgent\n- [ ] **Same**\n  - Note: first\n## Todo\n- [ ] **Same**\n  - Note: second\n## Done\n')
+      const [a, b] = (await ctrl.handleLoad()).items
+      const first = { chatId: 'first', updatedAt: 1, itemNumbers: [10] }
+      const second = { chatId: 'second', updatedAt: 2 }
+      storageMap.set(key, { items: { [a.id]: { bot: first }, [b.id]: { bot: second } } })
+      const { set } = host.storage
+      host.storage.set = async (k, value) => {
+        await set(k, value)
+        if (k === key) throw new Error('timeout after write')
+      }
+      const swapped = await ctrl.handleToggle({ id: a.id, checked: true })
+      assert.equal(swapped.storageError, 'Chat bindings queued in memory; storage update failed.')
+      assert.deepEqual(swapped.itemChats, { [a.id]: { bot: 'second' }, [b.id]: { bot: 'first' } })
+      const read = () => storageMap.get(key) as LedgerChatBindings
+      const receipts = read().appliedMigrations!
+      assert.equal(receipts.length, 1)
+      assert.equal(receipts[0].length, 12)
+      host.storage.set = set
+      if (reload) {
+        assert.deepEqual((await ctrl.handleLoad()).itemChats, swapped.itemChats)
+        assert.deepEqual((await ctrl.handleLoad()).itemChats, swapped.itemChats)
+      }
+      const result = await ctrl.handleDelete({ id: a.id })
+      assert.equal(result.items[0].note, 'first')
+      assert.deepEqual(read().items, { [a.id]: { bot: { ...first, title: 'Same' } } })
+      assert.equal(read().appliedMigrations?.length, 2)
+      assert.equal(read().appliedMigrations?.[0], receipts[0])
+      assert.notEqual(read().appliedMigrations?.[1], receipts[0])
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('migration snapshots retain identity, titles and link URLs, never task bodies', () => {
+  const url = 'https://example.org/repo/issues/1'
+  const text = 'large'.repeat(100000)
+  const [base] = parseTodoMarkdown('## Todo\n- [ ] **Review**\n').items
+  const before = { ...base, detail: text, note: text, source: text, links: [
+    { label: text, url }, { label: text, url: 'https://example.org/wiki/page' }
+  ] }
+  const after = { ...before, id: 'next', title: 'Changed' }
+  const migration = createChatMigration(new Map([[base.id, after]]), [before], [after])
+  assert.deepEqual(migration.moves, [[base.id, after.id]])
+  assert.deepEqual(migration.prevUrlsById, new Map([[base.id, new Set([url])]]))
+  assert.deepEqual(migration.prevAllUrlsById, new Map([[base.id, new Set([url, 'https://example.org/wiki/page'])]]))
+  assert.deepEqual(migration.items, new Map([[after.id, {
+    id: after.id, title: 'Changed', urls: [url], allUrls: new Set([url, 'https://example.org/wiki/page'])
+  }]]))
+  const serialized = JSON.stringify(migration, (_, value) => value instanceof Map || value instanceof Set ? [...value] : value)
+  assert.ok(serialized.length < 1000)
+})
+
+test('a full migration queue preserves all renames and drains before another ID change', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(file, '## Todo\n- [ ] **Start**\n')
+    let [item] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [item.id]: { bot: { chatId: 'kept', updatedAt: 1 } } } })
+    const { set } = host.storage
+    host.storage.set = async (k, value) => {
+      if (k === key) throw new Error('offline')
+      await set(k, value)
+    }
+    for (let i = 0; i < 20; i++) {
+      const result = await ctrl.handleUpsert({ id: item.id, section: 'todo', title: 'Rename ' + i })
+      item = result.items[0]
+      assert.equal(result.itemChats?.[item.id]?.bot, 'kept')
+    }
+    const noted = await ctrl.handleUpsert({ id: item.id, title: item.title, section: 'todo', note: 'Still editable' })
+    assert.equal(noted.items[0].note, 'Still editable')
+    assert.equal(noted.conflict, undefined)
+    const request = { id: item.id, section: 'todo' as const, title: 'Last' }
+    assert.match((await ctrl.handleUpsert(request)).conflict ?? '', /queue full/)
+    assert.equal((await ctrl.handleLoad()).items[0].id, item.id)
+    host.storage.set = set
+    const result = await ctrl.handleUpsert(request)
+    assert.equal(result.items[0].title, 'Last')
+    const saved = storageMap.get(key) as LedgerChatBindings
+    assert.equal(saved.items[result.items[0].id].bot.chatId, 'kept')
+    assert.equal(saved.appliedMigrations?.length, 20)
+    assert.equal(new Set(saved.appliedMigrations).size, 20)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a sealed add survives compaction and deletion of a new same-minute MCP duplicate', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 12) })
+    for (let i = 0; i < 21; i++) await ctrl.handleUpsert({ title: 'Filler ' + i, section: 'todo' })
+    const b = await ctrl.handleUpsert({ title: 'B', section: 'todo' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'move', id: b.lastMutatedId, expectedRev: b.lastMutatedRev, section: 'doing'
+    })
+    assert.ok(moved.ok)
+    const c = await ctrl.handleUpsert({ id: b.lastMutatedId, title: 'C', section: 'doing' })
+    await ctrl.handleUpsert({ title: 'E', section: 'todo' })
+    await ctrl.handleUpsert({ id: c.lastMutatedId, title: 'F', section: 'doing' })
+    const { items } = await createPendingStore(host).read(file)
+    assert.deepEqual(items.slice(-3).map((entry) => entry.title), ['B', 'E', 'F'])
+    assert.equal(items.at(-3)?.afterRev, '')
+    const added = await ctrl.callAgentTool('agent_todos_add', {
+      ledgerId, requestId: 'new', items: [{ title: 'B' }]
+    })
+    assert.ok(added.ok)
+    const duplicate = (await ctrl.handleLoad()).items.find((item) => item.title === 'B')!
+    assert.equal(duplicate.id, b.lastMutatedId)
+    assert.equal(duplicate.rev, b.lastMutatedRev)
+    const deleted = await ctrl.handleDelete({ id: duplicate.id, expectedRev: duplicate.rev })
+    assert.deepEqual(deleted.pendingChanges.slice(-4).map((entry) => [entry.title, entry.kind]), [
+      ['B', 'add'], ['E', 'add'], ['F', 'update'], ['B', 'delete']
+    ])
+    assert.deepEqual(coalesceChanges(deleted.pendingChanges), deleted.pendingChanges)
+  } finally {
+    mock.timers.reset()
+    cleanup()
+  }
+})
+
+test('add, in-flight edits and target collisions permanently seal evicted revisions', () => {
+  const old = { id: '1', at: '', summary: '', itemId: 'B', afterRev: 'b', kind: 'add' as const }
+  for (const next of [
+    { ...old, id: '2' },
+    { ...old, id: '3', kind: 'update' as const, previousRev: 'b' },
+    { ...old, id: '4', kind: 'update' as const, previousItemId: 'A' }
+  ]) {
+    const inFlight = new Set(['3'])
+    const compact = coalesceChanges([old, next], inFlight)
+    assert.equal(compact[0].afterRev, '')
+    assert.equal(old.afterRev, 'b')
+    assert.deepEqual(coalesceChanges(compact, inFlight), compact)
+  }
+})
+
+test('an access-only pre-grant conflict leaves external settings untouched', async () => {
+  let reads = 0
+  let armed = false
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en', undefined, (key) =>
+    armed && key === 'todoFilePath' && ++reads === 2 ? new Error('read failed') : null)
+  try {
+    await ctrl.handleSaveSettings({ agentAccess: 'read' })
+    const writes: unknown[] = []
+    const { set } = host.settings
+    host.settings.set = async (key, value) => {
+      writes.push(value)
+      await set(key, value)
+    }
+    armed = true
+    const result = await ctrl.handleSaveSettings({ expectedFilePath: file, agentAccess: 'read-write' })
+    assert.match(result.conflict ?? '', /file changed/)
+    assert.deepEqual(writes, [])
+    assert.equal(result.config.agentAccess, 'read')
+  } finally {
+    cleanup()
+  }
+})
+
+test('a failed path switch from read-write to read never grants access to an external ledger', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    await ctrl.handleSaveSettings({ agentAccess: 'read-write' })
+    const { set, get } = host.settings
+    const writes: unknown[] = []
+    host.settings.set = async (key, value) => {
+      if (!writes.length) {
+        await set('todoFilePath', file + '.c')
+        await set('agentAccess', 'off')
+      }
+      writes.push(value)
+      if (key === 'todoFilePath') throw new Error('path rejected')
+      await set(key, value)
+    }
+    await assert.rejects(ctrl.handleSaveSettings({ todoFilePath: file + '.b', agentAccess: 'read' }), /path rejected/)
+    assert.deepEqual(writes, ['off', file + '.b', 'off'])
+    assert.equal(await get('todoFilePath'), file + '.c')
+    assert.equal(await get('agentAccess'), 'off')
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+  } finally {
+    cleanup()
+  }
+})
+
+test('explicit off persists before any access read even when verification is unavailable', async () => {
+  for (const switching of [false, true]) {
+    const events: unknown[] = []
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+    const { set, get } = host.settings
+    const accessRead = mock.method(host.settings, 'get', (key: string) => {
+      if (key !== 'agentAccess') return get(key)
+      events.push('read failed')
+      if (switching) return Promise.reject(new Error('access unavailable'))
+      throw new Error('access unavailable')
+    })
+    try {
+      await set('agentAccess', 'read-write')
+      await ctrl.start()
+      events.length = 0
+      host.settings.set = async (key, value) => {
+        events.push(value)
+        await set(key, value)
+      }
+      const target = switching ? file + '.b' : file
+      const result = await ctrl.handleSaveSettings({
+        agentAccess: 'off', expectedFilePath: file, todoFilePath: switching ? target : undefined
+      })
+      assert.deepEqual(events.slice(0, switching ? 3 : 2), switching ? ['off', target, 'read failed'] : ['off', 'read failed'])
+      assert.equal(result.config.agentAccess, 'off')
+      assert.equal(await get('agentAccess'), 'off')
+      assert.equal(await get('todoFilePath'), target)
+    } finally {
+      accessRead.mock.restore()
+      cleanup()
+    }
+  }
+})
+
+test('same-ledger read tightening verifies both sides of the write and closes on later errors', async () => {
+  for (const trigger of ['before', 'after', 'ordinary', 'blocked']) {
+    let pathReads = 0
+    let armed = false
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en', undefined, (key) =>
+      armed && key === 'todoFilePath' && ++pathReads === 2 && trigger === 'before' ? new Error('path unavailable') : null)
+    try {
+      await ctrl.handleSaveSettings({ agentAccess: 'read-write' })
+      const writes: unknown[] = []
+      const { set, get } = host.settings
+      host.settings.set = async (key, value) => {
+        writes.push(value)
+        if (key === 'defaultBot') throw new Error('bot rejected')
+        if (trigger === 'blocked' && value === 'off') throw new Error('revocation failed')
+        await set(key, value)
+        if (trigger === 'after' && value === 'read') await set('todoFilePath', file + '.c')
+      }
+      armed = true
+      const saving = ctrl.handleSaveSettings({ expectedFilePath: file, agentAccess: 'read', defaultBot: 'other' })
+      if (trigger === 'ordinary' || trigger === 'blocked') await assert.rejects(saving, /bot rejected/)
+      else assert.match((await saving).conflict ?? '', /file changed/)
+      assert.deepEqual(writes, trigger === 'before' ? [] : trigger === 'after' ? ['read', 'off'] : ['read', 'other', 'off'])
+      if (trigger === 'blocked') {
+        assert.equal(await get('agentAccess'), 'read')
+        await ctrl.onSettingsChangedExternal()
+        assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+      } else assert.equal(await get('agentAccess'), trigger === 'before' ? 'read-write' : 'off')
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('a displaced chat whose issue became shared cannot move with the task occupying its ID', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const row = (issue: number, title = 'Review') =>
+    '- [ ] **' + title + '**: start\n  > [Issue](https://example.org/repo/issues/' + issue + ')\n'
+  try {
+    writeFileSync(file, '## Todo\n' + row(1) + row(2))
+    const [one, two] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: {
+      [one.id]: { bot: { chatId: 'chat1', primaryUrl: one.links[0].url, updatedAt: 1 } },
+      [two.id]: { bot: { chatId: 'chat2', primaryUrl: two.links[0].url, updatedAt: 2 } }
+    } })
+    writeFileSync(file, '## Todo\n' + row(3) + row(1) + row(2) + row(2, 'Other'))
+    const [prepended, shifted, last] = (await ctrl.handleLoad({ force: true })).items
+    assert.deepEqual([prepended.id, shifted.id, last.id], [one.id, two.id, one.id + '_3'])
+    const result = await ctrl.handleDelete({ id: prepended.id, expectedRev: prepended.rev })
+    assert.deepEqual(result.itemChats, { [one.id]: { bot: 'chat1' } })
+    assert.equal((storageMap.get(key) as LedgerChatBindings).items[one.id].bot.primaryUrl, one.links[0].url)
+  } finally {
+    cleanup()
+  }
+})
+
+test('moving a unique second link from A to B refreshes stable IDs before A is renamed', async () => {
+  const { ctrl, file, storageMap, host, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const shared = { label: 'Shared', url: 'https://example.org/repo/issues/1' }
+  const unique = { label: 'U', url: 'https://example.org/repo/issues/2' }
+  try {
+    const b = await ctrl.handleUpsert({ section: 'todo', title: 'B', links: [shared] })
+    const a = await ctrl.handleUpsert({ section: 'todo', title: 'A', links: [shared, unique] })
+    const id = a.lastMutatedId!
+    const history = { chatId: 'chat-A', primaryUrl: unique.url, updatedAt: 1, itemNumbers: [7] }
+    storageMap.set(key, { items: { [id]: { bot: history } } })
+    const { set } = host.storage
+    let writes = 0
+    host.storage.set = async (k, value) => {
+      if (k === key) writes++
+      await set(k, value)
+    }
+    const removed = await ctrl.handleUpsert({ id, section: 'todo', title: 'A', links: [shared] })
+    assert.equal(removed.lastMutatedId, id)
+    assert.equal((storageMap.get(key) as LedgerChatBindings).items[id].bot.primaryUrl, undefined)
+    const added = await ctrl.handleUpsert({ id: b.lastMutatedId, section: 'todo', title: 'B', links: [shared, unique] })
+    assert.equal(added.lastMutatedId, b.lastMutatedId)
+    assert.equal(writes, 1)
+    const renamed = await ctrl.handleUpsert({ id, section: 'todo', title: 'Renamed' })
+    assert.notEqual(renamed.lastMutatedId, id)
+    assert.deepEqual(renamed.itemChats, { [renamed.lastMutatedId!]: { bot: 'chat-A' } })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {
+      [renamed.lastMutatedId!]: { bot: { chatId: 'chat-A', updatedAt: 1, itemNumbers: [7], title: 'Renamed' } }
+    })
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP rename seals the original panel add before a same-minute replacement is deleted', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 12) })
+    const a = await ctrl.handleUpsert({ title: 'A', section: 'todo' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const renamed = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rename', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, patch: { title: 'Renamed' }
+    })
+    assert.ok(renamed.ok)
+    const other = await ctrl.handleUpsert({ title: 'Other', section: 'todo' })
+    const added = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'new', items: [{ title: 'A' }] })
+    assert.ok(added.ok)
+    const replacement = (await ctrl.handleLoad()).items.find((item) => item.title === 'A')!
+    assert.equal(replacement.id, a.lastMutatedId)
+    assert.equal(replacement.rev, a.lastMutatedRev)
+    const deleted = await ctrl.handleDelete({ id: replacement.id, expectedRev: replacement.rev })
+    assert.equal(deleted.pendingChanges[0].afterRev, '')
+    assert.equal(deleted.pendingChanges[1].afterRev, other.lastMutatedRev)
+    assert.ok((await ctrl.notifyAgent({ instruction: '' })).ok)
+    assert.match(calls[0][calls[0].indexOf('--body') + 1], /\*\*Added\*\*\n- A\n- Other\n\n\*\*Deleted\*\*\n- A\n/)
+  } finally {
+    mock.timers.reset()
+    cleanup()
+  }
+})
+
+test('anchor refresh replays after storage failure and skips displaced or unchanged bots', async () => {
+  const file = 'ledger'
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const [a, b] = parseTodoMarkdown('## Todo\n- [ ] **A**\n- [ ] **B**\n').items
+  const link = { label: 'Issue', url: 'https://example.org/repo/issues/1' }
+  const other = { label: 'Other', url: 'https://example.org/repo/issues/2' }
+  const original = { ...a, links: [link] }
+  const shared = { ...b, links: [link] }
+  const own = { chatId: 'own', updatedAt: 1 }
+  const displaced = { chatId: 'displaced', updatedAt: 2, primaryUrl: other.url }
+  const storageMap = new Map<string, unknown>([[key, { items: {
+    [a.id]: { bot: { ...own, primaryUrl: link.url }, displaced }
+  } }]])
+  let attempts = 0
+  const store = createDispatchChatStore(makeFakeOrca({
+    settingsMap: {}, storageMap, storageSetError: () => ++attempts === 1 ? new Error('offline') : null
+  }))
+  const saved = new Map([[a.id, original], [b.id, shared]])
+  await assert.rejects(store.migrateItemChats(file, saved, [original, b], [original, shared]), /offline/)
+  const entries = await store.getItemEntries(file, original, new Set(), new Set([a.id, b.id]))
+  assert.deepEqual(entries, { bot: own, displaced })
+  const changed = { ...shared, links: [link, other] }
+  await store.migrateItemChats(file, new Map([[a.id, original], [b.id, changed]]), [original, shared], [original, changed])
+  const data = storageMap.get(key) as LedgerChatBindings
+  assert.deepEqual(data.items[a.id], { bot: own, displaced })
+  assert.equal(data.appliedMigrations?.length, 1)
+  await store.migrateItemChats(file, saved, [original, changed], [original, shared])
+  assert.equal(attempts, 2)
+  await store.migrateItemChats(file, new Map([[a.id, original], [b.id, b]]), [original, shared], [original, b])
+  assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items[a.id], {
+    bot: { ...own, primaryUrl: link.url }, displaced
+  })
+})
+
+test('MCP status reordering seals both old IDs, including the unchanged task that shifted', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    const first = await ctrl.handleUpsert({ section: 'urgent', title: 'Same', timestamp: '01-01 10:00', note: 'first' })
+    const second = await ctrl.handleUpsert({ section: 'todo', title: 'Same', timestamp: '01-01 10:00', note: 'second' })
+    assert.equal(second.lastMutatedId, first.lastMutatedId + '_2')
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'move', id: first.lastMutatedId, expectedRev: first.lastMutatedRev, section: 'done'
+    })
+    assert.equal(moved.id, second.lastMutatedId)
+    const [shifted] = (await ctrl.handleLoad()).items
+    assert.equal(shifted.id, first.lastMutatedId)
+    assert.equal(shifted.rev, second.lastMutatedRev)
+    const { items } = await createPendingStore(host).read(file)
+    assert.deepEqual(items.map((c) => [c.itemId, c.afterRev]), [[first.lastMutatedId, ''], [second.lastMutatedId, '']])
+  } finally {
+    cleanup()
+  }
+})
+
+test('sealing skips empty sets, unrelated edits and previously sealed chains without redundant I/O', async () => {
+  let reads = 0
+  let writes = 0
+  const store = createPendingStore(makeFakeOrca({
+    settingsMap: {},
+    storageGetError: () => { reads++; return null },
+    storageSetError: () => { writes++; return null }
+  }))
+  await store.sealItems('file', new Set())
+  assert.deepEqual([reads, writes], [0, 0])
+  await store.append('file', 'older edit', { itemId: 'A', kind: 'add' })
+  await store.append('file', 'latest edit', { itemId: 'A', kind: 'update', afterRev: 'r1' })
+  await store.sealItems('file', new Set(['B']))
+  assert.equal(writes, 2)
+  await store.sealItems('file', new Set(['A']))
+  await store.sealItems('file', new Set(['A']))
+  assert.equal(writes, 3)
+  assert.deepEqual((await store.read('file')).items.map((c) => c.afterRev), [undefined, ''])
+})
+
+test('pending seal failures return a bounded MCP warning and survive fresh reads until the next write', async () => {
+  for (const failure of ['read', 'write']) {
+    const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+    try {
+      const a = await ctrl.handleUpsert({ title: 'A', section: 'todo' })
+      const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+      const detail = 'x'.repeat(40 * 1024)
+      const logs: string[] = []
+      host.log = (message) => { logs.push(message) }
+      const { get, set } = host.storage
+      host.storage.get = async (key) => {
+        if (failure === 'read' && key.startsWith('pending:')) throw new Error(detail)
+        return get(key)
+      }
+      host.storage.set = async (key, value) => {
+        if (failure === 'write' && key.startsWith('pending:')) throw new Error(detail)
+        await set(key, value)
+      }
+      const result = await ctrl.callAgentTool('agent_todos_update', {
+        ledgerId, requestId: 'rename', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, patch: { title: 'Renamed' }
+      }, 32 * 1024)
+      assert.ok(result.ok)
+      assert.equal(result.warning, 'Pending sync chain sealed in memory; storage update failed.')
+      assert.ok(logs.some((message) => message.includes(detail)))
+      host.storage.get = get
+      host.storage.set = set
+      assert.equal((await ctrl.handleLoad()).pendingChanges[0].afterRev, '')
+      const other = await ctrl.handleUpsert({ title: 'Other', section: 'todo' })
+      const { items } = await createPendingStore(host).read(file)
+      assert.deepEqual(items.map((c) => c.afterRev), ['', other.lastMutatedRev])
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('write-then-timeout during access grant still fails closed to off', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  const fileB = file + '.b'
+  writeFileSync(fileB, '## Todo\n- [ ] **Secret B**\n')
+  try {
+    await ctrl.handleSaveSettings({ agentAccess: 'off' })
+    const { set, get } = host.settings
+    host.settings.set = async (key, value) => {
+      if (key === 'agentAccess' && value === 'read-write') {
+        await set('todoFilePath', fileB)
+        await set('agentAccess', 'read-write')
+        throw new Error('settings timeout')
+      }
+      await set(key, value)
+    }
+    await assert.rejects(ctrl.handleSaveSettings({ agentAccess: 'read-write', expectedFilePath: file }), /timeout/)
+    assert.equal(await get('agentAccess'), 'off')
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+  } finally {
+    cleanup()
+  }
+})
+
+test('defaultBot-only save reports conflict when ledger switches mid-write without disabling target access', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  const fileB = file + '.b'
+  writeFileSync(fileB, '## Todo\n- [ ] **B task**\n')
+  try {
+    await ctrl.handleSaveSettings({ agentAccess: 'read-write' })
+    const { set, get } = host.settings
+    host.settings.set = async (key, value) => {
+      await set(key, value)
+      if (key === 'defaultBot') await set('todoFilePath', fileB)
+    }
+    const res = await ctrl.handleSaveSettings({ defaultBot: 'bot-a', expectedFilePath: file })
+    assert.ok(res.conflict)
+    assert.equal(await get('agentAccess'), 'read-write')
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP sealing preserves earlier continuous panel edits so retracted notes do not leak', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Task', section: 'todo', note: 'old draft' })
+    await ctrl.handleUpsert({
+      id: added.lastMutatedId, expectedRev: added.lastMutatedRev, title: 'Task', section: 'todo', note: 'final note'
+    })
+    const latest = (await ctrl.handleLoad()).items[0]
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const renamed = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'r', id: latest.id, expectedRev: latest.rev, patch: { title: 'Renamed' }
+    })
+    assert.ok(renamed.ok)
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('final note'))
+    assert.ok(!body.includes('old draft'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('renaming a live task never reassigns its chat to another task that externally took its link', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const link = 'https://example.org/repo/pull/55'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] **Task A**: start\n  > [PR](${link})\n- [ ] **Task B**: start\n`)
+    const [a, b] = (await ctrl.handleLoad()).items
+    storageMap.set(key, {
+      items: { [a.id]: { bot: { chatId: 'chat-a', updatedAt: 5, primaryUrl: link, itemNumbers: [7] } } }
+    })
+    // 外部编辑将链接移到 B，A 的 ID 不变；随后面板重命名 A，会话必须留在 A。
+    writeFileSync(file, `## Todo\n- [ ] **Task A**: start\n- [ ] **Task B**: start\n  > [PR](${link})\n`)
+    const reloaded = (await ctrl.handleLoad({ force: true })).items
+    const aLive = reloaded.find((i) => i.title === 'Task A')!
+    const bLive = reloaded.find((i) => i.title === 'Task B')!
+    const renamed = await ctrl.handleUpsert({
+      id: aLive.id, expectedRev: aLive.rev, title: 'Task A Renamed', section: 'todo', detail: 'start'
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[bLive.id]?.bot, undefined)
+    assert.equal(bindings[renamed.lastMutatedId!]?.bot?.chatId, 'chat-a')
+    assert.deepEqual(bindings[renamed.lastMutatedId!]?.bot?.itemNumbers, [7])
+  } finally {
+    cleanup()
+  }
+})
+
+test('panel insert shifting duplicate-seed IDs seals shifted records before deleting the displaced sibling', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Same**\n  - 📝 Note: shared\n- [ ] `[12-15 10:00]` **Same**\n  - 📝 Note: old\n')
+    const [a0, b0] = (await ctrl.handleLoad()).items
+    assert.equal(b0.id, a0.id + '_2')
+    // 先把 B 的备注改成与 A 一致，再在顶部插入同种子 C 使 A 占住 _2，最后删除 A；B 的更新不能被 A 的删除吞掉。
+    await ctrl.handleUpsert({
+      id: b0.id, expectedRev: b0.rev, title: 'Same', timestamp: '12-15 10:00', section: 'todo', note: 'shared'
+    })
+    await ctrl.handleUpsert({ title: 'Same', timestamp: '12-15 10:00', section: 'todo', note: 'brand new' })
+    const afterC = (await ctrl.handleLoad()).items
+    const shiftedA = afterC.find((i) => i.id === b0.id)!
+    await ctrl.handleDelete({ id: shiftedA.id, expectedRev: shiftedA.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.match(body, /Updated[\s\S]*Same.*note: shared/)
+    assert.match(body, /Deleted[\s\S]*Same/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('write-then-timeout during path switch with expectedAgentAccess=off still fails closed to off', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  const fileB = file + '.b'
+  writeFileSync(fileB, '## Todo\n- [ ] **Secret B**\n')
+  try {
+    await ctrl.handleSaveSettings({ agentAccess: 'off' })
+    const { set, get } = host.settings
+    host.settings.set = async (key, value) => {
+      if (key === 'todoFilePath') {
+        await set('agentAccess', 'read-write')
+        await set('todoFilePath', value)
+        throw new Error('path write timeout')
+      }
+      await set(key, value)
+    }
+    await assert.rejects(
+      ctrl.handleSaveSettings({ todoFilePath: fileB, expectedAgentAccess: 'off' }),
+      /path write timeout/
+    )
+    assert.equal(await get('agentAccess'), 'off')
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+  } finally {
+    cleanup()
+  }
+})
+
+test('independent settings (language, pollIntervalSec) save even when agentAccess read fails', async () => {
+  const { ctrl, host, cleanup } = createHandoffFixture('en', undefined, (key) =>
+    key === 'agentAccess' ? new Error('access read transient error') : null)
+  try {
+    const board = await ctrl.handleSaveSettings({ language: 'zh-CN', pollIntervalSec: 30, notifyOnUrgent: false })
+    assert.equal(board.conflict, undefined)
+    assert.equal(await host.settings.get('language'), 'zh-CN')
+    assert.equal(await host.settings.get('pollIntervalSec'), 30)
+    assert.equal(await host.settings.get('notifyOnUrgent'), false)
+    assert.equal(board.config.agentAccess, 'off')
+  } finally {
+    cleanup()
+  }
+})
+
+test('all-digit SHA-1 task hashes distinguish base ID from _2 ordinal during duplicate deletion', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/101'
+  const u2 = 'https://example.org/repo/issues/102'
+  const u3 = 'https://example.org/repo/issues/103'
+  try {
+    // 标题 "Review 11" 的 SHA-1 前 10 位为纯数字（td_3988550852）。
+    const base = `## Todo\n- [ ] **Review 11**: start\n  > [i1](${u1})\n- [ ] **Review 11**: start\n  > [i2](${u2})\n`
+    writeFileSync(file, base)
+    const [t1, t2] = (await ctrl.handleLoad()).items
+    assert.match(t1.id, /^td_\d{10}$/)
+    assert.equal(t2.id, t1.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [t1.id]: { bot: { chatId: 'chat-1', updatedAt: 1, primaryUrl: u1 } },
+        [t2.id]: { bot: { chatId: 'chat-2', updatedAt: 2, primaryUrl: u2 } }
+      }
+    })
+    writeFileSync(file, `## Todo\n- [ ] **Review 11**: start\n  > [i3](${u3})\n- [ ] **Review 11**: start\n  > [i1](${u1})\n- [ ] **Review 11**: start\n  > [i2](${u2})\n`)
+    const [prepended] = (await ctrl.handleLoad({ force: true })).items
+    await ctrl.handleDelete({ id: prepended.id, expectedRev: prepended.rev })
+    const items = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(items[t1.id]?.bot?.chatId, 'chat-1')
+    assert.equal(items[t2.id]?.bot?.chatId, 'chat-2')
+  } finally {
+    cleanup()
+  }
+})
+
+test('pure section swap of same-seed tasks never reassigns a live task chat after external link move', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const link = 'https://example.org/repo/issues/88'
+  try {
+    writeFileSync(file, `## Urgent\n- [ ] **Same**: body\n  > [i](${link})\n## Todo\n- [ ] **Same**: body\n- [ ] **Third**: body\n`)
+    const [first, , third] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [first.id]: { bot: { chatId: 'chat-first', updatedAt: 5, primaryUrl: link } } } })
+    writeFileSync(file, `## Urgent\n- [ ] **Same**: body\n## Todo\n- [ ] **Same**: body\n- [ ] **Third**: body\n  > [i](${link})\n`)
+    const [firstReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const toggled = await ctrl.handleToggle({ id: firstReloaded.id, expectedRev: firstReloaded.rev, checked: true })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[third.id]?.bot, undefined)
+    assert.equal(bindings[toggled.lastMutatedId!]?.bot?.chatId, 'chat-first')
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a task also prunes its verified deferred-prune migratedFrom ancestor', async () => {
+  const { ctrl, file, storageMap, host, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const link = 'https://example.org/repo/issues/77'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] **Old Name** → [PR](${link})\n`)
+    const [oldItem] = (await ctrl.handleLoad()).items
+    storageMap.set(key, {
+      items: { [oldItem.id]: { bot: { chatId: 'chat-old', updatedAt: 10, primaryUrl: link, itemNumbers: [12] } } }
+    })
+    writeFileSync(file, `## Todo\n- [ ] **New Name** → [PR](${link})\n`)
+    const [newItem] = (await ctrl.handleLoad({ force: true })).items
+    await createDispatchChatStore(host).setItemChat(file, newItem, 'bot', 'chat-new', {
+      anchors: new Set([link]),
+      liveIds: new Set([newItem.id]),
+      deferPrune: true
+    })
+    await ctrl.handleDelete({ id: newItem.id, expectedRev: newItem.rev })
+    const afterDelete = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(afterDelete[newItem.id], undefined)
+    assert.equal(afterDelete[oldItem.id], undefined)
+    const brandNew = await ctrl.handleUpsert({ title: 'Unrelated', section: 'todo', links: [{ label: 'PR', url: link }] })
+    assert.equal(brandNew.itemChats?.[brandNew.lastMutatedId!]?.bot, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('dispatch moveToDoing changing item ID seals old pending chain before duplicate delete', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    // 无 Doing 分区时，首个移入 Doing 的条目会插入在 Todo 与 Done 之间，导致同种子 ID 互换。
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Same**\n## Done\n')
+    const added = await ctrl.handleUpsert({ title: 'Same', timestamp: '12-15 10:00', section: 'todo' })
+    const sent = await ctrl.notifyAgent({
+      targetBot: 'planner', itemId: added.lastMutatedId, expectedItemRev: added.lastMutatedRev,
+      instruction: 'go', moveToDoing: true
+    })
+    assert.ok(sent.ok)
+    await ctrl.handleUpsert({ title: 'Other', section: 'todo' })
+    const original = (await ctrl.handleLoad()).items.find((i) => i.section === 'todo' && i.title === 'Same')!
+    assert.equal(original.id, added.lastMutatedId)
+    await ctrl.handleDelete({ id: original.id, expectedRev: original.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[calls.length - 1][calls[calls.length - 1].indexOf('--body') + 1]
+    assert.match(body, /Added[\s\S]*Same/)
+    assert.match(body, /Deleted[\s\S]*Same/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('retracted owner note is suppressed in batch digest even across broken revision chains', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Secret Draft', section: 'todo', note: 'draft secret' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'm1', id: added.lastMutatedId, expectedRev: added.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    await ctrl.handleUpsert({
+      id: moved.id as string, expectedRev: moved.rev as string, title: 'Secret Draft', section: 'urgent', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(!body.includes('draft secret'))
+    assert.ok(body.includes('note: —'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('tightening access alongside language re-verifies access after ordinary settings complete', async () => {
+  for (const target of ['off', 'read'] as const) {
+    const { ctrl, host, cleanup } = createHandoffFixture('en')
+    try {
+      await ctrl.handleSaveSettings({ agentAccess: 'read-write' })
+      const { set, get } = host.settings
+      host.settings.set = async (key, value) => {
+        await set(key, value)
+        if (key === 'language') await set('agentAccess', 'read-write')
+      }
+      const res = await ctrl.handleSaveSettings({ agentAccess: target, language: 'zh-CN' })
+      assert.match(res.conflict ?? '', /access changed|访问权限已变化/)
+      assert.equal(await get('agentAccess'), 'off')
+      assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('clearing a note then deleting a task still suppresses the retracted note across broken chains', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Temp Secret', section: 'todo', note: 'do not send' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'mv', id: added.lastMutatedId, expectedRev: added.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    const cleared = await ctrl.handleUpsert({
+      id: moved.id as string, expectedRev: moved.rev as string, title: 'Temp Secret', section: 'urgent', note: ''
+    })
+    await ctrl.handleDelete({ id: cleared.lastMutatedId!, expectedRev: cleared.lastMutatedRev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(!body.includes('do not send'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('renaming another task onto a vacated ID does not suppress the original task note', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const a = await ctrl.handleUpsert({ title: 'Task A', timestamp: '12-15 10:00', section: 'todo', note: 'note A' })
+    const b = await ctrl.handleUpsert({ title: 'Task B', timestamp: '12-15 10:00', section: 'todo' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const renamedA = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'ra', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, patch: { title: 'Task C' }
+    })
+    assert.ok(renamedA.ok)
+    await ctrl.handleUpsert({
+      id: b.lastMutatedId, expectedRev: b.lastMutatedRev, title: 'Task A', timestamp: '12-15 10:00', section: 'todo', note: 'note B'
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note A'))
+    assert.ok(body.includes('note B'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('moveToDoing refuses to move a different item that later took a modified item migrated ID with the original rev', async () => {
+  let releaseSend!: () => void
+  const sendBlocked = new Promise<void>((resolve) => { releaseSend = resolve })
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-todos-move-guard-')))
+  const file = join(dir, 'TODO.md')
+  writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Same**\n')
+  const host = makeFakeOrca({ settingsMap: { todoFilePath: file, defaultBot: 'planner', language: 'en' } })
+  const ctrl = createTodoController(host, async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') return { ok: true, code: 0, stdout: JSON.stringify({ result: { bots: [{ name: 'planner' }] } }), stderr: '' }
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      await sendBlocked
+      return { ok: true, code: 0, stdout: JSON.stringify({ ok: true, result: { chatId: 'chat-1' } }), stderr: '' }
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' }
+  })
+  try {
+    await ctrl.start()
+    const [orig] = (await ctrl.handleLoad()).items
+    const sending = ctrl.notifyAgent({
+      targetBot: 'planner', itemId: orig.id, expectedItemRev: orig.rev, instruction: 'run', moveToDoing: true
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    // 发送期间修改原任务备注并顶部插入同种子任务（原任务移到 _2 且 rev 变化），再外部对调两行让 _2 恰好拥有原 rev。
+    const edited = await ctrl.handleUpsert({
+      id: orig.id, expectedRev: orig.rev, title: 'Same', timestamp: '12-15 10:00', section: 'todo', note: 'changed'
+    })
+    assert.ok(!edited.conflict)
+    await ctrl.handleUpsert({ title: 'Same', timestamp: '12-15 10:00', section: 'todo' })
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Same**\n  - 📝 Note: changed\n- [ ] `[12-15 10:00]` **Same**\n')
+    releaseSend()
+    const res = await sending
+    assert.ok(res.ok)
+    assert.match(res.message, /not moved to In Progress/)
+    const finalItems = (await ctrl.handleLoad({ force: true })).items
+    assert.equal(finalItems.some((i) => i.section === 'doing'), false)
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('deleting one of two same-seed items after an external link move never reassigns the mismatched chat to an unrelated task', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const link = 'https://example.org/repo/issues/99'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] **Same**: body\n  - 📝 Note: one\n- [ ] **Same**: body\n  > [i](${link})\n  - 📝 Note: two\n- [ ] **Other**: three\n`)
+    const [first, second, other] = (await ctrl.handleLoad()).items
+    assert.equal(second.id, first.id + '_2')
+    storageMap.set(key, { items: { [second.id]: { bot: { chatId: 'chat-2', updatedAt: 5, primaryUrl: link } } } })
+    writeFileSync(file, `## Todo\n- [ ] **Same**: body\n  - 📝 Note: one\n- [ ] **Same**: body\n  - 📝 Note: two\n- [ ] **Other**: three\n  > [i](${link})\n`)
+    const [firstReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const deleted = await ctrl.handleDelete({ id: firstReloaded.id, expectedRev: firstReloaded.rev })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[other.id]?.bot, undefined)
+    assert.equal(bindings[first.id]?.bot, undefined)
+    assert.equal(deleted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('retracted note stays suppressed when clear-note and rename coalesce across an interleaved edit', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const a = await ctrl.handleUpsert({ title: 'Task A', section: 'todo', note: 'secret note' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'mv-interleave', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    const cleared = await ctrl.handleUpsert({
+      id: moved.id as string, expectedRev: moved.rev as string, title: 'Task A', section: 'urgent', note: ''
+    })
+    await ctrl.handleUpsert({ title: 'Task B', section: 'todo' })
+    await ctrl.handleUpsert({
+      id: cleared.lastMutatedId!, expectedRev: cleared.lastMutatedRev, title: 'Task C', section: 'urgent', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('Task C'))
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('secret note'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP add reusing a vacated ID does not suppress the original task note even after a prior same-ID MCP edit', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 12) })
+    const a = await ctrl.handleUpsert({ title: 'Reuse A', section: 'todo', note: 'note A' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    // 先由 MCP 同 ID 改分区（仅断 rev 链），再由 MCP 改名腾空旧 ID，最后同分钟 MCP 新增同名任务复用旧 ID。
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'mv-a', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    const renamed = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rn-a', id: moved.id, expectedRev: moved.rev, patch: { title: 'Renamed C' }
+    })
+    assert.ok(renamed.ok)
+    await ctrl.handleUpsert({ title: 'Other', section: 'todo' })
+    const recreated = await ctrl.callAgentTool('agent_todos_add', {
+      ledgerId, requestId: 'add-a', items: [{ title: 'Reuse A' }]
+    })
+    assert.ok(recreated.ok)
+    const replacement = (await ctrl.handleLoad()).items.find((i) => i.title === 'Reuse A')!
+    assert.equal(replacement.id, a.lastMutatedId)
+    await ctrl.handleUpsert({
+      id: replacement.id, expectedRev: replacement.rev, title: 'Reuse A', section: 'todo', note: 'note B'
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note A'))
+    assert.ok(body.includes('note B'))
+  } finally {
+    mock.timers.reset()
+    cleanup()
+  }
+})
+
+test('re-inserting a same-seed item after external deletion preserves the verified target chat binding', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/201'
+  const u2 = 'https://example.org/repo/issues/202'
+  const u3 = 'https://example.org/repo/issues/203'
+  const row = (url: string) => `- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${url})\n`
+  try {
+    writeFileSync(file, '## Todo\n' + row(u1) + row(u2))
+    const [one, two] = (await ctrl.handleLoad()).items
+    assert.equal(two.id, one.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [one.id]: { bot: { chatId: 'chat-1', updatedAt: 1, primaryUrl: u1 } },
+        [two.id]: { bot: { chatId: 'chat-2', updatedAt: 2, primaryUrl: u2 } }
+      }
+    })
+    writeFileSync(file, '## Todo\n' + row(u2))
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: `start\n> [Issue](${u3})`
+    })
+    assert.equal(inserted.lastMutatedId, one.id)
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[two.id]?.bot?.chatId, 'chat-2')
+    assert.equal(bindings[one.id]?.bot, undefined)
+    assert.deepEqual(inserted.itemChats, { [two.id]: { bot: 'chat-2' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP round-trip rename preserves note ownership so clearing the note suppresses the retracted draft', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const a = await ctrl.handleUpsert({ title: 'Draft A', section: 'todo', note: 'draft secret' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const toX = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'to-x', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, patch: { title: 'Temp X' }
+    })
+    assert.ok(toX.ok)
+    const back = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'back-a', id: toX.id, expectedRev: toX.rev, patch: { title: 'Draft A' }
+    })
+    assert.ok(back.ok)
+    assert.equal(back.id, a.lastMutatedId)
+    await ctrl.handleUpsert({
+      id: back.id as string, expectedRev: back.rev as string, title: 'Draft A', section: 'todo', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('draft secret'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('persisted MCP write receipts retain chat migration warnings across worker restarts', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const chatKey = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Original', section: 'todo' })
+    storageMap.set(chatKey, { items: { [added.lastMutatedId!]: { bot: { chatId: 'c1', updatedAt: 1 } } } })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const { set } = host.storage
+    host.storage.set = async (k, v) => {
+      if (k === chatKey) throw new Error('chat storage down')
+      await set(k, structuredClone(v))
+    }
+    const req = {
+      ledgerId, requestId: 'warn-persist', id: added.lastMutatedId, expectedRev: added.lastMutatedRev,
+      patch: { title: 'Renamed' }
+    }
+    const first = await ctrl.callAgentTool('agent_todos_update', req)
+    assert.ok(first.ok)
+    assert.match(String(first.warning ?? ''), /Chat bindings queued/)
+    host.storage.set = set
+    const restarted = createTodoController(host, async () => ({ ok: true, code: 0, stdout: '{}', stderr: '' }))
+    try {
+      await restarted.start()
+      const replayed = await restarted.callAgentTool('agent_todos_update', req)
+      assert.deepEqual(replayed, first)
+    } finally {
+      restarted.stop()
+    }
+  } finally {
+    cleanup()
+  }
+})
+
+test('saveSettings rejects non-string todoFilePath inputs instead of resetting to the default ledger', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    for (const bad of [null, 123, { path: file }]) {
+      await assert.rejects(
+        ctrl.handleSaveSettings({ todoFilePath: bad as unknown as string }),
+        /Invalid TODO file path/
+      )
+    }
+    assert.equal(await host.settings.get('todoFilePath'), file)
+  } finally {
+    cleanup()
+  }
+})
+
+test('same-seed ID swap isolates pre-swap note history and still suppresses retracted notes after swap', async () => {
+  for (const secondNote of ['note two', undefined]) {
+    const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+    try {
+      writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Same**: body\n  - 📝 Note: init 1\n- [ ] `[12-15 10:00]` **Same**: body\n  - 📝 Note: init 2\n## Done\n')
+      const [first, second] = (await ctrl.handleLoad()).items
+      assert.equal(second.id, first.id + '_2')
+      const e1 = await ctrl.handleUpsert({
+        id: first.id, expectedRev: first.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Same', detail: 'body', note: 'secret 1'
+      })
+      const e2 = await ctrl.handleUpsert({
+        id: second.id, expectedRev: second.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Same',
+        detail: secondNote ? 'body' : 'body\nmore detail', note: secondNote ?? second.note
+      })
+      const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+      // MCP 将第一条移至 Done，与第二条发生 X <-> X_2 ID 互换。
+      const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+        ledgerId, requestId: 'swap', id: e1.lastMutatedId, expectedRev: e1.lastMutatedRev, section: 'done'
+      })
+      assert.ok(moved.ok)
+      assert.equal(moved.id, second.id)
+      // 互换后清空原第一条（现位于 _2）的备注：原第一条的 secret 1 必须被抑制，原第二条的备注不能被误删。
+      await ctrl.handleUpsert({
+        id: moved.id as string, expectedRev: moved.rev as string, section: 'done',
+        timestamp: '12-15 10:00', title: 'Same', detail: 'body', note: ''
+      })
+      const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+      assert.ok(synced.ok)
+      const body = calls[0][calls[0].indexOf('--body') + 1]
+      assert.ok(!body.includes('secret 1'))
+      if (secondNote) assert.ok(body.includes('note two'))
+      assert.ok(e2.lastMutatedId)
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('re-inserting a fourth same-seed item after deleting the first recovers both surviving chats across multi-level shifts', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/301'
+  const u2 = 'https://example.org/repo/issues/302'
+  const u3 = 'https://example.org/repo/issues/303'
+  const u4 = 'https://example.org/repo/issues/304'
+  const row = (url: string) => `- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${url})\n`
+  try {
+    writeFileSync(file, '## Todo\n' + row(u1) + row(u2) + row(u3))
+    const [one, two, three] = (await ctrl.handleLoad()).items
+    assert.deepEqual([two.id, three.id], [one.id + '_2', one.id + '_3'])
+    storageMap.set(key, {
+      items: {
+        [one.id]: { bot: { chatId: 'chat-1', updatedAt: 1, primaryUrl: u1 } },
+        [two.id]: { bot: { chatId: 'chat-2', updatedAt: 2, primaryUrl: u2 } },
+        [three.id]: { bot: { chatId: 'chat-3', updatedAt: 3, primaryUrl: u3 } }
+      }
+    })
+    writeFileSync(file, '## Todo\n' + row(u2) + row(u3))
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: `start\n> [Issue](${u4})`
+    })
+    assert.equal(inserted.lastMutatedId, one.id)
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[one.id]?.bot, undefined)
+    assert.equal(bindings[two.id]?.bot?.chatId, 'chat-2')
+    assert.equal(bindings[three.id]?.bot?.chatId, 'chat-3')
+    assert.deepEqual(inserted.itemChats, { [two.id]: { bot: 'chat-2' }, [three.id]: { bot: 'chat-3' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('write-then-timeout during pending seal swap never replays a double swap on next read', async () => {
+  const { ctrl, file, host, calls, cleanup } = createHandoffFixture('en')
+  const pendingKey = 'pending:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Swap**: body\n  - 📝 Note: a0\n- [ ] `[12-15 10:00]` **Swap**: body\n  - 📝 Note: b0\n## Done\n')
+    const [first, second] = (await ctrl.handleLoad()).items
+    const e1 = await ctrl.handleUpsert({
+      id: first.id, expectedRev: first.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Swap', detail: 'body', note: 'secret-swap'
+    })
+    await ctrl.handleUpsert({
+      id: second.id, expectedRev: second.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Swap', detail: 'body', note: 'keep-second'
+    })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const { set } = host.storage
+    host.storage.set = async (k, v) => {
+      await set(k, structuredClone(v))
+      if (k === pendingKey) throw new Error('timeout after pending write')
+    }
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'swap-timeout', id: e1.lastMutatedId, expectedRev: e1.lastMutatedRev, section: 'done'
+    })
+    assert.ok(moved.ok)
+    assert.equal(moved.id, second.id)
+    assert.match(String(moved.warning ?? ''), /Pending sync chain sealed/)
+    host.storage.set = set
+    await ctrl.handleUpsert({
+      id: moved.id as string, expectedRev: moved.rev as string, section: 'done',
+      timestamp: '12-15 10:00', title: 'Swap', detail: 'body', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(!body.includes('secret-swap'))
+    assert.ok(body.includes('keep-second'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('panel complete or delete shifting a same-seed sibling preserves sibling note and suppresses retracted sibling note', async () => {
+  // 场景 1：给第二条 B 写备注，再将第一条 A 完成并写备注导致 ID 互换，双方备注均应保留。
+  {
+    const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+    try {
+      writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n- [ ] `[12-15 10:00]` **Dup**: body\n## Done\n')
+      const [a, b] = (await ctrl.handleLoad()).items
+      await ctrl.handleUpsert({
+        id: b.id, expectedRev: b.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup', detail: 'body', note: 'note B'
+      })
+      await ctrl.handleUpsert({
+        id: a.id, expectedRev: a.rev, section: 'done', timestamp: '12-15 10:00', title: 'Dup', detail: 'body', note: 'note A'
+      })
+      const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+      assert.ok(synced.ok)
+      const body = calls[0][calls[0].indexOf('--body') + 1]
+      assert.ok(body.includes('note A'))
+      assert.ok(body.includes('note B'))
+    } finally {
+      cleanup()
+    }
+  }
+  // 场景 2：给第二条 B 写备注，删除第一条 A 使 B 移至基础 ID，随后清空 B 备注，已撤回的 note B 不应发送。
+  {
+    const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+    try {
+      writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n- [ ] `[12-15 10:00]` **Dup**: body\n')
+      const [a, b] = (await ctrl.handleLoad()).items
+      await ctrl.handleUpsert({
+        id: b.id, expectedRev: b.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup', detail: 'body', note: 'retract B'
+      })
+      await ctrl.handleDelete({ id: a.id, expectedRev: a.rev })
+      const [shiftedB] = (await ctrl.handleLoad()).items
+      assert.equal(shiftedB.id, a.id)
+      await ctrl.handleUpsert({
+        id: shiftedB.id, expectedRev: shiftedB.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup', detail: 'body', note: ''
+      })
+      const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+      assert.ok(synced.ok)
+      const body = calls[0][calls[0].indexOf('--body') + 1]
+      assert.ok(body.includes('note: —'))
+      assert.ok(!body.includes('retract B'))
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('renaming a prepended duplicate out of a seed group rescues the displaced sibling chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/401'
+  const u2 = 'https://example.org/repo/issues/402'
+  const u3 = 'https://example.org/repo/issues/403'
+  const row = (url: string) => `- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${url})\n`
+  try {
+    writeFileSync(file, '## Todo\n' + row(u1) + row(u2))
+    const [one, two] = (await ctrl.handleLoad()).items
+    assert.equal(two.id, one.id + '_2')
+    storageMap.set(key, { items: { [two.id]: { bot: { chatId: 'chat-2', updatedAt: 2, primaryUrl: u2 } } } })
+    writeFileSync(file, '## Todo\n' + row(u3) + row(u1) + row(u2))
+    const [prepended] = (await ctrl.handleLoad({ force: true })).items
+    const renamed = await ctrl.handleUpsert({
+      id: prepended.id, expectedRev: prepended.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Separate', detail: `start\n> [Issue](${u3})`
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[one.id]?.bot, undefined)
+    assert.equal(bindings[two.id]?.bot?.chatId, 'chat-2')
+    assert.equal(bindings[two.id]?.bot?.primaryUrl, u2)
+    assert.deepEqual(renamed.itemChats, { [two.id]: { bot: 'chat-2' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('eleven consecutive write-then-timeout swaps keep seal receipts idempotent without inverting notes', async () => {
+  const { ctrl, file, host, calls, cleanup } = createHandoffFixture('en')
+  const pendingKey = 'pending:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Flip**: body\n- [ ] `[12-15 10:00]` **Flip**: body\n## Done\n')
+    const [first, second] = (await ctrl.handleLoad()).items
+    const e1 = await ctrl.handleUpsert({
+      id: first.id, expectedRev: first.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Flip', detail: 'body', note: 'secret A'
+    })
+    await ctrl.handleUpsert({
+      id: second.id, expectedRev: second.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Flip', detail: 'body', note: 'keep B'
+    })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const { set } = host.storage
+    host.storage.set = async (k, v) => {
+      await set(k, structuredClone(v))
+      if (k === pendingKey) throw new Error('timeout after write')
+    }
+    let curId = e1.lastMutatedId!
+    let curRev = e1.lastMutatedRev!
+    for (let i = 0; i < 11; i++) {
+      const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+        ledgerId, requestId: 'flip-' + i, id: curId, expectedRev: curRev, section: i % 2 === 0 ? 'done' : 'todo'
+      })
+      assert.ok(moved.ok)
+      curId = moved.id as string
+      curRev = moved.rev as string
+    }
+    host.storage.set = set
+    // 第 11 次（奇数次）后原第一条 A 位于 Done（_2），清空 A 的备注必须抑制 secret A 且保留 keep B。
+    await ctrl.handleUpsert({
+      id: curId, expectedRev: curRev, section: 'done', timestamp: '12-15 10:00', title: 'Flip', detail: 'body', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(!body.includes('secret A'))
+    assert.ok(body.includes('keep B'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('full pending seal queue refuses further ID mutations until pending storage recovers without dropping early renames', async () => {
+  const { ctrl, file, host, calls, cleanup } = createHandoffFixture('en')
+  const pendingKey = 'pending:' + hashText(file).slice(0, 16)
+  try {
+    const a = await ctrl.handleUpsert({ title: 'Chain 0', section: 'todo', note: 'retract me' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const { get } = host.storage
+    host.storage.get = async (k) => {
+      if (k === pendingKey) throw new Error('pending storage offline')
+      return get(k)
+    }
+    let curId = a.lastMutatedId!
+    let curRev = a.lastMutatedRev!
+    for (let i = 1; i <= 20; i++) {
+      const res = await ctrl.callAgentTool('agent_todos_update', {
+        ledgerId, requestId: 'rn-' + i, id: curId, expectedRev: curRev, patch: { title: 'Chain ' + i }
+      })
+      assert.ok(res.ok)
+      curId = res.id as string
+      curRev = res.rev as string
+    }
+    // 队列已达 20 项上限且存储仍离线时，拒绝第 21 次改名而非静默丢弃第 1 项映射。
+    const blocked = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rn-21', id: curId, expectedRev: curRev, patch: { title: 'Chain 21' }
+    })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.code, 'WRITE_CONFLICT')
+    assert.match(String(blocked.message ?? ''), /seal queue full/)
+    host.storage.get = get
+    // 存储恢复后第 21 次改名自动冲刷前 20 条映射并成功，清空最终任务备注仍能撤回最初的备注。
+    const recovered = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rn-21-ok', id: curId, expectedRev: curRev, patch: { title: 'Chain 21' }
+    })
+    assert.ok(recovered.ok)
+    await ctrl.handleUpsert({
+      id: recovered.id as string, expectedRev: recovered.rev as string, section: 'todo', title: 'Chain 21', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('retract me'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('re-inserting a same-seed item after external deletion never leaks deleted sibling chat from another bot', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/501'
+  const u2 = 'https://example.org/repo/issues/502'
+  const u3 = 'https://example.org/repo/issues/503'
+  const row = (url: string) => `- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${url})\n`
+  try {
+    writeFileSync(file, '## Todo\n' + row(u1) + row(u2))
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [a.id]: { botA: { chatId: 'chat-a', updatedAt: 10, primaryUrl: u1 } },
+        [b.id]: { botB: { chatId: 'chat-b', updatedAt: 5, primaryUrl: u2 } }
+      }
+    })
+    writeFileSync(file, '## Todo\n' + row(u2))
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: `start\n> [Issue](${u3})`
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[a.id], undefined)
+    assert.deepEqual(Object.keys(bindings[b.id] ?? {}), ['botB'])
+    assert.equal(bindings[b.id]?.botB?.chatId, 'chat-b')
+    assert.deepEqual(inserted.itemChats, { [b.id]: { botB: 'chat-b' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('older pre-swap sibling edits never overwrite a migrated tip when a second MCP rename runs', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Pair**: body\n- [ ] `[12-15 10:00]` **Pair**: body\n## Done\n')
+    const [a, b] = (await ctrl.handleLoad()).items
+    const ea = await ctrl.handleUpsert({
+      id: a.id, expectedRev: a.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Pair', detail: 'body', note: 'secret A'
+    })
+    const eb1 = await ctrl.handleUpsert({
+      id: b.id, expectedRev: b.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Pair', detail: 'body\nline 1', note: ''
+    })
+    const eb2 = await ctrl.handleUpsert({
+      id: eb1.lastMutatedId!, expectedRev: eb1.lastMutatedRev, section: 'todo', timestamp: '12-15 10:00', title: 'Pair', detail: 'body\nline 2', note: ''
+    })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    // MCP 1 完成 A 触发 A <-> B 互换，MCP 2 将 B 改名使 A 回到基础 ID。
+    const doneA = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'done-a', id: ea.lastMutatedId, expectedRev: ea.lastMutatedRev, section: 'done'
+    })
+    assert.ok(doneA.ok)
+    const renamedB = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rn-b', id: a.id, expectedRev: eb2.lastMutatedRev, patch: { title: 'Separate B' }
+    })
+    assert.ok(renamedB.ok)
+    const latestA = (await ctrl.handleLoad()).items.find((i) => i.title === 'Pair')!
+    assert.equal(latestA.id, a.id)
+    await ctrl.handleUpsert({
+      id: latestA.id, expectedRev: latestA.rev, section: 'done', timestamp: '12-15 10:00', title: 'Pair', detail: 'body', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(!body.includes('secret A'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('compacting an interleaved broken-chain rename still suppresses the original note when cleared later', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const a = await ctrl.handleUpsert({ title: 'Orig A', section: 'todo', note: 'draft A' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'mv-orig', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    const temp = await ctrl.handleUpsert({
+      id: moved.id as string, expectedRev: moved.rev as string, section: 'urgent', title: 'Temp A', note: 'draft A'
+    })
+    await ctrl.handleUpsert({ title: 'Other X', section: 'todo' })
+    const fin = await ctrl.handleUpsert({
+      id: temp.lastMutatedId!, expectedRev: temp.lastMutatedRev, section: 'urgent', title: 'Final A', note: 'draft A'
+    })
+    for (let i = 0; i < 21; i++) {
+      await ctrl.handleUpsert({ title: 'Pad ' + i, section: 'todo' })
+    }
+    await ctrl.handleUpsert({
+      id: fin.lastMutatedId!, expectedRev: fin.lastMutatedRev, section: 'urgent', title: 'Final A', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('Final A'))
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('draft A'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('ordinary rename preserves a live task direct chat even after externally adopting a deleted task link', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const uA = 'https://example.org/repo/issues/601'
+  const uZ = 'https://example.org/repo/issues/602'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] **Task A**: body\n  > [A](${uA})\n- [ ] **Task Z**: body\n  > [Z](${uZ})\n`)
+    const [a, z] = (await ctrl.handleLoad()).items
+    storageMap.set(key, {
+      items: {
+        [a.id]: { bot: { chatId: 'chat-A', updatedAt: 1, primaryUrl: uA } },
+        [z.id]: { bot: { chatId: 'chat-Z', updatedAt: 2, primaryUrl: uZ } }
+      }
+    })
+    writeFileSync(file, `## Todo\n- [ ] **Task A**: body\n  > [Z](${uZ})\n`)
+    const [reloadedA] = (await ctrl.handleLoad({ force: true })).items
+    assert.equal(reloadedA.id, a.id)
+    const renamed = await ctrl.handleUpsert({
+      id: reloadedA.id, expectedRev: reloadedA.rev, section: 'todo', title: 'Task A Renamed', detail: `body\n> [Z](${uZ})`
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[renamed.lastMutatedId!]?.bot?.chatId, 'chat-A')
+    assert.equal(bindings[renamed.lastMutatedId!]?.bot?.primaryUrl, uZ)
+    assert.deepEqual(renamed.itemChats, { [renamed.lastMutatedId!]: { bot: 'chat-A' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('compacting an adjacent cross-epoch merge isolates its old previousItemId from a task MCP renamed into that ID', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    for (let i = 0; i < 22; i++) await ctrl.handleUpsert({ title: 'Fill ' + i, section: 'todo' })
+    const a = await ctrl.handleUpsert({ title: 'Task A', timestamp: '12-15 10:00', section: 'todo', note: 'secret A' })
+    const b = await ctrl.handleUpsert({ title: 'Task B', timestamp: '12-15 10:00', section: 'todo' })
+    const c = await ctrl.handleUpsert({
+      id: b.lastMutatedId!, expectedRev: b.lastMutatedRev, title: 'Task C', timestamp: '12-15 10:00', section: 'todo'
+    })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    // MCP 将 A 改名为 Task B（复用 B 的旧 ID，触发纪元推进）。
+    const mcpMoved = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'a-to-b', id: a.lastMutatedId, expectedRev: a.lastMutatedRev, patch: { title: 'Task B' }
+    })
+    assert.ok(mcpMoved.ok)
+    assert.equal(mcpMoved.id, b.lastMutatedId)
+    // 面板移动 C（与上一条 B->C 相邻但跨纪元，触发 25 条压缩），再清空新 B 的备注。
+    await ctrl.handleMove({ id: c.lastMutatedId!, expectedRev: c.lastMutatedRev, section: 'urgent' })
+    await ctrl.handleUpsert({
+      id: mcpMoved.id as string, expectedRev: mcpMoved.rev as string,
+      title: 'Task B', timestamp: '12-15 10:00', section: 'todo', note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('secret A'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('compacting a same-seed swap preserves both sibling notes when carriedNoteId detaches the moved source', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Urgent\n## Todo\n- [ ] `[12-15 10:00]` **Twin**: body\n- [ ] `[12-15 10:00]` **Twin**: body\n## Done\n')
+    for (let i = 0; i < 21; i++) await ctrl.handleUpsert({ title: 'Pad ' + i, section: 'todo' })
+    const [first, second] = (await ctrl.handleLoad()).items.filter((i) => i.title === 'Twin')
+    const e1 = await ctrl.handleUpsert({
+      id: first.id, expectedRev: first.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Twin', detail: 'body', note: 'keep first'
+    })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const mcpSameId = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'same-id', id: e1.lastMutatedId, expectedRev: e1.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(mcpSameId.ok)
+    assert.equal(mcpSameId.id, first.id)
+    // 面板完成第一条导致两项 ID 互换（无非目标待同步记录），再给现位于 first.id 的第二条写备注，再改第一条非备注字段触发压缩。
+    const doneFirst = await ctrl.handleToggle({ id: mcpSameId.id as string, expectedRev: mcpSameId.rev as string, checked: true })
+    assert.equal(doneFirst.lastMutatedId, second.id)
+    const curSecond = doneFirst.items.find((i) => i.id === first.id)!
+    await ctrl.handleUpsert({
+      id: curSecond.id, expectedRev: curSecond.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Twin', detail: 'body', note: 'keep second'
+    })
+    await ctrl.handleUpsert({
+      id: doneFirst.lastMutatedId!, expectedRev: doneFirst.lastMutatedRev, section: 'done',
+      timestamp: '12-15 10:00', title: 'Twin', detail: 'body\nextra', note: 'keep first'
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('keep first'))
+    assert.ok(body.includes('keep second'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('same-seed shift preserves a verified target binding over an unproven linkless source chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u2 = 'https://example.org/repo/issues/702'
+  const u3 = 'https://example.org/repo/issues/703'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Review**: start\n- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${u2})\n`)
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [a.id]: { bot: { chatId: 'chat-A', updatedAt: 10 } },
+        [b.id]: { bot: { chatId: 'chat-B', updatedAt: 5, primaryUrl: u2 } }
+      }
+    })
+    writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${u2})\n`)
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: `start\n> [Issue](${u3})`
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[b.id]?.bot?.chatId, 'chat-B')
+    assert.equal(bindings[b.id]?.bot?.primaryUrl, u2)
+    assert.equal(bindings[a.id], undefined)
+    assert.deepEqual(inserted.itemChats, { [b.id]: { bot: 'chat-B' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a task added in v0.7.1 without afterRev cancels the legacy add without leaking its note', () => {
+  const service = createBotService(async () => { throw new Error() })
+  const legacyAdd = {
+    id: 'leg-1', at: '12-21 10:00', summary: '+ Temp', itemId: 'td_legacy', kind: 'add' as const,
+    section: 'todo' as const, title: 'Temp', notePreview: 'legacy secret'
+  }
+  const v072Delete = {
+    id: 'del-2', at: '12-21 10:05', summary: '- Temp', itemId: 'td_legacy', previousItemId: 'td_legacy',
+    previousRev: 'rev_after_upgrade', kind: 'delete' as const, section: 'todo' as const, title: 'Temp'
+  }
+  assert.deepEqual(coalesceChanges([legacyAdd, v072Delete]), [])
+  const sealedLegacy = { ...legacyAdd, afterRev: '' }
+  assert.equal(coalesceChanges([sealedLegacy, v072Delete]).length, 2)
+  const digest = service.buildBatchSyncMessage([legacyAdd, v072Delete], 'file', '', false)
+  assert.equal(digest.editCount, 0)
+  assert.ok(!digest.body.includes('legacy secret'))
+})
+
+test('same-seed shift excludes an unproven linkless chat from another bot when the target has a verified link binding', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u2 = 'https://example.org/repo/issues/802'
+  const u3 = 'https://example.org/repo/issues/803'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Review**: start\n- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${u2})\n`)
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [a.id]: { botA: { chatId: 'chat-A', updatedAt: 20 } },
+        [b.id]: { botB: { chatId: 'chat-B', updatedAt: 5, primaryUrl: u2 } }
+      }
+    })
+    writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${u2})\n`)
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: `start\n> [Issue](${u3})`
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[a.id], undefined)
+    assert.deepEqual(Object.keys(bindings[b.id] ?? {}), ['botB'])
+    assert.equal(bindings[b.id]?.botB?.chatId, 'chat-B')
+    assert.deepEqual(inserted.itemChats, { [b.id]: { botB: 'chat-B' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('same-seed shift preserves a linkless target chat instead of overwriting it with a mismatched source chat', async () => {
+  for (const [botA, botB] of [['bot', 'bot'], ['botA', 'botB']] as const) {
+    const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+    const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+    const u1 = 'https://example.org/repo/issues/901'
+    try {
+      writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Review**: start\n  > [Issue](${u1})\n- [ ] \`[12-15 10:00]\` **Review**: start\n`)
+      const [a, b] = (await ctrl.handleLoad()).items
+      assert.equal(b.id, a.id + '_2')
+      storageMap.set(key, {
+        items: {
+          [a.id]: { [botA]: { chatId: 'chat-A', updatedAt: 20, primaryUrl: u1 } },
+          [b.id]: { [botB]: { chatId: 'chat-B', updatedAt: 5 } }
+        }
+      })
+      writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Review**: start\n')
+      await ctrl.handleLoad({ force: true })
+      const inserted = await ctrl.handleUpsert({
+        section: 'todo', timestamp: '12-15 10:00', title: 'Review', detail: 'start'
+      })
+      const bindings = (storageMap.get(key) as LedgerChatBindings).items
+      assert.equal(bindings[a.id], undefined)
+      assert.deepEqual(Object.keys(bindings[b.id] ?? {}), [botB])
+      assert.equal(bindings[b.id]?.[botB]?.chatId, 'chat-B')
+      assert.deepEqual(inserted.itemChats, { [b.id]: { [botB]: 'chat-B' } })
+    } finally {
+      cleanup()
+    }
+  }
+})
+
+test('deleting a task across a broken revision chain strips its earlier unsent note from the batch digest', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Ephemeral', section: 'todo', note: 'DRAFT SECRET' })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const moved = await ctrl.callAgentTool('agent_todos_set_status', {
+      ledgerId, requestId: 'mv-del', id: added.lastMutatedId, expectedRev: added.lastMutatedRev, section: 'urgent'
+    })
+    assert.ok(moved.ok)
+    await ctrl.handleDelete({ id: moved.id as string, expectedRev: moved.rev as string })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('Deleted'))
+    assert.ok(!body.includes('DRAFT SECRET'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('explicit agentAccess=off still succeeds when the active ledger path cannot be resolved on disk', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, 'not a directory')
+    await host.settings.set('todoFilePath', join(file, 'TODO.md'))
+    await host.settings.set('agentAccess', 'read-write')
+    await ctrl.onSettingsChangedExternal()
+    const res = await ctrl.handleSaveSettings({ agentAccess: 'off' })
+    assert.equal(res.conflict, undefined)
+    assert.equal(await host.settings.get('agentAccess'), 'off')
+    assert.equal(res.config.agentAccess, 'off')
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an earlier duplicate never lets a linkless survivor inherit an externally deleted middle sibling chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const uA = 'https://example.org/repo/issues/950'
+  try {
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n  > [A](${uA})\n- [ ] \`[12-15 10:00]\` **Dup**: body\n`
+    )
+    const [x, a] = (await ctrl.handleLoad()).items
+    assert.equal(a.id, x.id + '_2')
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', itemNumbers: [42], updatedAt: 10, primaryUrl: uA } } } })
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n- [ ] `[12-15 10:00]` **Dup**: body\n')
+    const [xReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const deleted = await ctrl.handleDelete({ id: xReloaded.id, expectedRev: xReloaded.rev })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.deepEqual(bindings, {})
+    assert.equal(deleted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('coalesceChanges remaps carriedNoteId when the original note record later merges after in-flight lock release', () => {
+  const service = createBotService(async () => { throw new Error() })
+  const e1 = {
+    id: 'e1', at: '12-21 10:00', summary: '+ A', itemId: 'td_A', afterRev: 'r1',
+    kind: 'add' as const, section: 'todo' as const, title: 'Task A', notePreview: 'DRAFT'
+  }
+  const e2 = {
+    id: 'e2', at: '12-21 10:01', summary: '~ A', itemId: 'td_A', previousItemId: 'td_A',
+    previousRev: 'r1', afterRev: 'r2', kind: 'update' as const, section: 'todo' as const, title: 'Task A'
+  }
+  const e3 = {
+    id: 'e3', at: '12-21 10:02', summary: '~ A', itemId: 'td_A', previousItemId: 'td_A',
+    previousRev: 'r2', afterRev: 'r3', kind: 'update' as const, section: 'urgent' as const, title: 'Task A'
+  }
+  const eB = {
+    id: 'eB', at: '12-21 10:03', summary: '+ B', itemId: 'td_B', afterRev: 'rb',
+    kind: 'add' as const, section: 'todo' as const, title: 'Task B'
+  }
+  const e4 = {
+    id: 'e4', at: '12-21 10:04', summary: '~ A', itemId: 'td_A', previousItemId: 'td_A',
+    previousRev: 'r3', afterRev: 'r4', kind: 'update' as const, section: 'doing' as const, title: 'Task A'
+  }
+  // e1、e2 正在发送时压缩：e3+e4 合并生成指向 e1 的 carriedNoteId。
+  const compacted = coalesceChanges([e1, e2, e3, eB, e4], new Set(['e1', 'e2']))
+  assert.equal(compacted.at(-1)?.carriedNoteId, 'e1')
+  // 发送失败释放锁后，用户清空 A 备注：e1 合并进 e2，carriedNoteId 必须自动重定向到 e2 并剥离 DRAFT。
+  const clearNote = {
+    id: 'e5', at: '12-21 10:05', summary: '~ A', itemId: 'td_A', previousItemId: 'td_A',
+    previousRev: 'r4', afterRev: 'r5', kind: 'update' as const, section: 'doing' as const, title: 'Task A', notePreview: ''
+  }
+  const digest = service.buildBatchSyncMessage([...compacted, clearNote], 'file', '', false)
+  assert.ok(digest.body.includes('note: —'))
+  assert.ok(!digest.body.includes('DRAFT'))
+})
+
+test('saving defaultBot alongside language still reports conflict if ledger switches while writing language', async () => {
+  const { ctrl, file, host, cleanup } = createHandoffFixture('en')
+  try {
+    await ctrl.handleLoad()
+    const { set } = host.settings
+    host.settings.set = async (k, v) => {
+      await set(k, v)
+      if (k === 'language') await set('todoFilePath', file + '.b')
+    }
+    const res = await ctrl.handleSaveSettings({ expectedFilePath: file, defaultBot: 'bot-a', language: 'zh-CN' })
+    assert.match(res.conflict ?? '', /file changed|台账路径已切换/)
+    assert.equal(res.filePath, file + '.b')
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).ok, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a middle duplicate never reassigns a shifted sibling chat to an unmoved sibling after external link swap', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const uA = 'https://example.org/repo/issues/960'
+  const uB = 'https://example.org/repo/issues/961'
+  const row = (url?: string) => `- [ ] \`[12-15 10:00]\` **Dup**: body\n${url ? `  > [Issue](${url})\n` : ''}`
+  try {
+    writeFileSync(file, '## Todo\n' + row(uB) + row() + row(uA))
+    const [b, c, a] = (await ctrl.handleLoad()).items
+    assert.deepEqual([c.id, a.id], [b.id + '_2', b.id + '_3'])
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', itemNumbers: [42], updatedAt: 10, primaryUrl: uA } } } })
+    // 外部交换 A 与 B 的链接后，从面板删除中间的 C：B 从未移动，绝不能接走 A 的会话和任务编号。
+    writeFileSync(file, '## Todo\n' + row(uA) + row() + row(uB))
+    const [, cReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const deleted = await ctrl.handleDelete({ id: cReloaded.id, expectedRev: cReloaded.rev })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[b.id], undefined)
+    assert.equal(deleted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally prepended duplicate never strips the surviving original task pending note', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig detail\n')
+    const [a] = (await ctrl.handleLoad()).items
+    await ctrl.handleUpsert({
+      id: a.id, expectedRev: a.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup',
+      detail: a.detail, note: 'keep orig A'
+    })
+    await ctrl.handleUpsert({ title: 'Other Task', section: 'todo' })
+    // 外部在 A 前插入同种子但续行不同的 B，使 A 顺移到 _2；随后面板删除 B，A 恢复原 ID 且原备注必须保留在同步摘要中。
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > prepended B\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig detail\n  - 📝 Note: keep orig A\n- [ ] **Other Task**\n'
+    )
+    const [prependedB] = (await ctrl.handleLoad({ force: true })).items
+    assert.equal(prependedB.id, a.id)
+    await ctrl.handleDelete({ id: prependedB.id, expectedRev: prependedB.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('keep orig A'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('dispatch moveToDoing with unchanged ID seals revision chain so later delete strips the retracted note', async () => {
+  const { ctrl, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Solo Task', section: 'todo', note: 'secret before move' })
+    const moved = await ctrl.notifyAgent({
+      targetBot: 'planner', itemId: added.lastMutatedId!, expectedItemRev: added.lastMutatedRev,
+      instruction: 'run', moveToDoing: true
+    })
+    assert.ok(moved.ok)
+    const doing = moved.board!.items.find((i) => i.title === 'Solo Task')!
+    assert.equal(doing.id, added.lastMutatedId)
+    assert.equal(doing.section, 'doing')
+    await ctrl.handleDelete({ id: doing.id, expectedRev: doing.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls.at(-1)![calls.at(-1)!.indexOf('--body') + 1]
+    assert.ok(body.includes('Deleted'))
+    assert.ok(!body.includes('secret before move'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally prepended duplicate keeps original task note ownership so clearing it suppresses the old note', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig detail\n')
+    const [a] = (await ctrl.handleLoad()).items
+    await ctrl.handleUpsert({
+      id: a.id, expectedRev: a.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup',
+      detail: a.detail, note: 'retract orig A'
+    })
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > prepended B\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig detail\n  - 📝 Note: retract orig A\n'
+    )
+    const [prependedB] = (await ctrl.handleLoad({ force: true })).items
+    await ctrl.handleDelete({ id: prependedB.id, expectedRev: prependedB.rev })
+    const [restoredA] = (await ctrl.handleLoad()).items
+    assert.equal(restoredA.id, a.id)
+    await ctrl.handleUpsert({
+      id: restoredA.id, expectedRev: restoredA.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup',
+      detail: restoredA.detail, note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('retract orig A'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a task matched only via unique link alias prunes its deferred-prune migratedFrom chain', async () => {
+  const { ctrl, file, host, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/970'
+  const store = createDispatchChatStore(host)
+  const row = (title: string) => `## Todo\n- [ ] **${title}** → [Issue](${u1})\n`
+  try {
+    writeFileSync(file, row('Task A'))
+    const [a] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', updatedAt: 1, primaryUrl: u1 } } } })
+    writeFileSync(file, row('Task B'))
+    const [b] = (await ctrl.handleLoad({ force: true })).items
+    await store.setItemChat(file, b, 'bot', 'chat-B', {
+      anchors: uniqueAnchors([b]), liveIds: new Set([b.id]), deferPrune: true
+    })
+    writeFileSync(file, row('Task C'))
+    const [c] = (await ctrl.handleLoad({ force: true })).items
+    assert.deepEqual((await ctrl.handleLoad()).itemChats, { [c.id]: { bot: 'chat-B' } })
+    await ctrl.handleDelete({ id: c.id, expectedRev: c.rev })
+    assert.deepEqual((storageMap.get(key) as LedgerChatBindings).items, {})
+    const created = await ctrl.handleUpsert({
+      section: 'todo', title: 'Brand New', attachmentLinks: [{ label: 'Issue', url: u1 }]
+    })
+    assert.equal(created.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting a task whose detail was edited externally still strips its unsent note when no sibling reoccupies its ID', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    const added = await ctrl.handleUpsert({ title: 'Solo Note', section: 'todo', detail: 'v1', note: 'EXT DRAFT' })
+    writeFileSync(file, `## Todo\n- [ ] \`[${added.items[0].timestamp}]\` **Solo Note**: v1\n  > external detail line\n  - 📝 Note: EXT DRAFT\n`)
+    const [reloaded] = (await ctrl.handleLoad({ force: true })).items
+    assert.equal(reloaded.id, added.lastMutatedId)
+    assert.notEqual(reloaded.rev, added.lastMutatedRev)
+    await ctrl.handleDelete({ id: reloaded.id, expectedRev: reloaded.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('Deleted'))
+    assert.ok(!body.includes('EXT DRAFT'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('same-seed shift refuses to overwrite an unproven linkless target orphan with an unproven linkless source chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  try {
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Plain**: body\n  - 📝 Note: A\n- [ ] `[12-15 10:00]` **Plain**: body\n  - 📝 Note: B\n'
+    )
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [a.id]: { bot: { chatId: 'chat-A', updatedAt: 10 } },
+        [b.id]: { bot: { chatId: 'chat-B', updatedAt: 5 } }
+      }
+    })
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Plain**: body\n  - 📝 Note: B\n')
+    await ctrl.handleLoad({ force: true })
+    const inserted = await ctrl.handleUpsert({
+      section: 'todo', timestamp: '12-15 10:00', title: 'Plain', detail: 'body', note: 'C'
+    })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[b.id]?.bot, undefined)
+    assert.equal(inserted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('section reorder of an externally prepended checked duplicate refuses to misbind the original chat onto the duplicate', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/981'
+  const u2 = 'https://example.org/repo/issues/982'
+  try {
+    writeFileSync(file, `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: start\n  > [i1](${u1})\n## Done\n`)
+    const [a] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', updatedAt: 10, primaryUrl: u1 } } } })
+    // 外部在 Todo 顶部插入已勾选的同种子任务 B（含 u2），使 A 移到 _2；新增无关任务触发分区重排，B 进入 Done 时绝不能继承 A 的会话。
+    writeFileSync(
+      file,
+      `## Todo\n- [x] \`[12-15 10:00]\` **Dup**: start\n  > [i2](${u2})\n- [ ] \`[12-15 10:00]\` **Dup**: start\n  > [i1](${u1})\n## Done\n`
+    )
+    await ctrl.handleLoad({ force: true })
+    const added = await ctrl.handleUpsert({ section: 'todo', title: 'Unrelated' })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[a.id + '_2']?.bot, undefined)
+    assert.equal(added.itemChats?.[a.id + '_2'], undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally detail-edited duplicate whose ID is reoccupied by a different sibling still strips the deleted note', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > first\n- [ ] `[12-15 10:00]` **Dup**: body\n  > second\n')
+    const [first] = (await ctrl.handleLoad()).items
+    await ctrl.handleUpsert({
+      id: first.id, expectedRev: first.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup',
+      detail: first.detail, note: 'secret-draft'
+    })
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > first edited\n  - 📝 Note: secret-draft\n- [ ] `[12-15 10:00]` **Dup**: body\n  > second\n'
+    )
+    const [editedFirst] = (await ctrl.handleLoad({ force: true })).items
+    await ctrl.handleDelete({ id: editedFirst.id, expectedRev: editedFirst.rev })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('Deleted'))
+    assert.ok(!body.includes('secret-draft'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally prepended duplicate preserves the surviving tip across a subsequent MCP rename before note clear', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig\n')
+    const [a] = (await ctrl.handleLoad()).items
+    await ctrl.handleUpsert({
+      id: a.id, expectedRev: a.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup',
+      detail: a.detail, note: 'secret before mcp'
+    })
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > inserted B\n- [ ] `[12-15 10:00]` **Dup**: body\n  > orig\n  - 📝 Note: secret before mcp\n'
+    )
+    const [b] = (await ctrl.handleLoad({ force: true })).items
+    await ctrl.handleDelete({ id: b.id, expectedRev: b.rev })
+    const [restoredA] = (await ctrl.handleLoad()).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const renamed = await ctrl.callAgentTool('agent_todos_update', {
+      ledgerId, requestId: 'rn-after-del', id: restoredA.id, expectedRev: restoredA.rev, patch: { title: 'Renamed A' }
+    })
+    assert.ok(renamed.ok)
+    await ctrl.handleUpsert({
+      id: renamed.id as string, expectedRev: renamed.rev as string, section: 'todo', timestamp: '12-15 10:00',
+      title: 'Renamed A', detail: restoredA.detail, note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('secret before mcp'))
+  } finally {
+    cleanup()
+  }
+})
+
+test('pure same-seed swap after external link move between two bound siblings keeps each sibling on its own chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/991'
+  const u2 = 'https://example.org/repo/issues/992'
+  try {
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Same**: body\n  > [i1](${u1})\n- [ ] \`[12-15 10:00]\` **Same**: body\n  > [i2](${u2})\n## Done\n`
+    )
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, {
+      items: {
+        [a.id]: { botA: { chatId: 'chat-A', updatedAt: 10, primaryUrl: u1 } },
+        [b.id]: { botB: { chatId: 'chat-B', updatedAt: 5, primaryUrl: u2 } }
+      }
+    })
+    // 外部仅把 A 的链接移到 B 的详情续行，再从面板完成 A 使两者互换 ID：各自绑定必须留在原任务上。
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Same**: body\n- [ ] \`[12-15 10:00]\` **Same**: body\n  > [i2](${u2})\n  > [i1](${u1})\n## Done\n`
+    )
+    const [aReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const toggled = await ctrl.handleToggle({ id: aReloaded.id, expectedRev: aReloaded.rev, checked: true })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.deepEqual(Object.keys(bindings[a.id] ?? {}), ['botB'])
+    assert.equal(bindings[a.id]?.botB?.chatId, 'chat-B')
+    assert.equal(bindings[b.id]?.botA, undefined)
+    assert.deepEqual(toggled.itemChats, { [a.id]: { botB: 'chat-B' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('pure same-seed swap after external link move to an unbound sibling never transfers the chat to that sibling', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const u1 = 'https://example.org/repo/issues/995'
+  try {
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Same**: body\n  > [i1](${u1})\n- [ ] \`[12-15 10:00]\` **Same**: body\n## Done\n`
+    )
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', updatedAt: 10, primaryUrl: u1 } } } })
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Same**: body\n- [ ] \`[12-15 10:00]\` **Same**: body\n  > [i1](${u1})\n## Done\n`
+    )
+    const [aReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const toggled = await ctrl.handleToggle({ id: aReloaded.id, expectedRev: aReloaded.rev, checked: true })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[a.id]?.bot, undefined)
+    assert.equal(bindings[b.id]?.bot, undefined)
+    assert.equal(toggled.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('multiple carriedNoteId records for the same source let only the latest carrier register note ownership', () => {
+  const service = createBotService(async () => { throw new Error() })
+  const eA = {
+    id: 'eA', at: '12-21 10:00', summary: '+ A', itemId: 'td_R', afterRev: '',
+    kind: 'add' as const, section: 'todo' as const, title: 'Task A', notePreview: 'keep A'
+  }
+  const midCarrier = {
+    id: 'm1', at: '12-21 10:01', summary: '~ A', itemId: 'td_R', previousRev: '', afterRev: '',
+    carriedNoteId: 'eA', kind: 'update' as const, section: 'urgent' as const, title: 'Task A'
+  }
+  const latestCarrier = {
+    id: 'm2', at: '12-21 10:02', summary: '~ A', itemId: 'td_R_2', previousRev: '', afterRev: 'rA2',
+    carriedNoteId: 'eA', kind: 'update' as const, section: 'done' as const, title: 'Task A'
+  }
+  const clearB = {
+    id: 'cB', at: '12-21 10:03', summary: '~ B', itemId: 'td_R', previousItemId: 'td_R', previousRev: 'rB1',
+    afterRev: 'rB2', kind: 'update' as const, section: 'todo' as const, title: 'Task B', notePreview: ''
+  }
+  const digest = service.buildBatchSyncMessage([eA, midCarrier, latestCarrier, clearB], 'file', '', false)
+  assert.ok(digest.body.includes('keep A'))
+  assert.ok(digest.body.includes('note: —'))
+})
+
+test('deleting the first of three same-seed items after an upward external link move never lets the upper sibling steal the lower sibling chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const uB = 'https://example.org/repo/issues/997'
+  try {
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n  > [B](${uB})\n`
+    )
+    const [c, a, b] = (await ctrl.handleLoad()).items
+    assert.deepEqual([a.id, b.id], [c.id + '_2', c.id + '_3'])
+    storageMap.set(key, { items: { [b.id]: { bot: { chatId: 'chat-B', itemNumbers: [12], updatedAt: 10, primaryUrl: uB } } } })
+    // 外部把 B 的链接移到 A，随后从面板删除 C 使 A、B 都向上顺移：A 位于前序位置，绝不能继承原 B（_3）的会话。
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n  > [B](${uB})\n- [ ] \`[12-15 10:00]\` **Dup**: body\n`
+    )
+    const [cReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const deleted = await ctrl.handleDelete({ id: cReloaded.id, expectedRev: cReloaded.rev })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[c.id]?.bot, undefined)
+    assert.equal(deleted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally prepended duplicate after upgrading from v0.7.1 preserves the unversioned legacy add and note', () => {
+  const service = createBotService(async () => { throw new Error() })
+  const legacyAdd = {
+    id: 'leg-1', at: '12-21 10:00', summary: '+ Dup', itemId: 'td_dup', kind: 'add' as const,
+    section: 'todo' as const, title: 'Dup', notePreview: 'legacy orig note'
+  }
+  const other = {
+    id: 'oth-2', at: '12-21 10:01', summary: '+ Other', itemId: 'td_other', afterRev: 'rO',
+    kind: 'add' as const, section: 'todo' as const, title: 'Other'
+  }
+  const delPrepended = {
+    id: 'del-3', at: '12-21 10:02', summary: '- Dup', itemId: 'td_dup', previousItemId: 'td_dup',
+    previousRev: 'rev_prepended', reoccupiedRev: 'rev_orig', kind: 'delete' as const, section: 'todo' as const, title: 'Dup'
+  }
+  const compact = coalesceChanges([legacyAdd, other, delPrepended])
+  assert.equal(compact.length, 3)
+  assert.equal(compact[0].notePreview, 'legacy orig note')
+  const digest = service.buildBatchSyncMessage([legacyAdd, other, delPrepended], 'file', '', false)
+  assert.ok(digest.body.includes('legacy orig note'))
+})
+
+test('deleting the first of three same-seed items after a downward external link move never lets the third sibling steal the first chat', async () => {
+  const { ctrl, file, storageMap, cleanup } = createHandoffFixture('en')
+  const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+  const uA = 'https://example.org/repo/issues/998'
+  try {
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: body\n  > [A](${uA})\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n`
+    )
+    const [a, b] = (await ctrl.handleLoad()).items
+    storageMap.set(key, { items: { [a.id]: { bot: { chatId: 'chat-A', updatedAt: 10, primaryUrl: uA } } } })
+    // 外部把 A 的链接移到第三条 C，随后面板删除 A：C 顺移到 _2（并非回到 A 的基础键），绝不能继承 A 的会话。
+    writeFileSync(
+      file,
+      `## Todo\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n- [ ] \`[12-15 10:00]\` **Dup**: body\n  > [A](${uA})\n`
+    )
+    const [aReloaded] = (await ctrl.handleLoad({ force: true })).items
+    const deleted = await ctrl.handleDelete({ id: aReloaded.id, expectedRev: aReloaded.rev })
+    const bindings = (storageMap.get(key) as LedgerChatBindings).items
+    assert.equal(bindings[b.id]?.bot, undefined)
+    assert.equal(deleted.itemChats, undefined)
+  } finally {
+    cleanup()
+  }
+})
+
+test('deleting an externally prepended duplicate verifies pre-commit rev before migrating sibling note ownership', async () => {
+  const { ctrl, file, calls, cleanup } = createHandoffFixture('en')
+  try {
+    writeFileSync(file, '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > A\n- [ ] `[12-15 10:00]` **Dup**: body\n  > B\n')
+    const [a, b] = (await ctrl.handleLoad()).items
+    assert.equal(b.id, a.id + '_2')
+    await ctrl.handleUpsert({
+      id: a.id, expectedRev: a.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup', detail: a.detail, note: 'note A'
+    })
+    await ctrl.handleUpsert({
+      id: b.id, expectedRev: b.rev, section: 'todo', timestamp: '12-15 10:00', title: 'Dup', detail: b.detail, note: 'retract B'
+    })
+    // 外部在顶部插入同种子任务 X，使 A 移到 _2、B 移到 _3；删除 X 后 A/B 恢复各自原 ID，清空 B 的备注必须抑制 retract B。
+    writeFileSync(
+      file,
+      '## Todo\n- [ ] `[12-15 10:00]` **Dup**: body\n  > X\n- [ ] `[12-15 10:00]` **Dup**: body\n  > A\n  - 📝 Note: note A\n- [ ] `[12-15 10:00]` **Dup**: body\n  > B\n  - 📝 Note: retract B\n'
+    )
+    const [x] = (await ctrl.handleLoad({ force: true })).items
+    await ctrl.handleDelete({ id: x.id, expectedRev: x.rev })
+    const [, restoredB] = (await ctrl.handleLoad()).items
+    assert.equal(restoredB.id, b.id)
+    await ctrl.handleUpsert({
+      id: restoredB.id, expectedRev: restoredB.rev, section: 'todo', timestamp: '12-15 10:00',
+      title: 'Dup', detail: restoredB.detail, note: ''
+    })
+    const synced = await ctrl.notifyAgent({ instruction: '', clearPendingChanges: true })
+    assert.ok(synced.ok)
+    const body = calls[0][calls[0].indexOf('--body') + 1]
+    assert.ok(body.includes('note A'))
+    assert.ok(body.includes('note: —'))
+    assert.ok(!body.includes('retract B'))
   } finally {
     cleanup()
   }

@@ -10,7 +10,15 @@ export function canonicalAnchor(value: string): string | undefined {
   }
   const { protocol, host, searchParams } = url
   const path = url.pathname.replace(/\/+$/, '')
-  if (!['http:', 'https:'].includes(protocol) || /\/(?:wiki|docs?|docx|base|sheets?)(?:\/|$)/i.test(path)) return
+  if (!['http:', 'https:'].includes(protocol)) return
+  const code = path.match(/^(.*)\/(pulls?|pull_requests|merge_requests|mr|pr|issues?)\/((?:[A-Za-z0-9]+-)?\d+)(?:\/(?:files|commits|changes|diffs))?$/i)
+  if (code) {
+    const repo = code[1].replace(/\/-$/, '')
+    const kind = code[2].toLowerCase()
+    return JSON.stringify([host, host === 'github.com' ? repo.toLowerCase() : repo,
+      kind.startsWith('issue') ? 'issue' : kind.startsWith('m') ? 'mr' : 'pr', code[3]])
+  }
+  if (/\/(?:wiki|docs?|docx|base|sheets?)(?:\/|$)/i.test(path)) return
   const params = new Map<string, string>()
   for (const [k, v] of searchParams) {
     const low = k.toLowerCase()
@@ -33,12 +41,6 @@ export function canonicalAnchor(value: string): string | undefined {
     const kind = resource[2].toLowerCase().replace(/s$/, '')
     return JSON.stringify([host + resource[1], kind, resource[3]])
   }
-  const code = path.match(/^(.*)\/(pulls?|pull_requests|merge_requests|mr|pr|issues?)\/((?:[A-Za-z0-9]+-)?\d+)(?:\/(?:files|commits|changes|diffs))?$/i)
-  if (!code) return
-  const repo = code[1].replace(/\/-$/, '')
-  const kind = code[2].toLowerCase()
-  return JSON.stringify([host, host === 'github.com' ? repo.toLowerCase() : repo,
-    kind.startsWith('issue') ? 'issue' : kind.startsWith('m') ? 'mr' : 'pr', code[3]])
 }
 
 export function itemAnchors(item: TodoItem): Set<string> {
@@ -63,10 +65,12 @@ function contentKey(item: TodoItem): string {
 
 export function createDedupeIndex(items: TodoItem[]) {
   const byAnchor = new Map<string, TodoItem[]>()
+  const anchored = new Set<TodoItem>()
   const byContent = new Map<string, TodoItem[]>()
 
   function add(item: TodoItem) {
     for (const key of itemAnchors(item)) {
+      anchored.add(item)
       if (!byAnchor.has(key)) byAnchor.set(key, [])
       byAnchor.get(key)!.push(item)
     }
@@ -78,10 +82,13 @@ export function createDedupeIndex(items: TodoItem[]) {
 
   function match(item: TodoItem): TodoItem[] {
     const matches = new Set<TodoItem>()
-    for (const key of itemAnchors(item)) {
+    const anchors = itemAnchors(item)
+    for (const key of anchors) {
       for (const found of byAnchor.get(key) ?? []) matches.add(found)
     }
-    return matches.size ? [...matches] : byContent.get(contentKey(item)) ?? []
+    if (matches.size) return [...matches]
+    const sameContent = byContent.get(contentKey(item)) ?? []
+    return anchors.size ? sameContent.filter((candidate) => !anchored.has(candidate)) : [...sameContent]
   }
 
   return { add, match }

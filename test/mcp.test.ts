@@ -33,7 +33,7 @@ function fixture(port?: number) {
     async () => ({ ok: true, code: 0, stderr: '', stdout: '{}' }), { mcpPort })
   const ctrl = create(port)
   return {
-    ctrl, file, dir, create, events, storage,
+    ctrl, file, dir, create, events, storage, orca,
     cleanup() {
       ctrl.stop()
       rmSync(dir, { recursive: true, force: true })
@@ -130,7 +130,7 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
       assert.ok(init.headers['mcp-session-id'])
       const { result } = JSON.parse(init.body)
       assert.equal(result.protocolVersion, protocolVersion === 'unknown' ? '2025-06-18' : protocolVersion)
-      assert.deepEqual(result.serverInfo, { name: 'agent-todos', version: '0.7.0' })
+      assert.deepEqual(result.serverInfo, { name: 'agent-todos', version: '0.7.2' })
       assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
     }
     const notice = await http(port, initialized)
@@ -216,7 +216,13 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
     const doing = (await call('get', { ledgerId, id: reopened.id })).item
     assert.equal(doing.checked, false)
     assert.equal(doing.section, 'doing')
-    assert.deepEqual((await ctrl.handleLoad()).pendingChanges, manual.pendingChanges)
+    const loadedPending = (await ctrl.handleLoad()).pendingChanges
+    assert.equal(loadedPending.length, 1)
+    assert.deepEqual(
+      { ...loadedPending[0], sealIds: undefined },
+      { ...manual.pendingChanges[0], afterRev: '', noteOwnerId: updated.id, noteEpoch: 1, sealIds: undefined }
+    )
+    assert.equal(loadedPending[0].sealIds?.length, 1)
     await ctrl.handleSaveSettings({ todoFilePath: join(dir, 'other.md') })
     assert.equal((await call('add', add)).code, 'LEDGER_CHANGED')
     assert.equal((await call('get', target)).code, 'LEDGER_CHANGED')
@@ -338,6 +344,234 @@ test('v0.7: full ledger lookup, atomic validation, concurrent writes and restart
     } finally {
       next.stop()
     }
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP rejects invalid versions, ids and oversized batches before executing tools', async () => {
+  let calls = 0
+  const server = createMcpServer(async () => ({ ok: true, calls: ++calls }))
+  const http = send.bind(null, server, 47921)
+  const call = { ...ping, method: 'tools/call', params: { name: 'agent_todos_add' } }
+  assert.equal((await http(call, { 'MCP-Protocol-Version': 'unknown' })).status, 400)
+  assert.equal((await http(Array(21).fill(call))).status, 413)
+  for (const id of [null, 1.5, Number.MAX_SAFE_INTEGER + 1, false, {}, []]) {
+    const response = JSON.parse((await http({ ...call, id })).body)
+    assert.equal(response.error.code, -32600)
+    assert.equal(response.id, null)
+  }
+  const infiniteId = JSON.stringify(call).replace('"id":0', '"id":1e999')
+  assert.equal(JSON.parse((await http(infiniteId)).body).error.code, -32600)
+  assert.equal((await http({ ...call, id: undefined })).status, 202)
+  assert.equal(calls, 0)
+  const batch = Array.from({ length: 20 }, (_, id) => ({ ...call, id }))
+  assert.equal((await http(batch, { 'MCP-Protocol-Version': '2025-06-18' })).status, 200)
+  assert.equal(calls, 20)
+})
+
+test('MCP retains earlier replies and stops tools at the cumulative UTF-8 response limit', async () => {
+  const text = '界'.repeat(260000)
+  let calls = 0
+  const server = createMcpServer(async () => ({ ok: true, text, calls: ++calls }))
+  const batch = Array.from({ length: 20 }, (_, id) => ({ ...ping, id, method: 'tools/call', params: { name: 'agent_todos_get' } }))
+  const single = await send(server, 47921, batch[0])
+  assert.equal(JSON.parse(JSON.parse(single.body).result.content[0].text).text.length, text.length)
+  calls = 0
+  const response = await send(server, 47921, batch)
+  const replies = JSON.parse(response.body)
+  assert.ok(Buffer.byteLength(response.body) <= 4 * 1024 * 1024)
+  assert.equal(replies.length, 20)
+  assert.equal(calls, 6)
+  assert.equal(replies[4].result.isError, false)
+  assert.equal(replies[5].error.code, -32000)
+  assert.match(replies[19].error.message, /stopped/)
+})
+
+test('explicit PR anchors beat content matches even for repositories named like shared pages', async () => {
+  for (const repo of ['docs', 'wiki', 'base']) {
+    for (const kind of ['pull', 'pulls', 'pull_requests', 'merge_requests', 'mr', 'pr', 'issues', 'issue']) {
+      assert.ok(canonicalAnchor('https://example.org/team/' + repo + '/' + kind + '/1'))
+    }
+    assert.equal(canonicalAnchor('https://example.org/' + repo + '/page?messageId=1'), undefined)
+  }
+  const { ctrl, file, cleanup } = fixture()
+  try {
+    writeFileSync(file, '## Todo\n- [x] **Review** → [PR](https://github.com/org/docs/pull/1)\n')
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const items = [2, 1, 3, 2].map((n) => ({
+      title: 'Review', links: [{ label: 'PR', url: 'https://github.com/org/docs/pull/' + n }]
+    }))
+    const { results } = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'prs', items })
+    assert.deepEqual((results as { status: string }[]).map((r) => r.status), ['created', 'already_done', 'created', 'duplicate'])
+  } finally {
+    cleanup()
+  }
+})
+
+test('batch add remaps existing duplicate, already_done and needs_review receipts and both chats', async () => {
+  const { ctrl, file, storage, cleanup } = fixture()
+  const one = { label: 'first', url: 'https://example.org/repo/issues/1' }
+  const two = { label: 'second', url: 'https://example.org/repo/issues/2' }
+  try {
+    // 勾选项尚在普通分区，写盘时会排到另一条同种子任务之后。
+    writeFileSync(file, '## 🟡 Todo\n- [x] **Review**: start\n  > [first](' + one.url +
+      ')\n- [ ] **Review**: start\n  > [second](' + two.url + ')\n')
+    const [done, open] = (await ctrl.handleLoad()).items
+    assert.equal(open.id, done.id + '_2')
+    storage.set('dispatchChats:' + hashText(file).slice(0, 16), { items: {
+      [done.id]: { bot: { chatId: 'done', updatedAt: 1 } },
+      [open.id]: { bot: { chatId: 'open', updatedAt: 2 } }
+    } })
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const { results } = await ctrl.callAgentTool('agent_todos_add', {
+      ledgerId, requestId: 'remap', items: [{ title: 'New' }, { title: 'A', links: [one] },
+        { title: 'B', links: [two] }, { title: 'Both', links: [one, two] }]
+    })
+    assert.ok(Array.isArray(results))
+    assert.deepEqual(results.slice(1), [
+      { status: 'already_done', matchedId: open.id },
+      { status: 'duplicate', matchedId: done.id },
+      { status: 'needs_review', candidates: [open.id, done.id] }
+    ])
+    const board = await ctrl.handleLoad()
+    assert.equal(board.items.find((i) => i.checked)?.id, open.id)
+    assert.deepEqual(board.itemChats, { [open.id]: { bot: 'done' }, [done.id]: { bot: 'open' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP and panel reject lossy UTF-8 or stray notes attaching to untouched entries', async () => {
+  const { ctrl, file, cleanup } = fixture()
+  try {
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    for (const bad of ['\ud800', '\udfff']) {
+      const invalid = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'bad', items: [{ title: 'T', detail: bad }] })
+      assert.equal(invalid.code, 'INVALID_ARGUMENTS')
+      assert.match((await ctrl.handleUpsert({ title: bad, section: 'todo' })).conflict ?? '', /UTF-8/)
+    }
+    const board = await ctrl.handleUpsert({ title: 'Valid 🚀', section: 'todo' })
+    assert.equal(board.docHash, hashText(readFileSync(file, 'utf8')))
+    assert.equal(board.items[0].title, 'Valid 🚀')
+    const original = '## 🟡 Todo\n- [ ] **Keep**\n<!-- No items -->\n  - 📝 Note: stray\n'
+    writeFileSync(file, original)
+    const result = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'stray', items: [{ title: 'New' }] })
+    assert.equal(result.code, 'WRITE_CONFLICT')
+    assert.match((await ctrl.handleUpsert({ title: 'New', section: 'urgent' })).conflict ?? '', /round-trip/)
+    assert.equal(readFileSync(file, 'utf8'), original)
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP reserves escaped response IDs and stops a near-limit batch before any write', async () => {
+  const limit = 4 * 1024 * 1024
+  const calls: string[] = []
+  const server = createMcpServer(async (name) => {
+    calls.push(name)
+    return { ok: true, text: name === 'agent_todos_get' ? 'x'.repeat(limit - 44000) : 'saved' }
+  })
+  const get = { ...ping, method: 'tools/call', params: { name: 'agent_todos_get' } }
+  const write = { ...get, id: 1, params: { name: 'agent_todos_add', arguments: { title: 'y'.repeat(50000) } } }
+  const tail = { ...ping, id: '界"'.repeat(4000) }
+  const response = await send(server, 47921, [get, write, tail])
+  const replies = JSON.parse(response.body)
+  assert.ok(Buffer.byteLength(response.body) <= limit)
+  assert.equal(replies[0].result.isError, false)
+  assert.equal(replies[1].error.code, -32000)
+  assert.equal(replies[2].id, tail.id)
+  assert.match(replies[2].error.message, /stopped/)
+  assert.deepEqual(calls, ['agent_todos_get'])
+  const enough = await send(server, 47921, [get, write])
+  assert.equal(JSON.parse(enough.body)[1].result.isError, false)
+  assert.deepEqual(calls, ['agent_todos_get', 'agent_todos_get', 'agent_todos_add'])
+})
+
+test('an unusually large needs_review receipt is rejected before an accompanying add reaches disk', async () => {
+  const { ctrl, file, storage, cleanup } = fixture()
+  try {
+    const original = '## Todo\n' + '- [ ] **Review**\n'.repeat(2400)
+    writeFileSync(file, original)
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const server = createMcpServer(async (name, args, budget) => {
+      if (name === 'agent_todos_get') return { ok: true, text: 'x'.repeat(4 * 1024 * 1024 - 40000) }
+      return ctrl.callAgentTool(name, args, budget)
+    })
+    const args = { ledgerId, requestId: 'large', items: [{ title: 'New' }, { title: 'Review' }] }
+    const get = { ...ping, method: 'tools/call', params: { name: 'agent_todos_get' } }
+    const write = { ...get, id: 1, params: { name: 'agent_todos_add', arguments: args } }
+    const response = await send(server, 47921, [get, write])
+    assert.equal(JSON.parse(response.body)[1].error.code, -32000)
+    assert.equal(readFileSync(file, 'utf8'), original)
+    assert.equal(storage.has('agentWriteReceipts'), false)
+    const retried = await send(server, 47921, write)
+    const payload = JSON.parse(JSON.parse(retried.body).result.content[0].text)
+    assert.equal(payload.results[0].status, 'created')
+    assert.equal(payload.results[1].candidates.length, 2400)
+  } finally {
+    cleanup()
+  }
+})
+
+test('a 40 KiB chat storage error stays in the log and fits a near-limit MCP batch receipt', async () => {
+  const { ctrl, file, storage, orca, cleanup } = fixture()
+  try {
+    writeFileSync(file, '## Todo\n- [ ] **Start**\n')
+    const [item] = (await ctrl.handleLoad()).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const key = 'dispatchChats:' + hashText(file).slice(0, 16)
+    storage.set(key, { items: { [item.id]: { bot: { chatId: 'chat', updatedAt: 1 } } } })
+    const detail = 'x'.repeat(40 * 1024)
+    const logs: string[] = []
+    orca.log = (message) => { logs.push(message) }
+    const { set } = orca.storage
+    orca.storage.set = async (k, value) => {
+      if (k === key) throw new Error(detail)
+      await set(k, value)
+    }
+    const server = createMcpServer(async (name, args, budget) => {
+      if (name === 'agent_todos_get') return { ok: true, text: 'x'.repeat(4 * 1024 * 1024 - 36000) }
+      return ctrl.callAgentTool(name, args, budget)
+    })
+    const get = { ...ping, method: 'tools/call', params: { name: 'agent_todos_get' } }
+    const update = { ...get, id: 1, params: { name: 'agent_todos_update', arguments: {
+      ledgerId, requestId: 'rename', id: item.id, expectedRev: item.rev, patch: { title: 'Updated' }
+    } } }
+    const response = await send(server, 47921, [get, update])
+    assert.equal(response.status, 200)
+    const reply = JSON.parse(response.body)[1]
+    assert.equal(reply.error, undefined)
+    const payload = JSON.parse(reply.result.content[0].text)
+    assert.ok(payload.ok)
+    assert.equal(payload.warning, 'Chat bindings queued in memory; storage update failed.')
+    assert.equal(Buffer.byteLength(payload.warning), 54)
+    assert.ok(logs.some((log) => log.includes(detail)))
+    assert.equal((await ctrl.handleLoad()).items[0].title, 'Updated')
+  } finally {
+    cleanup()
+  }
+})
+
+test('unanchored dedupe matches are isolated from later additions in the same batch', async () => {
+  const { ctrl, file, cleanup } = fixture()
+  try {
+    writeFileSync(file, '## Todo\n- [ ] **Review** → [PR](https://github.com/org/repo/pull/1)\n')
+    const [existing] = (await ctrl.handleLoad()).items
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const res = await ctrl.callAgentTool('agent_todos_add', {
+      ledgerId,
+      requestId: 'batch-iso',
+      items: [
+        { title: 'Review' },
+        { title: 'Review', links: [{ label: 'PR', url: 'https://github.com/org/repo/pull/2' }] }
+      ]
+    })
+    assert.equal(res.ok, true)
+    const results = res.results as { status: string; matchedId?: string }[]
+    assert.equal(results[0].status, 'duplicate')
+    assert.equal(results[0].matchedId, existing.id)
+    assert.equal(results[1].status, 'created')
   } finally {
     cleanup()
   }

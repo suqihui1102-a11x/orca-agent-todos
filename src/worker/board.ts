@@ -15,6 +15,7 @@ export interface BoardExtras {
   lastDispatches?: TodoBoard['lastDispatches']
   conflict?: string
   configWarning?: string
+  accessBlocked?: boolean
   mcpWarning?: string
   storageError?: string
 }
@@ -53,6 +54,7 @@ export function buildBoardObject(
     ...(extra.lastMutatedChangeId ? { lastMutatedChangeId: extra.lastMutatedChangeId } : {}),
     ...(extra.conflict ? { conflict: extra.conflict } : {}),
     ...(extra.configWarning ? { configWarning: extra.configWarning } : {}),
+    ...(extra.accessBlocked ? { accessBlocked: true } : {}),
     ...(extra.storageError ? { storageError: extra.storageError } : {}),
     ...(snap.error ? { error: snap.error } : {})
   }
@@ -73,6 +75,7 @@ export function observableFingerprint(b: TodoBoard): string {
     b.error ?? '',
     b.mcpWarning ?? '',
     b.configWarning ?? '',
+    b.accessBlocked ?? false,
     b.storageError ?? ''
   ])
 }
@@ -101,7 +104,8 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     pendingChanges: candidate.pendingChanges.slice(-10).map((c) => ({
       id: c.id.slice(0, 48),
       at: c.at.slice(0, 32),
-      summary: c.summary.slice(0, 160)
+      summary: c.summary.slice(0, 160),
+      ...(c.overflowOnly ? { overflowOnly: c.overflowOnly, overflow: true, overflowGeneration: c.overflowGeneration } : {})
     })),
     availableBots: candidate.availableBots.slice(0, 50).map((b) => b.slice(0, 64)),
     effectiveDefaultBot: candidate.effectiveDefaultBot.slice(0, 64),
