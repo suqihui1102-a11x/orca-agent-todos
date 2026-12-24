@@ -153,7 +153,7 @@ async function checkPanel(browser, width, language, theme) {
   await find('[data-tab=open]').click()
   assert.equal(await find('.drawer .textarea').inputValue(), zh ? '请核对演示流程' : 'Check the demo')
   assert.equal(await active(), 'A')
-  await find('.dispatch-auto-doing input').check()
+  assert.equal(await find('.dispatch-auto-doing input').isChecked(), true)
   await find('.drawer .btn-primary').click()
   await find('[data-tab=doing]').click()
   await a.locator('.card-title').click()

@@ -119,6 +119,9 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   let relatedRequest = 0
 
+  const defaultMoveToDoing = (item: TodoItem | undefined): boolean =>
+    Boolean(item && !item.checked && item.section !== 'doing')
+
   function applyDispatchDefaults(item: TodoItem): void {
     const { items, savedChatActive, error, partial } = state.relatedItems
     const canReuse = !!state.dispatchSavedChatId && savedChatActive !== false
@@ -127,12 +130,14 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
       state.dispatchItemNumber = linked?.number
       state.dispatchChatMode = linked ? 'item' : canReuse ? 'reuse' : 'new'
     }
+    if (!state.dispatchMoveToDoingTouched) {
+      state.dispatchMoveToDoing = defaultMoveToDoing(item)
+    }
     if (state.dispatchIntentTouched) return
     const suggested = item.suggestedBot && item.suggestedBot === state.dispatchTarget &&
       state.board?.availableBots.includes(item.suggestedBot)
     const fresh = !item.checked && !canReuse && !items.some(isOpenItem) && !error && !partial
     state.dispatchIntent = suggested && fresh ? 'delegate' : 'check'
-    if (!state.dispatchMoveToDoingTouched) state.dispatchMoveToDoing = state.dispatchIntent === 'delegate'
     state.dispatchText = computePresetText(state.dispatchIntent, t())
   }
 
@@ -745,8 +750,10 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   function setDispatchIntent(intent: DispatchIntent): void {
     state.dispatchIntentTouched = true
     state.dispatchIntent = intent
-    state.dispatchMoveToDoingTouched = false
-    state.dispatchMoveToDoing = intent === 'delegate'
+    if (!state.dispatchMoveToDoingTouched) {
+      const item = state.board?.items.find((i) => i.id === state.dispatchId)
+      state.dispatchMoveToDoing = defaultMoveToDoing(item)
+    }
     state.dispatchTargetChangedNotice = false
     state.dispatchText = computePresetText(intent, t())
     ui.updateDispatchDrawer()
@@ -763,7 +770,6 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     state.dispatchText = text
     state.dispatchIntentTouched = true
     state.dispatchIntent = 'custom'
-    if (!state.dispatchMoveToDoingTouched) state.dispatchMoveToDoing = false
     state.dispatchTargetChangedNotice = false
   }
 

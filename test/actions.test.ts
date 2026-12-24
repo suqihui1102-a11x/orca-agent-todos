@@ -176,11 +176,11 @@ test('v0.4.0 actions state machine: draft rev guard, quickCapture ledger isolati
     assert.equal(state.dispatchTarget, 'secretary')
     assert.equal(state.dispatchText, 'My manual instruction')
 
-    // 4b. 切换接收人与派发意图必须走原位抽屉更新，绝不触发整板 renderBoard() 引起滚动条弹回顶部，并正确联动 dispatchMoveToDoing
+    // 4b. 切换接收人与派发意图必须走原位抽屉更新，绝不触发整板 renderBoard() 引起滚动条弹回顶部；未完成待办默认保持移入进行中
     const rendersBeforeSwitch = renderBoardCount
     const drawersBeforeSwitch = updateDrawerCount
     actions.setDispatchIntent('check')
-    assert.equal(state.dispatchMoveToDoing, false)
+    assert.equal(state.dispatchMoveToDoing, true)
     actions.setDispatchIntent('delegate')
     assert.equal(state.dispatchMoveToDoing, true)
     actions.setDispatchTarget('dev-bot')
@@ -487,10 +487,11 @@ test('v0.6: async discovery, explicit intent, stale related results, Home and su
     assert.equal(sends.length, 0)
     actions.setDispatchCustomInput('Only write a summary')
     assert.equal(state.dispatchIntent, 'custom')
-    assert.equal(state.dispatchMoveToDoing, false)
-    state.dispatchMoveToDoing = state.dispatchMoveToDoingTouched = true
-    actions.setDispatchCustomInput('Only write a summary here')
     assert.equal(state.dispatchMoveToDoing, true)
+    state.dispatchMoveToDoing = false
+    state.dispatchMoveToDoingTouched = true
+    actions.setDispatchCustomInput('Only write a summary here')
+    assert.equal(state.dispatchMoveToDoing, false)
     actions.setDispatchTarget('secretary')
     queries[1].resolve(empty)
     queries[0].resolve({ ...empty, items: [linked] })
@@ -515,11 +516,11 @@ test('v0.6: async discovery, explicit intent, stale related results, Home and su
     await refresh
     assert.equal(state.dispatchChatMode, 'item')
     assert.equal(state.dispatchItemNumber, 50)
-    assert.equal(state.dispatchMoveToDoing, false)
+    assert.equal(state.dispatchMoveToDoing, true)
     await actions.sendDispatch(item.id)
     assert.deepEqual(sends[0], {
       targetBot: 'dev-bot', itemId: item.id, expectedItemRev: item.rev, expectedFilePath: board.filePath,
-      intent: 'check', instruction: actions.t().presetCheckText, moveToDoing: false,
+      intent: 'check', instruction: actions.t().presetCheckText, moveToDoing: true,
       chatMode: 'item', chatId: linked.chatId, itemNumber: 50
     })
 
