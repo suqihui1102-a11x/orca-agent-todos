@@ -44,12 +44,12 @@ export function buildEditorForm(
     const conflictBox = el('div', {
       class: 'sync-banner conflict-box'
     })
-    conflictBox.append(el('div', { class: 'sync-banner-text', style: 'font-weight:600;' }, state.editConflict))
+    conflictBox.append(el('div', { class: 'sync-banner-text sync-banner-title' }, state.editConflict))
     if (latest) {
       conflictBox.append(
         el(
           'div',
-          { class: 'sync-banner-sub', style: 'white-space:normal;' },
+          { class: 'sync-banner-sub conflict-preview' },
           `${latest.title}${latest.detail ? ` — ${latest.detail}` : ''}${latest.note ? ` [📝 ${latest.note}]` : ''}`
         )
       )
@@ -206,10 +206,9 @@ export function buildEditorForm(
     noteInput.onkeydown = submitShortcut
     form.append(noteInput)
 
-    const linkRow = el('div', { class: 'field-row' })
+    const linkRow = el('div', { class: 'field-row link-field-row' })
     const linkLabel = el('input', {
-      class: 'input',
-      style: 'width: 100px; flex: none;',
+      class: 'input link-label-input',
       type: 'text',
       placeholder: s.linkLabelPlaceholder,
       value: state.draft.linkLabel
@@ -219,8 +218,7 @@ export function buildEditorForm(
     })
     const urlErrEl = el('div', { class: 'field-error', hidden: true }, s.toastInvalidUrl)
     const linkUrl = el('input', {
-      class: 'input',
-      style: 'flex: 1; min-width: 140px;',
+      class: 'input link-url-input',
       type: 'url',
       placeholder: s.linkUrlPlaceholder,
       value: state.draft.linkUrl
@@ -251,7 +249,7 @@ export function buildEditorForm(
     })
     footer.append(el('label', { class: 'check-label' }, chk, s.notifyAfterCreate(defBot)))
   } else {
-    footer.append(el('span', { style: 'font-size: 11px; color: var(--muted-fg);' }, s.shortcutHint))
+    footer.append(el('span', { class: 'shortcut-hint' }, s.shortcutHint))
   }
 
   const saveBtn = el(

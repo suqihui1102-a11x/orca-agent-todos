@@ -82,6 +82,7 @@ async function checkPanel(browser, width, language, theme) {
   await key('Space')
   await key('Enter')
   assert.equal(await find('.is-expanded').getAttribute('data-item-id'), 'B')
+  await find('#search-toggle-btn').click()
   await find('[data-chip=promised]').click()
   await key('f')
   await find('.triage-actions').waitFor()

@@ -1,4 +1,4 @@
-import type { TodoBoard, TodoItem, TodoSection } from '../protocol'
+import { extractDelegatedBotFromNote, type TodoBoard, type TodoItem, type TodoSection } from '../protocol'
 import type { FilterTab, SemanticChip } from './state'
 
 export interface DerivedBoardView {
@@ -14,10 +14,14 @@ export interface DerivedBoardView {
 }
 
 const boardViewCache = new WeakMap<TodoBoard, DerivedBoardView>()
+const promisedItemCache = new WeakMap<TodoItem, boolean>()
+const knownBotsMapCache = new WeakMap<string[], Map<string, string>>()
 const searchTextCache = new Map<string, string>()
 const MAX_SEARCH_CACHE_ENTRIES = 2_500
 const MAX_SEARCH_CACHE_CHARS = 1_500_000
 let searchCacheChars = 0
+
+let lastFilteredKey: { view: DerivedBoardView; search: string; botFilter: string; result: FilteredBoardSnapshot } | null = null
 
 const EMPTY_VIEW: DerivedBoardView = {
   urgent: [],
@@ -81,9 +85,14 @@ export function getSearchHaystack(item: TodoItem): string {
   if (cached !== undefined) return cached
 
   const value = `${item.title} ${item.source} ${item.detail} ${item.note} ${item.suggestedBot} ${item.timestamp}`.toLowerCase()
-  if (searchTextCache.size >= MAX_SEARCH_CACHE_ENTRIES || searchCacheChars + value.length > MAX_SEARCH_CACHE_CHARS) {
-    searchTextCache.clear()
-    searchCacheChars = 0
+  while (
+    searchTextCache.size > 0 &&
+    (searchTextCache.size >= MAX_SEARCH_CACHE_ENTRIES || searchCacheChars + value.length > MAX_SEARCH_CACHE_CHARS)
+  ) {
+    const oldestKey = searchTextCache.keys().next().value as string
+    const oldestVal = searchTextCache.get(oldestKey) ?? ''
+    searchTextCache.delete(oldestKey)
+    searchCacheChars = Math.max(0, searchCacheChars - oldestVal.length)
   }
   searchTextCache.set(key, value)
   searchCacheChars += value.length
@@ -91,7 +100,11 @@ export function getSearchHaystack(item: TodoItem): string {
 }
 
 export function isPromisedOrChased(item: TodoItem): boolean {
-  return PROMISED_RE.test(`${item.timestamp} ${item.title} ${item.detail}`)
+  const cached = promisedItemCache.get(item)
+  if (cached !== undefined) return cached
+  const matched = PROMISED_RE.test(`${item.timestamp} ${item.title} ${item.detail}`)
+  promisedItemCache.set(item, matched)
+  return matched
 }
 
 export function matchesFilters(item: TodoItem, queryLower: string, botFilter: string): boolean {
@@ -111,8 +124,16 @@ export interface FilteredBoardSnapshot {
   promisedCounts: { open: number; urgent: number; doing: number; todo: number }
 }
 
-/** 单次过滤同时产出各分区结果与五个 Tab 的实时命中数 */
+/** 单次过滤同时产出各分区结果与五个 Tab 的实时命中数（同一快照与筛选条件直接命中缓存） */
 export function computeFilteredBoard(view: DerivedBoardView, search: string, botFilter: string): FilteredBoardSnapshot {
+  if (
+    lastFilteredKey &&
+    lastFilteredKey.view === view &&
+    lastFilteredKey.search === search &&
+    lastFilteredKey.botFilter === botFilter
+  ) {
+    return lastFilteredKey.result
+  }
   const q = search.trim().toLowerCase()
   const active = Boolean(q || botFilter !== 'all')
   const filter = (list: TodoItem[]) => (active ? list.filter((it) => matchesFilters(it, q, botFilter)) : list)
@@ -129,7 +150,7 @@ export function computeFilteredBoard(view: DerivedBoardView, search: string, bot
   for (const it of todo) if (isPromisedOrChased(it)) promisedTodo++
   const promisedCount = promisedUrgent + promisedDoing + promisedTodo
 
-  return {
+  const result: FilteredBoardSnapshot = {
     urgent,
     doing,
     todo,
@@ -149,6 +170,8 @@ export function computeFilteredBoard(view: DerivedBoardView, search: string, bot
       todo: promisedTodo
     }
   }
+  lastFilteredKey = { view, search, botFilter, result }
+  return result
 }
 
 export interface VisibleSectionSlice {
@@ -209,18 +232,6 @@ export interface ItemChatTarget {
   bound: boolean
 }
 
-function extractDelegatedBotFromNote(note: string): string {
-  const lines = (note || '').split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ln = lines[i].trim()
-    const zh = ln.match(/已派\s+([^\s，,。;；]+)\s+跟进/)
-    if (zh?.[1]) return zh[1].trim()
-    const en = ln.match(/Dispatched to\s+([^\s,.;]+)/i)
-    if (en?.[1]) return en[1].trim()
-  }
-  return ''
-}
-
 /** 解析待办项对应的可跳转 Bot 对话目标（已绑定独立会话，或「进行中」任务关联的跟进 Bot） */
 export function resolveItemChatTarget(item: TodoItem, board: TodoBoard | null): ItemChatTarget | null {
   const savedMap = board?.itemChats?.[item.id]
@@ -275,7 +286,11 @@ export function parseQuickCapture(raw: string, knownBots: string[]): { title: st
   }
 
   if (knownBots.length > 0) {
-    const lowerMap = new Map(knownBots.map((b) => [b.toLowerCase(), b]))
+    let lowerMap = knownBotsMapCache.get(knownBots)
+    if (!lowerMap) {
+      lowerMap = new Map(knownBots.map((b) => [b.toLowerCase(), b]))
+      knownBotsMapCache.set(knownBots, lowerMap)
+    }
     text = text
       .replace(/(?:^|\s)@([a-zA-Z0-9._\u4e00-\u9fff-]+)/g, (full, name: string) => {
         const hit = lowerMap.get(name.toLowerCase())

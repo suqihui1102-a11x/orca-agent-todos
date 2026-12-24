@@ -246,3 +246,66 @@ test('v0.4.0 selectors: live cross-tab search counts, strict verifiedBots, promi
     bound: false
   })
 })
+
+test('computeFilteredBoard memoizes identical view/search/botFilter queries and invalidates on change', () => {
+  const board: TodoBoard = {
+    filePath: '/tmp/TODO.md',
+    fileExists: true,
+    docHash: 'h-memo',
+    updatedAt: '2026-12-24',
+    loadedAt: 10,
+    totalItems: 2,
+    truncated: false,
+    pendingChanges: [],
+    availableBots: ['secretary', 'dev-bot'],
+    effectiveDefaultBot: 'secretary',
+    config: {
+      todoFilePath: '~/orca/TODO.md',
+      resolvedFilePath: '/tmp/TODO.md',
+      defaultBot: '',
+      language: 'zh-CN',
+      agentAccess: 'read-write',
+      notifyOnUrgent: true,
+      pollIntervalSec: 5
+    },
+    items: [
+      {
+        id: 'm1',
+        rev: 'r1',
+        section: 'urgent',
+        checked: false,
+        timestamp: '12-24 14:00 已承诺',
+        title: '排查导出并发池',
+        source: '后端群',
+        detail: '压测定位',
+        suggestedBot: 'dev-bot',
+        links: [],
+        note: ''
+      },
+      {
+        id: 'm2',
+        rev: 'r2',
+        section: 'todo',
+        checked: false,
+        timestamp: '12-24 15:00',
+        title: '整理文档',
+        source: '',
+        detail: '',
+        suggestedBot: 'secretary',
+        links: [],
+        note: ''
+      }
+    ]
+  }
+  const view = deriveBoardView(board)
+  const first = computeFilteredBoard(view, '导出', 'all')
+  const second = computeFilteredBoard(view, '导出', 'all')
+  assert.equal(first, second)
+  assert.equal(first.counts.urgent, 1)
+  assert.equal(first.promisedCounts.urgent, 1)
+
+  const changed = computeFilteredBoard(view, '文档', 'all')
+  assert.notEqual(changed, first)
+  assert.equal(changed.counts.todo, 1)
+  assert.equal(changed.counts.urgent, 0)
+})

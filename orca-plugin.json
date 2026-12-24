@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "agent-todos",
   "name": "Agent Todos",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Global sidebar & status-bar task board synced bidirectionally with any Markdown TODO file: edit, prioritize, annotate, and dispatch tasks directly to your Orca bots.",
   "author": {
     "name": "suqihui1102-a11x",
@@ -109,6 +109,13 @@
         "description": "Show a desktop notification when an external agent adds a new Urgent item to the TODO file.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "inboxAutoComplete",
+        "title": "Auto-Complete Linked Bot Inbox Tasks / 关联 Bot Inbox 结项后自动勾选",
+        "description": "Automatically mark a TODO as Done (with an Undo toast) once all of its linked Bot Inbox items finish. When off, cards show a one-click Complete button.",
+        "type": "boolean",
+        "default": false
       },
       {
         "key": "pollIntervalSec",

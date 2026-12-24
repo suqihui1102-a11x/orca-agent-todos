@@ -5,6 +5,14 @@ export type SemanticChip = 'all' | 'promised'
 
 export const PAGE_LIMIT = 60
 
+export interface UndoToggleItem {
+  id: string
+  rev: string
+  filePath?: string
+  checked: boolean
+  restoreSection?: TodoSection
+}
+
 export interface ToastState {
   message: string
   undoItemId?: string
@@ -12,6 +20,8 @@ export interface ToastState {
   undoFilePath?: string
   undoChecked?: boolean
   undoSection?: TodoSection
+  /** 同一轮自动结项命中多条待办时，支持一键批量撤销全部条目 */
+  undoBatch?: UndoToggleItem[]
 }
 
 export interface ConfirmDeleteTarget {
@@ -43,6 +53,7 @@ export interface SettingsDraft {
   language: LanguageMode
   agentAccess: AgentAccess
   notifyOnUrgent: boolean
+  inboxAutoComplete: boolean
   pollIntervalSec: number
 }
 
@@ -68,6 +79,11 @@ export interface AppState {
   /** Superhuman 逐条专注清零模式 */
   triageMode: boolean
   triageIndex: number
+  /** 搜索/筛选条、顶部速记栏、更多工具菜单与键盘动作坞均按需显隐，保持首屏方向 B 极净 */
+  searchOpen: boolean
+  quickCaptureOpen: boolean
+  topbarMenuOpen: boolean
+  keyboardNavActive: boolean
   /** Linear / Todoist 顶部自然语法速记输入（按台账路径隔离，防跨文件误写） */
   quickCaptureText: string
   quickCaptureFilePath: string
@@ -158,6 +174,10 @@ export function createInitialState(): AppState {
     menuOpenId: null,
     triageMode: false,
     triageIndex: 0,
+    searchOpen: false,
+    quickCaptureOpen: false,
+    topbarMenuOpen: false,
+    keyboardNavActive: false,
     quickCaptureText: '',
     quickCaptureFilePath: '',
     quickCaptureByPath: {},
@@ -202,6 +222,7 @@ export function createInitialState(): AppState {
       language: 'auto',
       agentAccess: 'read-write',
       notifyOnUrgent: true,
+      inboxAutoComplete: false,
       pollIntervalSec: 5
     },
     lastAppliedVersion: 0,

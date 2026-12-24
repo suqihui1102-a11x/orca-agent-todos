@@ -6,7 +6,7 @@ export { createTodoController } from './worker/controller'
 let activeCleanup: (() => void) | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const ctrl = createTodoController(orca, undefined, { mcpPort: 47921 })
+  const ctrl = createTodoController(orca, undefined, { mcpPort: 47921, enableInboxSync: true })
 
   orca.commands.register('agent-todos.open', () => ctrl.openPanel())
   orca.commands.register('agent-todos.refresh', () => ctrl.handleRefreshCommand())

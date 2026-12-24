@@ -13,6 +13,9 @@ export interface Strings {
   refreshTip: string
   openFileTip: string
   settingsTip: string
+  searchToggleTip: string
+  moreMenuTip: string
+  quickCaptureToggle: string
   tabOpen: string
   tabUrgent: string
   tabDoing: string
@@ -99,6 +102,8 @@ export interface Strings {
   targetChangedHint: (bot: string) => string
   dispatchPlaceholder: string
   dispatchVia: (bot: string) => string
+  dispatchRouteLabel: string
+  dispatchIntentLabel: string
   chatModeReuse: string
   chatModeNew: string
   relatedTitle: string
@@ -137,6 +142,9 @@ export interface Strings {
   toastSynced: (bot: string) => string
   toastSettingsSaved: string
   settingsTitle: string
+  settingsGroupFile: string
+  settingsGroupAgent: string
+  settingsGroupUi: string
   settingsPathLabel: string
   settingsPathHint: string
   settingsBotLabel: string
@@ -147,7 +155,17 @@ export interface Strings {
   settingsAccessModes: Record<AgentAccess, string>
   settingsPollLabel: string
   settingsNotifyLabel: string
+  settingsInboxAutoLabel: string
+  settingsInboxAutoHint: string
   settingsSave: string
+  inboxCompleteBtn: string
+  inboxStatusLabel: (bot: string, num: number, statusText: string) => string
+  inboxMoreCount: (extra: number) => string
+  inboxSummaryPrefix: string
+  toastInboxCompleted: (bot: string, num: number) => string
+  toastInboxAutoCompleted: (bot: string, num: number) => string
+  toastInboxAutoCompletedBatch: (count: number) => string
+  openSummarySubtitle: (open: number, updated: string) => string
   noBotsHint: string
   unverifiedBotTag: string
   moreBotsPlaceholder: string
@@ -173,16 +191,19 @@ const ZH: Strings = {
   newBtn: '新建',
   refreshTip: '刷新列表',
   openFileTip: '打开 Markdown 源文件',
-  settingsTip: '设置路径与默认 Bot',
-  tabOpen: '未完成',
+  settingsTip: '设置',
+  searchToggleTip: '搜索与筛选 (/)',
+  moreMenuTip: '更多工具',
+  quickCaptureToggle: '顶部速记栏',
+  tabOpen: '待处理',
   tabUrgent: '紧急',
   tabDoing: '进行中',
-  tabTodo: '普通',
-  tabDone: '已结项',
-  secUrgent: '紧急处理',
-  secDoing: '进行中 / 跟进中',
-  secTodo: '普通待办',
-  secDone: '已结项（含已忽略）',
+  tabTodo: '待安排',
+  tabDone: '已完成',
+  secUrgent: '需立即处理',
+  secDoing: '推进中',
+  secTodo: '待安排',
+  secDone: '已结项',
   sectionCollapsedHint: '已收起',
   collapseSectionTip: '点击收起该分组',
   expandSectionTip: '点击展开该分组',
@@ -265,6 +286,8 @@ const ZH: Strings = {
   targetChangedHint: (bot) => `已切换接收人为 ${bot}，保留了你的手写指令，发送前请确认。`,
   dispatchPlaceholder: '写给 Agent 的指令…',
   dispatchVia: (bot) => `直达 bot:${bot}`,
+  dispatchRouteLabel: '会话方式',
+  dispatchIntentLabel: '执行意图',
   chatModeReuse: '续用上次会话',
   chatModeNew: '派发新子项',
   relatedTitle: '关联任务',
@@ -303,6 +326,9 @@ const ZH: Strings = {
   toastSynced: (bot) => `✓ 已通知 ${bot}`,
   toastSettingsSaved: '✓ 设置已保存',
   settingsTitle: '设置',
+  settingsGroupFile: '文件与同步',
+  settingsGroupAgent: 'Agent 协作',
+  settingsGroupUi: '界面',
   settingsPathLabel: 'TODO Markdown 路径（支持 ~）',
   settingsPathHint: '默认 ~/orca/TODO.md；文件不存在时新增待办会自动创建。',
   settingsBotLabel: '默认协作 Bot',
@@ -313,7 +339,17 @@ const ZH: Strings = {
   settingsAccessModes: { 'read-write': '读写', read: '只读', off: '关闭' },
   settingsPollLabel: '后台检查间隔（秒）',
   settingsNotifyLabel: '外部新增紧急待办时弹窗提醒',
+  settingsInboxAutoLabel: 'Bot Inbox 全单完成后自动结项',
+  settingsInboxAutoHint: '关闭时卡片浮出「一键结项」按钮；开启后自动勾选并支持 4 秒撤销',
   settingsSave: '保存设置',
+  inboxCompleteBtn: '一键结项',
+  inboxStatusLabel: (bot, num, statusText) => `${bot} #${num} ${statusText}`,
+  inboxMoreCount: (extra) => `+${extra}`,
+  inboxSummaryPrefix: 'Bot Inbox 进展：',
+  toastInboxCompleted: (bot, num) => `✓ 已随 ${bot} #${num} 结项`,
+  toastInboxAutoCompleted: (bot, num) => `✓ 已随 ${bot} #${num} 自动结项`,
+  toastInboxAutoCompletedBatch: (count) => `✓ 已随 Bot Inbox 自动结项 ${count} 项`,
+  openSummarySubtitle: (open, updated) => `${open} 项待处理 · ${updated}`,
   noBotsHint: '未检测到本机 Orca Bot，请先在 Orca 中创建 Bot。',
   unverifiedBotTag: '未在 Orca 中找到该 Bot',
   moreBotsPlaceholder: '更多 Bot…',
@@ -354,15 +390,18 @@ const EN: Strings = {
   refreshTip: 'Reload TODO file',
   openFileTip: 'Open Markdown source file',
   settingsTip: 'Settings',
+  searchToggleTip: 'Search & Filter (/)',
+  moreMenuTip: 'More tools',
+  quickCaptureToggle: 'Quick capture bar',
   tabOpen: 'Open',
   tabUrgent: 'Urgent',
   tabDoing: 'Doing',
-  tabTodo: 'Normal',
+  tabTodo: 'Later',
   tabDone: 'Done',
   secUrgent: 'Urgent',
   secDoing: 'In Progress',
-  secTodo: 'Normal Todos',
-  secDone: 'Done / Dismissed',
+  secTodo: 'Normal',
+  secDone: 'Done',
   sectionCollapsedHint: 'Collapsed',
   collapseSectionTip: 'Collapse section',
   expandSectionTip: 'Expand section',
@@ -445,6 +484,8 @@ const EN: Strings = {
   targetChangedHint: (bot) => `Switched recipient to ${bot}. Your custom instruction was preserved—please review before sending.`,
   dispatchPlaceholder: 'Write an instruction for the agent…',
   dispatchVia: (bot) => `Direct to bot:${bot}`,
+  dispatchRouteLabel: 'Session',
+  dispatchIntentLabel: 'Intent',
   chatModeReuse: 'Continue last chat',
   chatModeNew: 'New sub-task',
   relatedTitle: 'Related Items',
@@ -483,6 +524,9 @@ const EN: Strings = {
   toastSynced: (bot) => `✓ Notified ${bot}`,
   toastSettingsSaved: '✓ Settings saved',
   settingsTitle: 'Settings',
+  settingsGroupFile: 'File & Sync',
+  settingsGroupAgent: 'Agent',
+  settingsGroupUi: 'Interface',
   settingsPathLabel: 'TODO Markdown Path (~ supported)',
   settingsPathHint: 'Defaults to ~/orca/TODO.md. Created automatically when you add a todo.',
   settingsBotLabel: 'Default Bot',
@@ -493,7 +537,17 @@ const EN: Strings = {
   settingsAccessModes: { 'read-write': 'Read and write', read: 'Read only', off: 'Off' },
   settingsPollLabel: 'Background Check (sec)',
   settingsNotifyLabel: 'Desktop notification on new Urgent todos',
+  settingsInboxAutoLabel: 'Auto-complete when linked Bot Inbox finishes',
+  settingsInboxAutoHint: 'When off, cards show a Complete pill; when on, tasks auto-complete with a 4s Undo toast.',
   settingsSave: 'Save Settings',
+  inboxCompleteBtn: 'Complete',
+  inboxStatusLabel: (bot, num, statusText) => `${bot} #${num} ${statusText}`,
+  inboxMoreCount: (extra) => `+${extra}`,
+  inboxSummaryPrefix: 'Bot Inbox: ',
+  toastInboxCompleted: (bot, num) => `✓ Completed with ${bot} #${num}`,
+  toastInboxAutoCompleted: (bot, num) => `✓ Auto-completed with ${bot} #${num}`,
+  toastInboxAutoCompletedBatch: (count) => `✓ Auto-completed ${count} tasks via Bot Inbox`,
+  openSummarySubtitle: (open, updated) => `${open} open · ${updated}`,
   noBotsHint: 'No local Orca bots found. Create a bot in Orca first.',
   unverifiedBotTag: 'Bot not found locally in Orca',
   moreBotsPlaceholder: 'More bots…',

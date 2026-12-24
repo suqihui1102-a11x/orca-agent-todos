@@ -252,11 +252,69 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
 
   function initSettingsDraft(board: TodoBoard): void {
     const { todoFilePath, defaultBot, language, agentAccess, notifyOnUrgent, pollIntervalSec } = board.config
-    state.settingsDraft = { todoFilePath, defaultBot, language, agentAccess, notifyOnUrgent, pollIntervalSec }
+    state.settingsDraft = {
+      todoFilePath,
+      defaultBot,
+      language,
+      agentAccess,
+      notifyOnUrgent,
+      inboxAutoComplete: Boolean(board.config.inboxAutoComplete),
+      pollIntervalSec
+    }
     state.settingsTouched = new Set()
     if (board.accessBlocked) state.settingsTouched.add('agentAccess')
     state.settingsBaseline = { ...state.settingsDraft }
     state.settingsBaselineFilePath = board.filePath
+  }
+
+  const seenAutoCompleteTokens = new Set<string>()
+  function surfaceAutoCompletedToast(board: TodoBoard): void {
+    const list = board.autoCompleted
+    if (!list || list.length === 0) return
+    const fresh = list.filter((n) => !seenAutoCompleteTokens.has(n.token))
+    if (fresh.length === 0) return
+    for (const n of fresh) {
+      seenAutoCompleteTokens.add(n.token)
+      if (seenAutoCompleteTokens.size > 100) {
+        const first = seenAutoCompleteTokens.values().next().value
+        if (first !== undefined) seenAutoCompleteTokens.delete(first)
+      }
+    }
+    if (fresh.length === 1) {
+      const only = fresh[0]
+      showToast(
+        {
+          message: t().toastInboxAutoCompleted(only.bot, only.itemNumber),
+          ...(only.itemId && only.rev
+            ? {
+                undoItemId: only.itemId,
+                undoRev: only.rev,
+                undoFilePath: board.filePath,
+                undoChecked: false,
+                undoSection: only.previousSection
+              }
+            : {})
+        },
+        4500
+      )
+      return
+    }
+    const undoBatch = fresh
+      .filter((n) => n.itemId && n.rev)
+      .map((n) => ({
+        id: n.itemId,
+        rev: n.rev,
+        filePath: board.filePath,
+        checked: false,
+        restoreSection: n.previousSection
+      }))
+    showToast(
+      {
+        message: t().toastInboxAutoCompletedBatch(fresh.length),
+        ...(undoBatch.length > 0 ? { undoBatch } : {})
+      },
+      5000
+    )
   }
 
   /** 统一快照写入门禁：严格校验单调 snapshotVersion 与请求序号，彻底阻止旧文件迟到响应覆盖当前面板 */
@@ -272,6 +330,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (state.board?.filePath !== next.filePath) state.inlineNotes = {}
     state.board = next
     if (state.settingsOpen && !state.settingsBaseline) initSettingsDraft(next)
+    surfaceAutoCompletedToast(next)
     syncQuickCaptureForPath(next.filePath)
     ui.updateTopbar()
     ui.syncQuickCapture()
@@ -399,6 +458,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         truncated: prevBoard.items.length < nextBoard.totalItems
       }
       state.loading = false
+      surfaceAutoCompletedToast(nextBoard)
       ui.renderTopbar()
       ui.syncQuickCapture()
       resyncingShrink = true
@@ -424,6 +484,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
     state.board = nextBoard
     state.loading = false
+    surfaceAutoCompletedToast(nextBoard)
     syncQuickCaptureForPath(nextBoard.filePath)
     ui.renderTopbar()
     ui.syncQuickCapture()
@@ -1010,7 +1071,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     void submitEdit(latest)
   }
 
-  async function toggleItem(item: TodoItem, boundFilePath: string): Promise<void> {
+  async function toggleItem(item: TodoItem, boundFilePath: string, fromInboxSync?: { bot: string; num: number }): Promise<void> {
     if (state.busy) return
     const s = t()
     const prevChecked = item.checked
@@ -1023,7 +1084,8 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
         id: item.id,
         expectedRev: item.rev,
         checked: !prevChecked,
-        expectedFilePath: boundFilePath
+        expectedFilePath: boundFilePath,
+        ...(fromInboxSync ? { fromInboxSync: true } : {})
       })
       if (applyBoardResponse(next)) {
         remapInlineNotes(next, prevBoard, item)
@@ -1033,18 +1095,25 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
           state.dispatchId = null
         }
         const shortTitle = item.title.slice(0, 22)
-        showToast({
-          message: !prevChecked ? s.toastCompleted(shortTitle) : s.toastReopened(shortTitle),
-          ...(next.lastMutatedId && next.lastMutatedRev
-            ? {
-                undoItemId: next.lastMutatedId,
-                undoRev: next.lastMutatedRev,
-                undoFilePath: next.filePath,
-                undoChecked: prevChecked,
-                undoSection: prevSection
-              }
-            : {})
-        })
+        showToast(
+          {
+            message: !prevChecked
+              ? fromInboxSync
+                ? s.toastInboxCompleted(fromInboxSync.bot, fromInboxSync.num)
+                : s.toastCompleted(shortTitle)
+              : s.toastReopened(shortTitle),
+            ...(next.lastMutatedId && next.lastMutatedRev
+              ? {
+                  undoItemId: next.lastMutatedId,
+                  undoRev: next.lastMutatedRev,
+                  undoFilePath: next.filePath,
+                  undoChecked: prevChecked,
+                  undoSection: prevSection
+                }
+              : {})
+          },
+          4200
+        )
       }
     } catch (e) {
       showToast({ message: `Toggle failed: ${e instanceof Error ? e.message : String(e)}` }, 5000)
@@ -1053,27 +1122,36 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
-  async function undoToggle(undo: {
-    id: string
-    rev: string
-    filePath?: string
-    checked: boolean
-    restoreSection?: TodoSection
-  }): Promise<void> {
+  async function undoToggle(
+    undo:
+      | { id: string; rev: string; filePath?: string; checked: boolean; restoreSection?: TodoSection }
+      | { id: string; rev: string; filePath?: string; checked: boolean; restoreSection?: TodoSection }[]
+  ): Promise<void> {
     if (state.busy) return
+    const items = Array.isArray(undo) ? undo : [undo]
+    if (items.length === 0) return
     state.toast = null
     ui.renderToast()
     state.busy = true
     try {
-      const prevBoard = state.board
-      const next = await orca.plugin.request('todos.toggle', {
-        id: undo.id,
-        expectedRev: undo.rev,
-        checked: undo.checked,
-        restoreSection: undo.restoreSection,
-        expectedFilePath: undo.filePath
-      })
-      if (applyBoardResponse(next)) remapInlineNotes(next, prevBoard, undo)
+      const isBatch = items.length > 1
+      for (const entry of items) {
+        const prevBoard = state.board
+        const exactMatch = prevBoard?.items.find((i) => i.id === entry.id && i.rev === entry.rev)
+        const liveId = exactMatch
+          ? entry.id
+          : isBatch
+            ? (prevBoard?.items.find((i) => i.rev === entry.rev && i.checked !== entry.checked)?.id ?? entry.id)
+            : entry.id
+        const next = await orca.plugin.request('todos.toggle', {
+          id: liveId,
+          expectedRev: entry.rev,
+          checked: entry.checked,
+          restoreSection: entry.restoreSection,
+          expectedFilePath: entry.filePath
+        })
+        if (applyBoardResponse(next)) remapInlineNotes(next, prevBoard, { id: liveId, rev: entry.rev })
+      }
     } catch (e) {
       showToast({ message: `Undo failed: ${e instanceof Error ? e.message : String(e)}` })
     } finally {
@@ -1361,6 +1439,43 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
   }
 
+  function toggleSearchOpen(): void {
+    state.searchOpen = !state.searchOpen
+    state.topbarMenuOpen = false
+    if (!state.searchOpen && (state.search || state.botFilter !== 'all' || state.semanticChip !== 'all')) {
+      state.search = ''
+      state.botFilter = 'all'
+      state.semanticChip = 'all'
+      state.searchCollapsedOverrides = {}
+      ui.renderBoard()
+    }
+    ui.updateTopbar()
+  }
+
+  function toggleQuickCapture(): void {
+    state.quickCaptureOpen = !state.quickCaptureOpen
+    state.topbarMenuOpen = false
+    ui.updateTopbar()
+    ui.syncQuickCapture()
+  }
+
+  function toggleTopbarMenu(): void {
+    state.topbarMenuOpen = !state.topbarMenuOpen
+    ui.updateTopbar()
+  }
+
+  function closeTopbarMenu(): void {
+    if (!state.topbarMenuOpen) return
+    state.topbarMenuOpen = false
+    ui.updateTopbar()
+  }
+
+  function setKeyboardNavActive(active: boolean): void {
+    if (state.keyboardNavActive === active) return
+    state.keyboardNavActive = active
+    ui.updateActiveAndDock(false)
+  }
+
   function setTab(tab: FilterTab): void {
     state.tab = tab
     state.visibleLimit = PAGE_LIMIT
@@ -1491,6 +1606,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     }
     const nextIdx = idx < 0 ? (delta > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, idx + delta))
     state.activeId = items[nextIdx].id
+    state.keyboardNavActive = true
     ui.updateActiveAndDock(true)
   }
 
@@ -1580,6 +1696,11 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     openRawFile,
     openItemChat,
     setTab,
+    toggleSearchOpen,
+    toggleQuickCapture,
+    toggleTopbarMenu,
+    closeTopbarMenu,
+    setKeyboardNavActive,
     setSemanticChip,
     setSearch,
     setBotFilter,

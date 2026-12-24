@@ -16,12 +16,53 @@ export type RelatedItem = {
   activeWorkers: number
 }
 
+export type LinkedInboxItem = {
+  bot: string
+  number: number
+  title: string
+  status: string
+  chatId: string
+  closeNote?: string
+  updatedAt: number
+}
+
+export type TodoInboxLink = {
+  items: LinkedInboxItem[]
+  /** 全部已关联 Bot Inbox 条目均已完成（done） */
+  allDone: boolean
+  /** 展示优先级最高的一条摘要 */
+  primary: LinkedInboxItem
+}
+
+export type AutoCompletedNotice = {
+  token: string
+  itemId: string
+  rev: string
+  title: string
+  previousSection: TodoSection
+  bot: string
+  itemNumber: number
+}
+
 export function isOpenItem(item: RelatedItem): boolean {
   return ['planned', 'working', 'waiting', 'needs-you', 'in-progress'].includes(item.status)
 }
 
 export function canContinueItem(item: RelatedItem): boolean {
   return isOpenItem(item) && !!item.chatId && ['chat', 'thread', 'automation'].includes(item.chatKind)
+}
+
+/** 从备注中提取最近一次委派的目标 Bot（兼容中英文备注格式） */
+export function extractDelegatedBotFromNote(note: string): string {
+  const lines = (note || '').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i].trim()
+    const zh = ln.match(/已派\s+([^\s，,。;；]+)\s+跟进/)
+    if (zh?.[1]) return zh[1].trim()
+    const en = ln.match(/Dispatched to\s+([^\s,.;]+)/i)
+    if (en?.[1]) return en[1].trim()
+  }
+  return ''
 }
 
 export type ListRelatedItemsInput = { itemId: string; targetBot: string; expectedFilePath: string }
@@ -93,6 +134,7 @@ export type PluginConfig = {
   defaultBot: string
   language: LanguageMode
   notifyOnUrgent: boolean
+  inboxAutoComplete?: boolean
   pollIntervalSec: number
 }
 
@@ -118,6 +160,10 @@ export type TodoBoard = {
   /** 已派发条目在各 Bot 下关联的独立会话 ID（itemId -> bot -> chatId），用于续办复用 */
   itemChats?: Record<string, Record<string, string>>
   lastDispatches?: Record<string, { bot: string; chatId: string; at: number }>
+  /** 每条待办实时关联的 Bot Inbox 条目状态与聚合结论 */
+  itemInbox?: Record<string, TodoInboxLink>
+  /** 本轮因 Bot Inbox 全单完成而自动结项的提示（供前端展示 4 秒撤销 Toast） */
+  autoCompleted?: AutoCompletedNotice[]
   config: PluginConfig
   lastMutatedId?: string
   lastMutatedRev?: string
@@ -142,6 +188,7 @@ export type TodoToggleInput = {
   checked?: boolean
   restoreSection?: TodoSection
   expectedFilePath?: string
+  fromInboxSync?: boolean
 }
 
 export type TodoLinkInput = { label?: string; url: string }
@@ -233,6 +280,7 @@ export type SaveSettingsInput = {
   defaultBot?: string
   language?: LanguageMode
   notifyOnUrgent?: boolean
+  inboxAutoComplete?: boolean
   pollIntervalSec?: number
 }
 

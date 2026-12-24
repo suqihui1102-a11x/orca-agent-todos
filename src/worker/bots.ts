@@ -1,6 +1,7 @@
 import { escapeMarkdownLinkLabel } from '../parser'
 import type { CliRunner } from '../orca-cli'
-import { canContinueItem, isOpenItem, type DispatchIntent, type PendingChange, type RelatedItem, type RelatedItemsResult, type TodoItem } from '../protocol'
+import { canContinueItem, extractDelegatedBotFromNote, isOpenItem, type DispatchIntent, type PendingChange, type RelatedItem, type RelatedItemsResult, type TodoItem } from '../protocol'
+export { extractDelegatedBotFromNote }
 import type { SavedChatEntry } from './chats'
 import { coalesceChanges } from './pending'
 
@@ -23,19 +24,6 @@ export interface BotChatSummary {
 const SESSION_HANDLE_RE = /orca_session_id:([0-9a-f-]{8,64})/i
 const PLAIN_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const SAFE_CHAT_ARG_RE = /^(?:chat:(?:orca_session_id:)?)?[0-9a-zA-Z_-]{6,128}$/
-
-/** 从老板备注提取最近一次委派的目标 Bot（兼容中英文备注格式） */
-export function extractDelegatedBotFromNote(note: string): string {
-  const lines = (note || '').split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ln = lines[i].trim()
-    const zh = ln.match(/已派\s+([^\s，,。;；]+)\s+跟进/)
-    if (zh?.[1]) return zh[1].trim()
-    const en = ln.match(/Dispatched to\s+([^\s,.;]+)/i)
-    if (en?.[1]) return en[1].trim()
-  }
-  return ''
-}
 
 function matchingUrls(text: string, anchors: Set<string>): string[] {
   return (text.match(/https?:\/\/[^\s<>"\]]+/g) ?? []).map((url) => url.replace(/[),.。]+$/, '')).filter((url) => anchors.has(url))

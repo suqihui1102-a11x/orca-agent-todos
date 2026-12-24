@@ -55,3 +55,23 @@ export function scanMarkdownLinks(text: string, allowEscapes = true): { label: s
   }
   return out
 }
+
+/** 合并独立附件链接与正文/详情中的内联链接（附件优先，按 URL 去重） */
+export function mergeAllLinks(
+  title: string,
+  detail: string,
+  attachmentLinks: readonly { label: string; url: string }[]
+): { label: string; url: string }[] {
+  const seen = new Set<string>()
+  const out: { label: string; url: string }[] = []
+  const push = (label: string, url: string) => {
+    if (!seen.has(url)) {
+      seen.add(url)
+      out.push({ label, url })
+    }
+  }
+  for (const l of attachmentLinks) push(l.label, l.url)
+  for (const l of scanMarkdownLinks(title)) push(l.label, l.url)
+  for (const l of scanMarkdownLinks(detail)) push(l.label, l.url)
+  return out
+}

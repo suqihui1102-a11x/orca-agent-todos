@@ -1,6 +1,13 @@
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import type { PendingSnapshot, TodoItem, TodoSection } from '../protocol'
-import { buildCard, buildDispatchDrawer, buildTriageView, getVisibleAttachmentLinks, type CardHandlers } from './card'
+import {
+  buildCard,
+  buildDispatchDrawer,
+  buildTriageView,
+  getVisibleAttachmentLinks,
+  syncCardTransientControls,
+  type CardHandlers
+} from './card'
 import { el, ICONS, svgIcon } from './dom'
 import { buildEditorForm } from './editor'
 import {
@@ -47,7 +54,7 @@ export function createQuickCaptureController(mount: HTMLElement, state: AppState
       buildInput(state.quickCaptureFilePath)
     }
     if (wrapEl) {
-      wrapEl.hidden = state.settingsOpen || state.triageMode || state.creating || state.loading
+      wrapEl.hidden = !state.quickCaptureOpen || state.settingsOpen || state.triageMode || state.creating || state.loading
     }
     if (inputEl && inputEl.value !== state.quickCaptureText && document.activeElement !== inputEl) {
       inputEl.value = state.quickCaptureText
@@ -144,6 +151,8 @@ export function createBoardController(
   handlers: BoardHandlers
 ) {
   const cardCache = new Map<string, { el: HTMLElement; sig: string }>()
+  const renderedById = new Map<string, HTMLElement>()
+  let lastActiveId: string | null = null
   let lastCachedPath = ''
   let lastVisibleItems: TodoItem[] = []
   let lastRenderedItems: TodoItem[] = []
@@ -152,6 +161,8 @@ export function createBoardController(
 
   function clearCache(): void {
     cardCache.clear()
+    renderedById.clear()
+    lastActiveId = null
   }
 
   function getVisibleItems(): TodoItem[] {
@@ -175,7 +186,8 @@ export function createBoardController(
     boundFilePath: string,
     verifiedBots: string[],
     locale: string,
-    s: Strings
+    s: Strings,
+    mountedKeys: Set<string>
   ): HTMLElement {
     const isEditing = state.editingId === item.id
     const isDispatchingThis = state.dispatchId === item.id
@@ -189,23 +201,28 @@ export function createBoardController(
     // 编辑态、派发抽屉、菜单或确认删除态需实时反映表单/草稿，不走静态缓存；其余所有兄弟卡片直接复用原 DOM
     const cacheable = !isEditing && !isExpanded && !isMenuOpen && !isConfirmingThis
     const cacheKey = `${boundFilePath}:${item.id}`
+    const sent = state.board?.lastDispatches?.[item.id]
     const chatTarget = resolveItemChatTarget(item, state.board)
-    const chatSig = `${state.board?.lastDispatches?.[item.id]?.at ?? ''}:${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${state.openingChatItemId === item.id ? 1 : 0}:${state.openingChatItemId ? 1 : 0}`
+    // 签名涵盖完整 lastDispatches 与 Bot Inbox 联动状态，并将 busy / openingChatItemId 拆为原位同步，避免每次操作全表重建
+    const chatSig = `${sent?.at ?? ''}:${sent?.bot ?? ''}:${sent?.chatId ?? ''}:${chatTarget?.bot ?? ''}:${chatTarget?.chatId ?? ''}:${chatTarget?.bound ? 1 : 0}`
+    const inbox = state.board?.itemInbox?.[item.id]
+    const inboxSig = inbox
+      ? `${inbox.allDone ? 1 : 0}:${inbox.items.length}:${inbox.primary.bot}#${inbox.primary.number}:${inbox.primary.status}:${inbox.primary.chatId}:${inbox.primary.title}:${inbox.primary.closeNote ?? ''}`
+      : ''
     const hasDraft = !!state.inlineNotes[draftCacheKey(boundFilePath, item.id)]
-    const sig = `${locale}|${item.rev}|${hasDraft}|${state.busy ? 1 : 0}|${isExpanded ? 1 : 0}|${chatSig}`
+    const sig = `${locale}|${item.rev}|${hasDraft}|${chatSig}|${inboxSig}`
 
     if (cacheable) {
+      mountedKeys.add(cacheKey)
       const hit = cardCache.get(cacheKey)
       if (hit && hit.sig === sig) {
-        hit.el.inert = false
-        hit.el.classList.toggle('is-active', state.activeId === item.id)
+        syncCardTransientControls(hit.el, item.id, state, s)
         return hit.el
       }
     }
 
     const built = buildCard(item, boundFilePath, state, verifiedBots, s, handlers.card)
     if (cacheable) {
-      if (cardCache.size > 400) cardCache.clear()
       cardCache.set(cacheKey, { el: built, sig })
     } else {
       cardCache.delete(cacheKey)
@@ -213,19 +230,37 @@ export function createBoardController(
     return built
   }
 
-  function renderDock(s: Strings): void {
-    if (state.triageMode || state.settingsOpen || state.loading || (state.dispatchId && mount.querySelector('.drawer'))) {
-      dockMount.replaceChildren()
-      return
+  /** 仅按 FIFO 淘汰未挂载到当前视图的旧卡片，避免加载超 400 条时整表清空震荡 */
+  function pruneCardCache(mountedKeys: Set<string>): void {
+    if (cardCache.size <= 400) return
+    for (const key of cardCache.keys()) {
+      if (cardCache.size <= 320) break
+      if (!mountedKeys.has(key)) cardCache.delete(key)
     }
-    const activeItem = state.activeId ? lastVisibleItems.find((i) => i.id === state.activeId) : undefined
-    const dock = el('footer', { class: 'action-dock', role: 'toolbar' })
+  }
 
-    if (!activeItem) {
-      dock.append(el('span', { class: 'dock-idle' }, s.dockHints.idle))
-      dockMount.replaceChildren(dock)
+  function syncDockBodyClass(visible: boolean): void {
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.classList.toggle('has-dock', visible)
+    }
+  }
+
+  function renderDock(s: Strings): void {
+    const activeItem = state.activeId ? lastVisibleItems.find((i) => i.id === state.activeId) : undefined
+    if (
+      !state.keyboardNavActive ||
+      !activeItem ||
+      state.triageMode ||
+      state.settingsOpen ||
+      state.loading ||
+      (state.dispatchId && mount.querySelector('.drawer'))
+    ) {
+      dockMount.replaceChildren()
+      syncDockBodyClass(false)
       return
     }
+    const dock = el('footer', { class: 'action-dock', role: 'toolbar' })
+    syncDockBodyClass(true)
 
     const isExpanded = state.expandedId === activeItem.id || state.dispatchId === activeItem.id
     const left = el(
@@ -357,12 +392,9 @@ export function createBoardController(
     dockMount.replaceChildren(dock)
   }
 
-  /** 原位更新游标高亮与底部动作坞（J/K 移动零卡片重建） */
+  /** O(1) 原位更新游标高亮与底部动作坞（J/K 移动零全表遍历与零卡片重建） */
   function updateActiveAndDock(s: Strings, scrollIntoView = false): void {
-    const cards = mount.querySelectorAll<HTMLElement>('.card-row[data-item-id]')
-    for (const node of Array.from(cards)) {
-      const isMatch = Boolean(state.activeId && node.dataset.itemId === state.activeId)
-      node.classList.toggle('is-active', isMatch)
+    const closeMenuOnNode = (node: HTMLElement) => {
       if (node.classList.contains('is-menu-open') && state.menuOpenId !== node.dataset.itemId) {
         node.classList.remove('is-menu-open')
         node.querySelector('.row-menu')?.remove()
@@ -370,14 +402,33 @@ export function createBoardController(
         trigger?.classList.remove('active')
         trigger?.setAttribute('aria-expanded', 'false')
       }
-      if (isMatch && scrollIntoView) {
+    }
+
+    const prevNode = lastActiveId ? renderedById.get(lastActiveId) : undefined
+    if (prevNode && lastActiveId !== state.activeId) {
+      prevNode.classList.remove('is-active')
+      closeMenuOnNode(prevNode)
+    }
+
+    // 清理可能挂在非活跃卡片上的溢出菜单
+    if (!state.menuOpenId) {
+      const openMenuCard = mount.querySelector<HTMLElement>('.card-row.is-menu-open')
+      if (openMenuCard) closeMenuOnNode(openMenuCard)
+    }
+
+    const nextNode = state.activeId ? renderedById.get(state.activeId) : undefined
+    if (nextNode) {
+      nextNode.classList.add('is-active')
+      closeMenuOnNode(nextNode)
+      if (scrollIntoView) {
         const focused = document.activeElement
-        if (focused instanceof HTMLElement && focused.closest('.card-row') && !node.contains(focused)) {
-          node.focus({ preventScroll: true })
+        if (focused instanceof HTMLElement && focused.closest('.card-row') && !nextNode.contains(focused)) {
+          nextNode.focus({ preventScroll: true })
         }
-        node.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        nextNode.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
       }
     }
+    lastActiveId = state.activeId
     renderDock(s)
   }
 
@@ -457,9 +508,10 @@ export function createBoardController(
 
     const locale = getEffectiveLocale(board?.config.language ?? 'auto', orca.locale)
     const view = deriveBoardView(board)
-    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
     const defBot = board?.effectiveDefaultBot || ''
     lastTriageItems = [...view.urgent, ...view.todo]
+    renderedById.clear()
+    const mountedKeys = new Set<string>()
 
     try {
     if (board?.error) {
@@ -557,7 +609,7 @@ export function createBoardController(
         el(
           'div',
           { class: 'sync-banner-text' },
-          el('div', { style: 'font-weight:600;' }, latest ? s.pendingTitle(realPending.length) : s.pendingOverflow),
+          el('div', { class: 'sync-banner-title' }, latest ? s.pendingTitle(realPending.length) : s.pendingOverflow),
           latest && board?.pendingOverflow ? el('div', { class: 'sync-banner-sub' }, s.pendingOverflow) : null,
           latest ? el('div', { class: 'sync-banner-sub', title: latest.summary }, s.pendingLatest(latest.summary)) : null
         ),
@@ -595,6 +647,7 @@ export function createBoardController(
       frag.append(buildEditorForm('create', state, view.verifiedBots, s, handlers.card.editor))
     }
 
+    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
     const sections = selectFilteredSections(view, state.tab, state.search, state.botFilter, state.semanticChip)
     const isCollapsibleTab = state.tab === 'open'
     const isCollapsedSec = (key: TodoSection) =>
@@ -655,14 +708,20 @@ export function createBoardController(
           const titleEl = el(
             'span',
             { class: 'section-title' },
-            isCollapsibleTab
-              ? el('span', { class: 'section-chevron', 'aria-hidden': 'true' }, svgIcon(ICONS.chevDown, 12))
-              : null,
             el('span', { class: `sec-dot ${secKey}` }),
-            `${sectionLabel(secKey, s)} · ${count}`
+            sectionLabel(secKey, s),
+            isCollapsibleTab
+              ? el('span', { class: `section-chevron${collapsed ? ' is-collapsed' : ' is-quiet'}`, 'aria-hidden': 'true' }, svgIcon(ICONS.chevDown, 11))
+              : null
+          )
+          const metaEl = el(
+            'span',
+            { class: 'section-meta' },
+            collapsed ? el('span', { class: 'section-collapsed-hint' }, s.sectionCollapsedHint) : null,
+            el('span', { class: 'section-count' }, String(count))
           )
           if (!isCollapsibleTab) {
-            return el('div', { class: 'section-header' }, titleEl)
+            return el('div', { class: 'section-header' }, titleEl, metaEl)
           }
           const btn = el(
             'button',
@@ -674,7 +733,7 @@ export function createBoardController(
               title: collapsed ? s.expandSectionTip : s.collapseSectionTip
             },
             titleEl,
-            collapsed ? el('span', { class: 'section-collapsed-hint' }, s.sectionCollapsedHint) : null
+            metaEl
           )
           btn.addEventListener('click', () => handlers.onToggleSectionCollapse(secKey))
           return btn
@@ -720,7 +779,9 @@ export function createBoardController(
             for (const item of batch) {
               if (state.editingId === item.id) mountedEditingInList = true
               lastRenderedItems.push(item)
-              batchFrag.append(buildCardWithReuse(item, boundFilePath, view.verifiedBots, locale, s))
+              const cardEl = buildCardWithReuse(item, boundFilePath, view.verifiedBots, locale, s, mountedKeys)
+              renderedById.set(item.id, cardEl)
+              batchFrag.append(cardEl)
             }
             listBox.append(batchFrag)
             const nextAlready = already + batch.length
@@ -765,6 +826,8 @@ export function createBoardController(
     if (state.activeId && !lastRenderedItems.some((i) => i.id === state.activeId)) {
       state.activeId = null
     }
+    lastActiveId = state.activeId
+    pruneCardCache(mountedKeys)
 
     frag.append(content)
     commitMount(frag)

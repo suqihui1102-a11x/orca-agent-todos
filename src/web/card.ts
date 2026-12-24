@@ -1,14 +1,18 @@
 import type { Strings } from '../i18n'
-import { canContinueItem, type DispatchChatMode, type DispatchIntent, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
+import type { DispatchChatMode, DispatchIntent, TodoItem, TodoLink, TodoSection } from '../protocol'
+import { buildDispatchDrawer } from './dispatch-drawer'
 import { botColorClass, el, extractInlineUrls, ICONS, renderRichText, svgIcon } from './dom'
 import { buildEditorForm, type EditorHandlers } from './editor'
 import { resolveItemChatTarget, splitTimestampAndStatus } from './selectors'
 import { draftCacheKey, type AppState } from './state'
 
+export { buildDispatchDrawer } from './dispatch-drawer'
+export { buildTriageView } from './triage'
+
 export interface CardHandlers {
   editor: EditorHandlers
   onOpenExternal: (url: string) => void
-  onToggle: (item: TodoItem, boundFilePath: string) => void
+  onToggle: (item: TodoItem, boundFilePath: string, fromInboxSync?: { bot: string; num: number }) => void
   onToggleExpand: (itemId: string) => void
   onToggleMenu: (itemId: string) => void
   onSelectActive: (itemId: string) => void
@@ -30,22 +34,72 @@ export interface CardHandlers {
   onDispatchSend: (itemId: string) => void
 }
 
-/** 仅返回独立附件链接（自动过滤正文内联已渲染过的 URL，彻底消除 `#675` / `#141` 双份链接） */
-export function getVisibleAttachmentLinks(item: TodoItem): TodoLink[] {
-  const source = item.attachmentLinks ?? item.links
-  if (source.length === 0) return []
-  const inlineUrls = extractInlineUrls(`${item.title}\n${item.detail}`)
-  if (inlineUrls.size === 0) return source
-  return source.filter((l) => !inlineUrls.has(l.url))
+interface CardControlRefs {
+  chk: HTMLButtonElement
+  dispatchPill?: HTMLButtonElement
+  inboxPill?: HTMLButtonElement
+  inboxDoneBtn?: HTMLButtonElement
+  chatBtn?: HTMLButtonElement
+  chatLabelEl?: HTMLElement
 }
 
-function buildDispatchPill(item: TodoItem, filePath: string, state: AppState, s: Strings, handlers: CardHandlers) {
+const cardControlRefs = new WeakMap<HTMLElement, CardControlRefs>()
+const visibleAttachmentsCache = new WeakMap<TodoItem, TodoLink[]>()
+
+/** 仅返回独立附件链接（自动过滤正文内联已渲染过的 URL，按条目引用缓存） */
+export function getVisibleAttachmentLinks(item: TodoItem): TodoLink[] {
+  const cached = visibleAttachmentsCache.get(item)
+  if (cached) return cached
+  const source = item.attachmentLinks ?? item.links
+  if (source.length === 0) {
+    visibleAttachmentsCache.set(item, source)
+    return source
+  }
+  const inlineUrls = extractInlineUrls(`${item.title}\n${item.detail}`)
+  const result = inlineUrls.size === 0 ? source : source.filter((l) => !inlineUrls.has(l.url))
+  visibleAttachmentsCache.set(item, result)
+  return result
+}
+
+/** 原位同步复用卡片的瞬态交互控件（busy、跳转中、active），避免每次操作重建整表 DOM */
+export function syncCardTransientControls(cardEl: HTMLElement, itemId: string, state: AppState, s: Strings): void {
+  cardEl.inert = false
+  cardEl.classList.toggle('is-active', state.activeId === itemId)
+  const refs = cardControlRefs.get(cardEl)
+  if (!refs) return
+  refs.chk.disabled = state.busy
+  const openingAny = Boolean(state.openingChatItemId)
+  if (refs.dispatchPill) refs.dispatchPill.disabled = openingAny
+  if (refs.inboxPill) refs.inboxPill.disabled = openingAny
+  if (refs.inboxDoneBtn) refs.inboxDoneBtn.disabled = state.busy
+  if (refs.chatBtn) {
+    refs.chatBtn.disabled = openingAny
+    if (refs.chatLabelEl) {
+      refs.chatLabelEl.textContent = state.openingChatItemId === itemId ? s.openingChat : s.openChatShort
+    }
+  }
+}
+
+export function buildDispatchPill(
+  item: TodoItem,
+  filePath: string,
+  state: AppState,
+  s: Strings,
+  handlers: CardHandlers
+): HTMLButtonElement | null {
   const sent = state.board?.lastDispatches?.[item.id]
   if (!sent) return null
   const { bot, chatId, at } = sent
-  const pill = el('button', {
-    type: 'button', class: 'bot-pill dispatch-pill', title: s.openChatTip(bot, true), disabled: !!state.openingChatItemId
-  }, s.sentAt(bot, new Date(at).toTimeString().slice(0, 5)))
+  const pill = el(
+    'button',
+    {
+      type: 'button',
+      class: 'bot-pill dispatch-pill',
+      title: s.openChatTip(bot, true),
+      disabled: !!state.openingChatItemId
+    },
+    s.sentAt(bot, new Date(at).toTimeString().slice(0, 5))
+  )
   pill.addEventListener('click', (e) => {
     e.stopPropagation()
     handlers.onOpenChat(item, filePath, { bot, chatId })
@@ -53,7 +107,7 @@ function buildDispatchPill(item: TodoItem, filePath: string, state: AppState, s:
   return pill
 }
 
-function buildInlineNoteRow(
+export function buildInlineNoteRow(
   item: TodoItem,
   boundFilePath: string,
   state: AppState,
@@ -64,7 +118,6 @@ function buildInlineNoteRow(
   wrap.addEventListener('click', (e) => e.stopPropagation())
   wrap.append(el('span', { class: 'inline-note-icon', title: s.notePrefix }, svgIcon(ICONS.note, 13)))
 
-  // 使用支持换行的 textarea（单行备注默认 rows=1 保持紧凑，多行备注完整保留换行不丢失）
   const calcRows = (val: string) => Math.min(4, Math.max(1, val.split('\n').length))
   const input = el('textarea', {
     class: 'inline-note-input',
@@ -126,195 +179,11 @@ function buildInlineNoteRow(
   return wrap
 }
 
-/** 统一意图派发抽屉（选择接收人、关联任务与指令范围） */
-export function buildDispatchDrawer(
-  item: TodoItem,
-  state: AppState,
-  verifiedBots: string[],
-  s: Strings,
-  handlers: CardHandlers
-): HTMLElement {
-  const drawer = el('div', { class: 'drawer' })
-  drawer.append(el('div', { class: 'dispatch-warn dispatch-note-hint' }, s.draftNotSent))
-  drawer.addEventListener('click', (e) => e.stopPropagation())
-
-  // 仅给已验证的建议 Bot 显示徽章或直选按钮。
-  const targetRow = el('div', { class: 'dispatch-target-row' })
-  targetRow.append(el('span', { class: 'dispatch-label' }, s.sendTargetLabel))
-
-  if (verifiedBots.length === 0 && !state.dispatchTarget) {
-    targetRow.append(el('span', { class: 'dispatch-empty-hint' }, s.noBotsHint))
-  } else {
-    const select = el('select', { class: 'dispatch-select', 'aria-label': s.sendTargetLabel })
-    if (state.dispatchTarget && !verifiedBots.includes(state.dispatchTarget)) {
-      select.append(
-        el('option', { value: state.dispatchTarget, selected: true }, `${state.dispatchTarget} (${s.unverifiedBotTag})`)
-      )
-    }
-    for (const b of verifiedBots) {
-      select.append(el('option', { value: b, selected: state.dispatchTarget === b }, b))
-    }
-    select.addEventListener('change', () => {
-      if (select.value) handlers.onDispatchTargetChange(select.value)
-    })
-    targetRow.append(select)
-
-    if (item.suggestedBot && verifiedBots.includes(item.suggestedBot) && item.suggestedBot !== state.dispatchTarget) {
-      const quickBtn = el(
-        'button',
-        { class: 'btn btn-xs btn-soft dispatch-quick-btn', type: 'button' },
-        svgIcon(ICONS.zap, 11),
-        s.quickPickBot(item.suggestedBot)
-      )
-      quickBtn.addEventListener('click', () => handlers.onDispatchTargetChange(item.suggestedBot))
-      targetRow.append(quickBtn)
-    } else if (item.suggestedBot && verifiedBots.includes(item.suggestedBot)) {
-      targetRow.append(el('span', { class: 'bot-pill dispatch-pill' }, s.suggestedBotLabel))
-    }
-  }
-  drawer.append(targetRow)
-
-  if (item.suggestedBot && !verifiedBots.includes(item.suggestedBot)) {
-    drawer.append(el('div', { class: 'dispatch-warn' }, `${s.unverifiedBotTag}: ${item.suggestedBot}`))
-  }
-
-  const related = state.relatedItems
-  const savedChatId = state.dispatchSavedChatId
-  const canReuse = !!savedChatId && related.savedChatActive !== false
-  const modeRow = el('div', { class: 'preset-row' })
-  const modeChip = (mode: DispatchChatMode, label: string, number?: number) => {
-    const selected = state.dispatchChatMode === mode && state.dispatchItemNumber === number
-    const button = el('button', { class: `preset-chip${selected ? ' active' : ''}`, type: 'button', 'aria-pressed': String(selected) }, label)
-    button.addEventListener('click', () => handlers.onDispatchChatModeChange(mode, number))
-    return button
-  }
-  const openButton = (chatId: string, label: string) => {
-    const btn = el('button', {
-      class: 'preset-chip chat-open-chip', type: 'button', disabled: !!state.openingChatItemId
-    }, label)
-    btn.addEventListener('click', () => handlers.onOpenChat(item, state.dispatchFilePath, { bot: state.dispatchTarget, chatId }))
-    return btn
-  }
-  if (verifiedBots.includes(state.dispatchTarget)) {
-    const refresh = el('button', {
-      class: 'btn-icon', type: 'button', title: s.relatedRefresh, 'aria-label': s.relatedRefresh, disabled: state.relatedLoading
-    }, svgIcon(ICONS.refresh, 12))
-    refresh.addEventListener('click', handlers.onRefreshRelated)
-    targetRow.append(refresh)
-    if (state.relatedLoading || related.error || related.partial) {
-      drawer.append(el('div', { class: 'dispatch-empty-hint' },
-        state.relatedLoading ? s.relatedTitle + '…' : related.error ? s.relatedUnavailable : s.relatedPartial))
-    }
-    if (related.items.length) {
-      const block = el('div', { class: 'related-items' }, el('strong', {}, s.relatedTitle))
-      for (const linked of related.items) {
-        const row = el('div', { class: 'related-row' },
-          el('span', { title: linked.title }, `#${linked.number} · ${linked.title}`),
-          s.itemStatuses[linked.status] || linked.status)
-        if (linked.chatId) {
-          const actions = el('div', { class: 'related-actions' }, openButton(linked.chatId, s.openItem))
-          if (canContinueItem(linked)) actions.append(modeChip('item', s.continueItem(linked.number), linked.number))
-          row.append(actions)
-        }
-        block.append(row)
-      }
-      drawer.append(block)
-    }
-  }
-  if (canReuse) modeRow.append(modeChip('reuse', s.chatModeReuse), openButton(savedChatId, s.openSavedChatBtn))
-  modeRow.append(modeChip('new', s.chatModeNew))
-  drawer.append(modeRow)
-
-  const intentRow = el('div', { class: 'preset-row' })
-  const intents: [DispatchIntent, string][] = [
-    ['check', s.presetCheck],
-    ['delegate', s.presetDirectFollowup],
-    ['draft', s.presetDraft]
-  ]
-  for (const [intent, label] of intents) {
-    const pb = el(
-      'button',
-      { class: `preset-chip${state.dispatchIntent === intent ? ' active' : ''}`, type: 'button', 'aria-pressed': String(state.dispatchIntent === intent) },
-      label
-    )
-    pb.addEventListener('click', () => handlers.onDispatchIntentChange(intent))
-    intentRow.append(pb)
-  }
-  drawer.append(intentRow)
-
-  if (state.dispatchTargetChangedNotice && state.dispatchTarget) {
-    drawer.append(el('div', { class: 'dispatch-warn' }, s.targetChangedHint(state.dispatchTarget)))
-  }
-
-  const boundaryEl = el('div', { class: `dispatch-boundary intent-${state.dispatchIntent}` }, s.intentBoundary(state.dispatchIntent))
-
-  const ta = el('textarea', { class: 'textarea', placeholder: s.dispatchPlaceholder, 'aria-label': s.dispatchPlaceholder })
-  ta.value = state.dispatchText
-  ta.addEventListener('input', () => {
-    handlers.onDispatchCustomInput(ta.value)
-    autoDoingChk.checked = state.dispatchMoveToDoing
-    // 原位刷新边界徽章与意图高亮，绝不整板重绘打断光标/输入法
-    boundaryEl.textContent = s.intentBoundary(state.dispatchIntent)
-    boundaryEl.className = `dispatch-boundary intent-${state.dispatchIntent}`
-    for (const btn of Array.from(intentRow.querySelectorAll<HTMLButtonElement>('.preset-chip'))) {
-      btn.classList.remove('active')
-      btn.setAttribute('aria-pressed', 'false')
-    }
-  })
-  ta.addEventListener('keydown', (e) => {
-    if (!e.isComposing && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault()
-      handlers.onDispatchSend(item.id)
-    } else if (!e.isComposing && e.key === 'Escape') {
-      e.preventDefault()
-      handlers.onDispatchClose()
-    }
-  })
-  drawer.append(ta, boundaryEl)
-
-  const autoDoingChk = el('input', { type: 'checkbox', checked: state.dispatchMoveToDoing })
-  autoDoingChk.addEventListener('change', () => {
-    state.dispatchMoveToDoing = autoDoingChk.checked
-    state.dispatchMoveToDoingTouched = true
-  })
-  if (item.section !== 'doing') {
-    drawer.append(el('label', { class: 'check-label dispatch-auto-doing' }, autoDoingChk, s.dispatchAutoDoingLabel))
-  }
-
-  const truncatedMeta = Boolean(state.board?.truncatedMeta)
-  const dFooter = el(
-    'div',
-    { class: 'composer-footer' },
-    el('span', { class: 'dispatch-via' }, state.dispatchTarget ? s.dispatchVia(state.dispatchTarget) : ''),
-    el(
-      'div',
-      { class: 'action-group' },
-      (() => {
-        const c = el('button', { class: 'btn btn-xs', type: 'button' }, s.collapse)
-        c.addEventListener('click', handlers.onDispatchClose)
-        return c
-      })(),
-      (() => {
-        const sendBtn = el(
-          'button',
-          {
-            class: 'btn btn-primary btn-xs',
-            type: 'button',
-            disabled: state.dispatching || state.relatedLoading || !state.dispatchTarget || truncatedMeta
-          },
-          svgIcon(ICONS.send, 11),
-          state.dispatching ? s.sending : s.sendBtn(state.dispatchTarget || 'bot')
-        )
-        sendBtn.addEventListener('click', () => handlers.onDispatchSend(item.id))
-        return sendBtn
-      })()
-    )
-  )
-  drawer.append(dFooter)
-  return drawer
-}
-
-/** Things 3 纸面呼吸 + 原位浮起展开卡片 */
+/**
+ * 方向 B（Things 3 / macOS 柔和留白风）任务行：
+ * - 折叠态极净 2–3 行：圆圈 + 标题、来源 + 右侧时间、以及可选 Bot Inbox 胶囊 + 一键结项；
+ * - 点击行原位展开：展示详情、建议 Bot、原位备注、附件链接、打开对话/交给 Agent 与完整操作。
+ */
 export function buildCard(
   item: TodoItem,
   boundFilePath: string,
@@ -329,7 +198,6 @@ export function buildCard(
 
   const isExpanded = state.expandedId === item.id || state.dispatchId === item.id
   const isActive = state.activeId === item.id
-  const isMenuOpen = !isExpanded && state.menuOpenId === item.id
   const isConfirmingThis =
     state.confirmDelete !== null &&
     state.confirmDelete.id === item.id &&
@@ -340,17 +208,16 @@ export function buildCard(
   const { time, statusTag } = splitTimestampAndStatus(item.timestamp)
 
   const card = el('article', {
-    class: `card-row ${item.section}${isExpanded ? ' is-expanded' : ''}${isActive ? ' is-active' : ''}${isMenuOpen ? ' is-menu-open' : ''}`,
+    class: `card-row ${item.section}${isExpanded ? ' is-expanded' : ''}${isActive ? ' is-active' : ''}`,
     tabindex: '-1',
     'data-item-id': item.id
   })
 
   card.addEventListener('focusin', () => handlers.onSelectActive(item.id))
 
-  // 点击行任意空白区触发 Things 3 原位浮起展开/收起
   card.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null
-    if (target?.closest('button, a, input, textarea, select, .row-menu')) return
+    if (target?.closest('button, a, input, textarea, select')) return
     handlers.onToggleExpand(item.id)
   })
 
@@ -377,53 +244,114 @@ export function buildCard(
 
   const body = el('div', { class: 'card-body' })
 
-  // Line 1: 标题 + 右侧极简状态与短时间
-  const headLine = el('div', { class: 'row-head' })
+  // Line 1: 纯净标题（零冗余角标干扰）
   const titleEl = el('h3', { class: 'card-title' })
   renderRichText(titleEl, item.title, handlers.onOpenExternal)
-  headLine.append(titleEl)
+  body.append(titleEl)
 
-  if (statusTag || time) {
-    const headRight = el('div', { class: 'row-head-right' })
-    if (statusTag) headRight.append(el('span', { class: 'status-tag' }, statusTag))
-    if (time) headRight.append(el('span', { class: 'time-text', title: item.timestamp }, time))
-    headLine.append(headRight)
-  }
-  body.append(headLine)
-
-  // Line 2: 来源 + 建议 Bot + 折叠态备注提示
-  const lastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
+  // Line 2: 左侧来源（及未保存备注草稿标记） + 右侧安静时间（严格对齐方向 B 范例）
   const hasDraft = !!state.inlineNotes[draftCacheKey(boundFilePath, item.id)]
-  if (item.source || item.suggestedBot || lastDispatch || (!isExpanded && (item.note || hasDraft))) {
-    const subMeta = el('div', { class: 'meta-row' })
-    if (item.source) {
-      const cleanSource = item.source.replace(/`([^`]+)`/g, '$1')
-      subMeta.append(el('span', { class: 'source-chip', title: cleanSource }, cleanSource))
+  const cleanSource = item.source ? item.source.replace(/`([^`]+)`/g, '$1') : ''
+  if (cleanSource || time || (!isExpanded && hasDraft)) {
+    const subline = el('div', { class: 'card-subline' })
+    const leftMeta = el('div', { class: 'subline-left' })
+    if (cleanSource) {
+      leftMeta.append(el('span', { class: 'source-chip', title: cleanSource }, cleanSource))
     }
-    if (item.suggestedBot) {
-      subMeta.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
-    }
-    if (lastDispatch) subMeta.append(lastDispatch)
     if (!isExpanded && hasDraft) {
-      subMeta.append(el('span', { class: 'note-pill is-dirty' }, svgIcon(ICONS.note, 10), s.noteDraft))
-    } else if (!isExpanded && item.note) {
-      subMeta.append(el('span', { class: 'note-pill', title: item.note }, svgIcon(ICONS.note, 10), s.hasNoteTag))
+      leftMeta.append(el('span', { class: 'note-pill is-dirty' }, svgIcon(ICONS.note, 10), s.noteDraft))
     }
-    body.append(subMeta)
+    subline.append(leftMeta)
+    if (time) {
+      subline.append(el('span', { class: 'time-text', title: item.timestamp }, time))
+    }
+    body.append(subline)
   }
 
-  // Line 3: 折叠态 1 行关键详情（1A），展开态完整多行
-  if (item.detail) {
-    if (!isExpanded) {
-      const compactDetail = el('p', { class: 'card-detail is-clamped' })
-      const flat = item.detail
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .join(' · ')
-      renderRichText(compactDetail, flat, handlers.onOpenExternal)
-      body.append(compactDetail)
-    } else {
+  // Line 3: Bot Inbox 实时关联胶囊 + 全单完成时的「一键结项」按钮
+  const linkedInbox = state.board?.itemInbox?.[item.id]
+  let inboxPillBtn: HTMLButtonElement | undefined
+  let inboxDoneBtn: HTMLButtonElement | undefined
+  if (linkedInbox) {
+    const primary = linkedInbox.primary
+    const statusText = s.itemStatuses[primary.status] ?? primary.status
+    const toneClass =
+      primary.status === 'done'
+        ? 'is-done'
+        : primary.status === 'needs-you'
+          ? 'is-needs-you'
+          : primary.status === 'working' || primary.status === 'in-progress'
+            ? 'is-working'
+            : 'is-muted'
+    const labelText =
+      s.inboxStatusLabel(primary.bot, primary.number, statusText) +
+      (linkedInbox.items.length > 1 ? ` ${s.inboxMoreCount(linkedInbox.items.length - 1)}` : '')
+
+    const inboxRow = el('div', { class: 'inbox-link-row' })
+    inboxPillBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: `inbox-status-pill ${toneClass}`,
+        disabled: Boolean(state.openingChatItemId),
+        title: primary.closeNote ? `${primary.title} — ${primary.closeNote}` : primary.title
+      },
+      el('span', { class: 'inbox-status-dot', 'aria-hidden': 'true' }),
+      el('span', { class: 'inbox-status-text' }, labelText)
+    )
+    inboxPillBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      handlers.onOpenChat(item, boundFilePath, {
+        bot: primary.bot,
+        ...(primary.chatId ? { chatId: primary.chatId } : {})
+      })
+    })
+    inboxRow.append(inboxPillBtn)
+
+    if (!item.checked && linkedInbox.allDone) {
+      inboxDoneBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'inbox-complete-btn',
+          disabled: state.busy,
+          title: primary.closeNote ? `${s.inboxSummaryPrefix}${primary.closeNote}` : s.inboxCompleteBtn
+        },
+        s.inboxCompleteBtn
+      )
+      inboxDoneBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        handlers.onToggle(item, boundFilePath, { bot: primary.bot, num: primary.number })
+      })
+      inboxRow.append(inboxDoneBtn)
+    }
+    body.append(inboxRow)
+  }
+
+  if (!isExpanded) {
+    cardControlRefs.set(card, {
+      chk,
+      inboxPill: inboxPillBtn,
+      inboxDoneBtn
+    })
+  } else {
+    // 展开态：柔和元数据条（状态标签、建议处理人、最近派发）
+    const rawLastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
+    const lastDispatch =
+      rawLastDispatch && linkedInbox && state.board?.lastDispatches?.[item.id]?.bot === linkedInbox.primary.bot
+        ? null
+        : rawLastDispatch
+    if (statusTag || item.suggestedBot || lastDispatch) {
+      const metaRow = el('div', { class: 'meta-row expanded-meta' })
+      if (statusTag) metaRow.append(el('span', { class: 'status-tag' }, statusTag))
+      if (item.suggestedBot) {
+        metaRow.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
+      }
+      if (lastDispatch) metaRow.append(lastDispatch)
+      body.append(metaRow)
+    }
+
+    if (item.detail) {
       const fullDetail = el('p', { class: 'card-detail is-full' })
       const lines = item.detail.split('\n')
       lines.forEach((ln, idx) => {
@@ -432,141 +360,18 @@ export function buildCard(
       })
       body.append(fullDetail)
     }
-  }
 
-  if (!isExpanded) {
-    // 折叠态轻量底行：至多 1 个主附件链接 + 悬停/聚焦显露的「交给 Agent」与「⋯」
-    const collapsedBar = el('div', { class: 'row-collapsed-bar' })
-    const leftSide = el('div', { class: 'row-collapsed-links' })
-    if (attachments.length > 0) {
-      const primary = attachments[0]
-      const primaryLabel = primary.label || 'Link'
-      const btn = el(
-        'button',
-        { class: 'link-chip', type: 'button', title: primary.label ? `${primary.label} (${primary.url})` : primary.url },
-        el('span', { class: 'link-chip-label' }, primaryLabel),
-        svgIcon(ICONS.ext, 10)
+    if (linkedInbox?.primary.closeNote) {
+      body.append(
+        el(
+          'div',
+          { class: 'inbox-summary-box' },
+          el('span', { class: 'inbox-summary-prefix' }, s.inboxSummaryPrefix),
+          el('span', undefined, linkedInbox.primary.closeNote)
+        )
       )
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation()
-        handlers.onOpenExternal(primary.url)
-      })
-      leftSide.append(btn)
-      if (attachments.length > 1) {
-        leftSide.append(el('span', { class: 'more-links-tag' }, `+${attachments.length - 1}`))
-      }
     }
 
-    const rightSide = el('div', { class: 'row-hover-actions' })
-    if (chatTarget && !lastDispatch) {
-      const chatBtn = el(
-        'button',
-        {
-          class: 'ghost-btn chat-jump-btn',
-          type: 'button',
-          disabled: Boolean(state.openingChatItemId),
-          title: s.openChatTip(chatTarget.bot, chatTarget.bound)
-        },
-        svgIcon(ICONS.chat, 11),
-        isOpeningChat ? s.openingChat : s.openChatShort
-      )
-      chatBtn.addEventListener('click', (e) => {
-        e.stopPropagation()
-        handlers.onOpenChat(item, boundFilePath)
-      })
-      rightSide.append(chatBtn)
-    }
-    const agentBtn = el(
-      'button',
-      { class: 'ghost-btn agent-trigger', type: 'button' },
-      svgIcon(ICONS.zap, 11),
-      s.sendToAgent
-    )
-    agentBtn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      handlers.onStartDispatch(item)
-    })
-    const moreBtn = el(
-      'button',
-      {
-        class: `ghost-btn menu-trigger${isMenuOpen ? ' active' : ''}`,
-        type: 'button',
-        title: s.moreActionsTip,
-        'aria-label': s.moreActionsTip,
-        'aria-haspopup': 'menu',
-        'aria-expanded': String(isMenuOpen)
-      },
-      svgIcon(ICONS.dots, 13)
-    )
-    moreBtn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      handlers.onToggleMenu(item.id)
-    })
-    rightSide.append(agentBtn, moreBtn)
-    collapsedBar.append(leftSide, rightSide)
-    body.append(collapsedBar)
-
-    if (isMenuOpen) {
-      const menu = el('div', { class: 'row-menu', role: 'menu' })
-      menu.addEventListener('click', (e) => e.stopPropagation())
-
-      const expandOpt = el('button', { class: 'menu-item', type: 'button', role: 'menuitem' }, svgIcon(ICONS.chevDown, 12), s.expand)
-      expandOpt.addEventListener('click', () => handlers.onToggleExpand(item.id))
-      menu.append(expandOpt)
-
-      const editOpt = el('button', { class: 'menu-item', type: 'button', role: 'menuitem' }, svgIcon(ICONS.edit, 12), s.editBtn)
-      editOpt.addEventListener('click', () => handlers.onStartEdit(item))
-      menu.append(editOpt)
-
-      if (!item.checked) {
-        const doingTarget: TodoSection = item.section === 'doing' ? 'todo' : 'doing'
-        const doingOpt = el(
-          'button',
-          { class: 'menu-item', type: 'button', role: 'menuitem', disabled: state.busy },
-          svgIcon(ICONS.clock, 12),
-          doingTarget === 'doing' ? s.markDoing : s.unmarkDoing
-        )
-        doingOpt.addEventListener('click', () => handlers.onMove(item, doingTarget, boundFilePath))
-        menu.append(doingOpt)
-
-        const moveTarget: TodoSection = item.section === 'urgent' ? 'todo' : 'urgent'
-        const moveOpt = el(
-          'button',
-          { class: 'menu-item', type: 'button', role: 'menuitem', disabled: state.busy },
-          svgIcon(ICONS.urgentSig, 12),
-          moveTarget === 'urgent' ? s.markUrgent : s.demoteTodo
-        )
-        moveOpt.addEventListener('click', () => handlers.onMove(item, moveTarget, boundFilePath))
-        menu.append(moveOpt)
-      }
-
-      if (isConfirmingThis) {
-        const confirmRow = el('div', { class: 'menu-confirm-row' })
-        const confirmBtn = el(
-          'button',
-          { class: 'btn btn-xs btn-danger', type: 'button', disabled: state.busy },
-          s.confirmDelete
-        )
-        confirmBtn.addEventListener('click', handlers.onConfirmDelete)
-        const cancelBtn = el('button', { class: 'ghost-btn', type: 'button' }, s.cancel)
-        cancelBtn.addEventListener('click', handlers.onCancelDelete)
-        confirmRow.append(confirmBtn, cancelBtn)
-        menu.append(confirmRow)
-      } else {
-        const delOpt = el(
-          'button',
-          { class: 'menu-item danger', type: 'button', role: 'menuitem' },
-          svgIcon(ICONS.trash, 12),
-          s.deleteBtn
-        )
-        delOpt.addEventListener('click', () => handlers.onAskDelete(item, boundFilePath))
-        menu.append(delOpt)
-      }
-
-      card.append(menu)
-    }
-  } else {
-    // Things 3 原位浮起展开区：原位速记备注 + 全部附件链接 + 清晰动作底栏 + 统一派发抽屉
     body.append(buildInlineNoteRow(item, boundFilePath, state, s, handlers))
 
     if (attachments.length > 0) {
@@ -588,42 +393,9 @@ export function buildCard(
       body.append(linksRow)
     }
 
+    // 方向 B 展开态操作底栏：左侧次要整理操作，右侧圆润胶囊主动作（打开对话 / 交给 Agent）
     const actions = el('div', { class: 'card-actions' })
     const leftGroup = el('div', { class: 'action-group' })
-
-    const agentBtn = el(
-      'button',
-      {
-        class: `ghost-btn agent-trigger${state.dispatchId === item.id ? ' active' : ''}`,
-        type: 'button'
-      },
-      svgIcon(ICONS.zap, 11),
-      s.sendToAgent
-    )
-    agentBtn.addEventListener('click', (e) => {
-      e.stopPropagation()
-      handlers.onStartDispatch(item)
-    })
-    leftGroup.append(agentBtn)
-
-    if (chatTarget && !lastDispatch) {
-      const chatBtn = el(
-        'button',
-        {
-          class: 'ghost-btn chat-jump-btn',
-          type: 'button',
-          disabled: Boolean(state.openingChatItemId),
-          title: s.openChatTip(chatTarget.bot, chatTarget.bound)
-        },
-        svgIcon(ICONS.chat, 11),
-        isOpeningChat ? s.openingChat : s.openChatLabel(chatTarget.bot)
-      )
-      chatBtn.addEventListener('click', (e) => {
-        e.stopPropagation()
-        handlers.onOpenChat(item, boundFilePath)
-      })
-      leftGroup.append(chatBtn)
-    }
 
     const editBtn = el('button', { class: 'ghost-btn', type: 'button' }, svgIcon(ICONS.edit, 11), s.editBtn)
     editBtn.addEventListener('click', (e) => {
@@ -658,7 +430,6 @@ export function buildCard(
       leftGroup.append(moveBtn)
     }
 
-    const rightGroup = el('div', { class: 'action-group' })
     if (isConfirmingThis) {
       const delConfirm = el(
         'button',
@@ -674,7 +445,7 @@ export function buildCard(
         e.stopPropagation()
         handlers.onCancelDelete()
       })
-      rightGroup.append(delConfirm, delCancel)
+      leftGroup.append(delConfirm, delCancel)
     } else {
       const delBtn = el(
         'button',
@@ -685,15 +456,42 @@ export function buildCard(
         e.stopPropagation()
         handlers.onAskDelete(item, boundFilePath)
       })
-      rightGroup.append(delBtn)
+      leftGroup.append(delBtn)
     }
 
-    const collapseBtn = el('button', { class: 'ghost-btn', type: 'button' }, s.collapse)
-    collapseBtn.addEventListener('click', (e) => {
+    const rightGroup = el('div', { class: 'action-group primary-pills' })
+    let expandedChatBtn: HTMLButtonElement | undefined
+    if (chatTarget && !lastDispatch) {
+      expandedChatBtn = el(
+        'button',
+        {
+          class: 'pill-action-btn chat-jump-btn',
+          type: 'button',
+          disabled: Boolean(state.openingChatItemId),
+          title: s.openChatTip(chatTarget.bot, chatTarget.bound)
+        },
+        isOpeningChat ? s.openingChat : s.openChatLabel(chatTarget.bot)
+      )
+      expandedChatBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        handlers.onOpenChat(item, boundFilePath)
+      })
+      rightGroup.append(expandedChatBtn)
+    }
+
+    const agentBtn = el(
+      'button',
+      {
+        class: `pill-action-btn is-accent agent-trigger${state.dispatchId === item.id ? ' active' : ''}`,
+        type: 'button'
+      },
+      s.sendToAgent
+    )
+    agentBtn.addEventListener('click', (e) => {
       e.stopPropagation()
-      handlers.onToggleExpand(item.id)
+      handlers.onStartDispatch(item)
     })
-    rightGroup.append(collapseBtn)
+    rightGroup.append(agentBtn)
 
     actions.append(leftGroup, rightGroup)
     body.append(actions)
@@ -701,162 +499,17 @@ export function buildCard(
     if (state.dispatchId === item.id) {
       body.append(buildDispatchDrawer(item, state, verifiedBots, s, handlers))
     }
+
+    cardControlRefs.set(card, {
+      chk,
+      dispatchPill: lastDispatch ?? undefined,
+      inboxPill: inboxPillBtn,
+      inboxDoneBtn,
+      chatBtn: expandedChatBtn
+    })
   }
 
   main.append(body)
   card.append(main)
   return card
-}
-
-/** Superhuman 逐条专注清零卡片（一次只决策 1 条待办） */
-export function buildTriageView(
-  openItems: TodoItem[],
-  boundFilePath: string,
-  state: AppState,
-  verifiedBots: string[],
-  s: Strings,
-  handlers: CardHandlers & { onExitTriage: () => void; onSkipTriage: () => void }
-): HTMLElement {
-  const wrap = el('div', { class: 'triage-wrap' })
-
-  if (openItems.length === 0) {
-    wrap.append(
-      el(
-        'div',
-        { class: 'triage-zero' },
-        el('div', { class: 'triage-zero-icon' }, svgIcon(ICONS.check, 24)),
-        el('h2', { class: 'triage-zero-title' }, s.triageInboxZeroTitle),
-        el('p', { class: 'triage-zero-sub' }, s.triageInboxZeroSub),
-        (() => {
-          const btn = el('button', { class: 'btn btn-primary', type: 'button' }, s.triageExit)
-          btn.addEventListener('click', handlers.onExitTriage)
-          return btn
-        })()
-      )
-    )
-    return wrap
-  }
-
-  const idx = ((state.triageIndex % openItems.length) + openItems.length) % openItems.length
-  const item = openItems[idx]
-  const attachments = getVisibleAttachmentLinks(item)
-  const { time, statusTag } = splitTimestampAndStatus(item.timestamp)
-
-  const progressBar = el(
-    'div',
-    { class: 'triage-header' },
-    el('span', { class: 'triage-progress' }, `${idx + 1} / ${openItems.length}`),
-    (() => {
-      const exitBtn = el('button', { class: 'ghost-btn', type: 'button' }, `${s.triageExit} (Esc)`)
-      exitBtn.addEventListener('click', handlers.onExitTriage)
-      return exitBtn
-    })()
-  )
-  wrap.append(progressBar)
-
-  const card = el('article', { class: `triage-card ${item.section}` })
-  const eyebrow = el('div', { class: 'triage-eyebrow' })
-  eyebrow.append(
-    el(
-      'span',
-      { class: `pri-badge ${item.section}` },
-      item.section === 'urgent' ? s.optUrgent : item.section === 'doing' ? s.optDoing : s.optTodo
-    )
-  )
-  if (statusTag) eyebrow.append(el('span', { class: 'status-tag' }, statusTag))
-  if (time) eyebrow.append(el('span', { class: 'time-text', title: item.timestamp }, time))
-  if (item.source) {
-    const cleanSource = item.source.replace(/`([^`]+)`/g, '$1')
-    eyebrow.append(el('span', { class: 'source-chip', title: cleanSource }, cleanSource))
-  }
-  if (item.suggestedBot) {
-    eyebrow.append(el('span', { class: `bot-pill ${botColorClass(item.suggestedBot)}` }, s.suggestBadge(item.suggestedBot)))
-  }
-  const lastDispatch = buildDispatchPill(item, boundFilePath, state, s, handlers)
-  if (lastDispatch) eyebrow.append(lastDispatch)
-  card.append(eyebrow)
-
-  const titleEl = el('h2', { class: 'triage-title' })
-  renderRichText(titleEl, item.title, handlers.onOpenExternal)
-  card.append(titleEl)
-
-  if (item.detail) {
-    const detailEl = el('p', { class: 'card-detail is-full triage-detail' })
-    const lines = item.detail.split('\n')
-    lines.forEach((ln, lineIdx) => {
-      if (lineIdx > 0) detailEl.append(document.createElement('br'))
-      renderRichText(detailEl, ln, handlers.onOpenExternal)
-    })
-    card.append(detailEl)
-  }
-
-  if (attachments.length > 0) {
-    const linksRow = el('div', { class: 'links-row' })
-    for (const l of attachments) {
-      const label = l.label || 'Link'
-      const btn = el(
-        'button',
-        { class: 'link-chip', type: 'button', title: l.label ? `${l.label} (${l.url})` : l.url },
-        el('span', { class: 'link-chip-label' }, label),
-        svgIcon(ICONS.ext, 10)
-      )
-      btn.addEventListener('click', () => handlers.onOpenExternal(l.url))
-      linksRow.append(btn)
-    }
-    card.append(linksRow)
-  }
-
-  card.append(buildInlineNoteRow(item, boundFilePath, state, s, handlers))
-
-  const decisions = el('div', { class: 'triage-actions' })
-  const btnAgent = el(
-    'button',
-    { class: 'btn btn-soft triage-btn', type: 'button' },
-    el('kbd', { class: 'kbd' }, 'A'),
-    s.sendToAgent
-  )
-  btnAgent.addEventListener('click', () => handlers.onStartDispatch(item))
-
-  const btnDone = el(
-    'button',
-    { class: 'btn btn-primary triage-btn', type: 'button', disabled: state.busy },
-    el('kbd', { class: 'kbd on-primary' }, 'X'),
-    s.dockHints.done
-  )
-  btnDone.addEventListener('click', () => handlers.onToggle(item, boundFilePath))
-
-  const moveTarget: TodoSection = item.section === 'urgent' ? 'todo' : 'urgent'
-  const btnMove = el(
-    'button',
-    { class: 'btn triage-btn', type: 'button', disabled: state.busy },
-    el('kbd', { class: 'kbd' }, 'P'),
-    moveTarget === 'urgent' ? s.markUrgent : s.demoteTodo
-  )
-  btnMove.addEventListener('click', () => handlers.onMove(item, moveTarget, boundFilePath))
-
-  const btnDoing = el(
-    'button',
-    { class: 'btn triage-btn', type: 'button', disabled: state.busy },
-    el('kbd', { class: 'kbd' }, 'I'),
-    s.markDoing
-  )
-  btnDoing.addEventListener('click', () => handlers.onMove(item, 'doing', boundFilePath))
-
-  const btnSkip = el(
-    'button',
-    { class: 'btn triage-btn', type: 'button' },
-    el('kbd', { class: 'kbd' }, 'S'),
-    s.triageSkip
-  )
-  btnSkip.addEventListener('click', handlers.onSkipTriage)
-
-  decisions.append(btnAgent, btnDone, btnMove, btnDoing, btnSkip)
-  card.append(decisions)
-
-  if (state.dispatchFromTriage && state.dispatchId === item.id) {
-    card.append(buildDispatchDrawer(item, state, verifiedBots, s, handlers))
-  }
-
-  wrap.append(card)
-  return wrap
 }

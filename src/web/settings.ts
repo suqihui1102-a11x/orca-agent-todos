@@ -8,28 +8,62 @@ export interface SettingsHandlers {
   onSave: () => void
 }
 
+/** macOS 风格圆润滑动开关（保留原生 checkbox 语义与无障碍键盘支持） */
+function buildMacSwitch(
+  checked: boolean,
+  label: string,
+  onChange: (next: boolean) => void,
+  hint?: string,
+  tone: 'green' | 'accent' = 'green'
+): HTMLElement {
+  const input = el('input', {
+    type: 'checkbox',
+    class: 'mac-switch-input',
+    checked,
+    'aria-label': label
+  })
+  input.addEventListener('change', () => onChange(input.checked))
+  const track = el('span', { class: `mac-switch-track ${tone}`, 'aria-hidden': 'true' }, el('span', { class: 'mac-switch-knob' }))
+  const toggle = el('label', { class: 'mac-switch' }, input, track)
+
+  const textCol = el(
+    'div',
+    { class: 'settings-row-text' },
+    el('span', { class: 'settings-row-label' }, label),
+    hint ? el('span', { class: 'field-hint' }, hint) : null
+  )
+  return el('div', { class: 'settings-inset-row is-toggle' }, textCol, toggle)
+}
+
 export function buildSettingsDrawer(
   state: AppState,
   verifiedBots: string[],
   s: Strings,
   handlers: SettingsHandlers
 ): HTMLElement {
-  const box = el('div', { class: 'composer' })
+  const box = el('div', { class: 'composer settings-view' })
   box.append(
     el(
       'div',
-      { class: 'composer-head' },
-      el('span', undefined, s.settingsTitle),
+      { class: 'composer-head settings-head' },
+      el('span', { class: 'settings-head-title' }, s.settingsTitle),
       (() => {
-        const close = el('button', { class: 'ghost-btn', type: 'button' }, s.cancel)
+        const close = el('button', { class: 'ghost-btn settings-close-btn', type: 'button' }, s.cancel)
         close.addEventListener('click', handlers.onClose)
         return close
       })()
     )
   )
 
-  box.append(el('label', { class: 'field-label' }, s.settingsPathLabel))
+  // 1. 文件与同步（macOS Sequoia Grouped Inset 卡片）
+  const fileSec = el('section', { class: 'settings-section' })
+  fileSec.append(el('div', { class: 'settings-group-title' }, s.settingsGroupFile))
+  const fileCard = el('div', { class: 'settings-group' })
+
+  const pathField = el('div', { class: 'settings-inset-row is-stack' })
+  pathField.append(el('label', { class: 'settings-row-label', for: 'settings-todo-path' }, s.settingsPathLabel))
   const pathInput = el('input', {
+    id: 'settings-todo-path',
     class: 'input',
     type: 'text',
     value: state.settingsDraft.todoFilePath,
@@ -38,12 +72,61 @@ export function buildSettingsDrawer(
   pathInput.addEventListener('input', () => {
     state.settingsDraft.todoFilePath = pathInput.value
   })
-  box.append(pathInput, el('div', { class: 'field-hint' }, s.settingsPathHint))
+  pathField.append(pathInput, el('div', { class: 'field-hint' }, s.settingsPathHint))
 
-  const row = el('div', { class: 'field-row' })
-  const botCol = el('div', { class: 'field-half', style: 'display:flex;flex-direction:column;gap:5px;' })
-  botCol.append(el('label', { class: 'field-label', style: 'margin-bottom:0;' }, s.settingsBotLabel))
-  const botSelect = el('select', { class: 'select' })
+  const pollRow = el('div', { class: 'settings-inset-row' })
+  pollRow.append(el('label', { class: 'settings-row-label', for: 'settings-poll-sec' }, s.settingsPollLabel))
+  const pollInput = el('input', {
+    id: 'settings-poll-sec',
+    class: 'input settings-poll-input',
+    type: 'number',
+    'aria-label': s.settingsPollLabel,
+    min: '2',
+    max: '120',
+    value: String(state.settingsDraft.pollIntervalSec)
+  })
+  pollInput.addEventListener('input', () => {
+    if (pollInput.value === '') return
+    const n = Number(pollInput.value)
+    if (Number.isFinite(n)) state.settingsDraft.pollIntervalSec = Math.max(2, Math.min(120, Math.round(n)))
+  })
+  pollInput.addEventListener('blur', () => {
+    pollInput.value = String(state.settingsDraft.pollIntervalSec)
+  })
+  pollRow.append(pollInput)
+
+  const notifyRow = buildMacSwitch(
+    state.settingsDraft.notifyOnUrgent,
+    s.settingsNotifyLabel,
+    (next) => {
+      state.settingsDraft.notifyOnUrgent = next
+    },
+    undefined,
+    'green'
+  )
+
+  fileCard.append(pathField, pollRow, notifyRow)
+  fileSec.append(fileCard)
+  box.append(fileSec)
+
+  // 2. Bot Inbox 与 Agent 协作
+  const agentSec = el('section', { class: 'settings-section' })
+  agentSec.append(el('div', { class: 'settings-group-title' }, s.settingsGroupAgent))
+  const agentCard = el('div', { class: 'settings-group' })
+
+  const inboxAutoRow = buildMacSwitch(
+    state.settingsDraft.inboxAutoComplete,
+    s.settingsInboxAutoLabel,
+    (next) => {
+      state.settingsDraft.inboxAutoComplete = next
+    },
+    s.settingsInboxAutoHint,
+    'green'
+  )
+
+  const botField = el('div', { class: 'settings-inset-row is-stack' })
+  botField.append(el('label', { class: 'settings-row-label', for: 'settings-default-bot' }, s.settingsBotLabel))
+  const botSelect = el('select', { id: 'settings-default-bot', class: 'select' })
   botSelect.append(el('option', { value: '', selected: state.settingsDraft.defaultBot === '' }, s.settingsBotAuto))
   if (state.settingsDraft.defaultBot && !verifiedBots.includes(state.settingsDraft.defaultBot)) {
     botSelect.append(
@@ -60,11 +143,30 @@ export function buildSettingsDrawer(
   botSelect.addEventListener('change', () => {
     state.settingsDraft.defaultBot = botSelect.value
   })
-  botCol.append(botSelect)
+  botField.append(botSelect)
 
-  const langCol = el('div', { class: 'field-half', style: 'display:flex;flex-direction:column;gap:5px;' })
-  langCol.append(el('label', { class: 'field-label', style: 'margin-bottom:0;' }, s.settingsLangLabel))
-  const langSelect = el('select', { class: 'select' })
+  const accessField = el('div', { class: 'settings-inset-row is-stack' })
+  accessField.append(el('label', { class: 'settings-row-label', for: 'settings-agent-access' }, s.settingsAccessLabel))
+  const access = el('select', { id: 'settings-agent-access', class: 'select' })
+  for (const [value, label] of Object.entries(s.settingsAccessModes)) {
+    access.append(el('option', { value, selected: state.settingsDraft.agentAccess === value }, label))
+  }
+  access.addEventListener('change', () => {
+    state.settingsDraft.agentAccess = access.value as AgentAccess
+  })
+  accessField.append(access)
+
+  agentCard.append(inboxAutoRow, botField, accessField)
+  agentSec.append(agentCard)
+  box.append(agentSec)
+
+  // 3. 界面
+  const uiSec = el('section', { class: 'settings-section' })
+  uiSec.append(el('div', { class: 'settings-group-title' }, s.settingsGroupUi))
+  const uiCard = el('div', { class: 'settings-group' })
+  const langField = el('div', { class: 'settings-inset-row' })
+  langField.append(el('label', { class: 'settings-row-label', for: 'settings-language' }, s.settingsLangLabel))
+  const langSelect = el('select', { id: 'settings-language', class: 'select settings-compact-select' })
   for (const [val, label] of [
     ['auto', 'Auto'],
     ['en', 'English'],
@@ -75,51 +177,14 @@ export function buildSettingsDrawer(
   langSelect.addEventListener('change', () => {
     state.settingsDraft.language = langSelect.value as LanguageMode
   })
-  langCol.append(langSelect)
-  row.append(botCol, langCol)
-  box.append(row)
+  langField.append(langSelect)
+  uiCard.append(langField)
+  uiSec.append(uiCard)
+  box.append(uiSec)
 
-  const access = el('select', { class: 'select' })
-  for (const [value, label] of Object.entries(s.settingsAccessModes)) {
-    access.append(el('option', { value, selected: state.settingsDraft.agentAccess === value }, label))
-  }
-  access.addEventListener('change', () => {
-    state.settingsDraft.agentAccess = access.value as AgentAccess
-  })
-  box.append(el('label', { class: 'field-label' }, s.settingsAccessLabel), access)
-
-  const pollRow = el('div', { class: 'field-row', style: 'align-items:center;' })
-  pollRow.append(el('label', { class: 'field-label', style: 'margin-bottom:0;white-space:nowrap;' }, s.settingsPollLabel))
-  const pollInput = el('input', {
-    class: 'input',
-    type: 'number',
-    'aria-label': s.settingsPollLabel,
-    min: '2',
-    max: '120',
-    value: String(state.settingsDraft.pollIntervalSec),
-    style: 'width:84px;flex:none;'
-  })
-  pollInput.addEventListener('input', () => {
-    if (pollInput.value === '') return
-    const n = Number(pollInput.value)
-    if (Number.isFinite(n)) state.settingsDraft.pollIntervalSec = Math.max(2, Math.min(120, Math.round(n)))
-  })
-  pollInput.addEventListener('blur', () => {
-    pollInput.value = String(state.settingsDraft.pollIntervalSec)
-  })
-  pollRow.append(pollInput)
-  box.append(pollRow)
-
-  const notifyChk = el('input', { type: 'checkbox', checked: state.settingsDraft.notifyOnUrgent })
-  notifyChk.addEventListener('change', () => {
-    state.settingsDraft.notifyOnUrgent = notifyChk.checked
-  })
-
-  const saveBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'button', disabled: state.busy }, s.settingsSave)
+  const saveBtn = el('button', { class: 'btn btn-primary settings-save-btn', type: 'button', disabled: state.busy }, s.settingsSave)
   saveBtn.addEventListener('click', handlers.onSave)
 
-  box.append(
-    el('div', { class: 'composer-footer' }, el('label', { class: 'check-label' }, notifyChk, s.settingsNotifyLabel), saveBtn)
-  )
+  box.append(el('div', { class: 'composer-footer settings-footer' }, saveBtn))
   return box
 }

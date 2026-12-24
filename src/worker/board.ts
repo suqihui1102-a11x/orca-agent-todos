@@ -13,6 +13,8 @@ export interface BoardExtras {
   legacyPendingCount?: number
   itemChats?: Record<string, Record<string, string>>
   lastDispatches?: TodoBoard['lastDispatches']
+  itemInbox?: TodoBoard['itemInbox']
+  autoCompleted?: TodoBoard['autoCompleted']
   conflict?: string
   configWarning?: string
   accessBlocked?: boolean
@@ -48,6 +50,8 @@ export function buildBoardObject(
     effectiveDefaultBot,
     ...(extra.itemChats && Object.keys(extra.itemChats).length > 0 ? { itemChats: extra.itemChats } : {}),
     ...(extra.lastDispatches ? { lastDispatches: extra.lastDispatches } : {}),
+    ...(extra.itemInbox && Object.keys(extra.itemInbox).length > 0 ? { itemInbox: extra.itemInbox } : {}),
+    ...(extra.autoCompleted && extra.autoCompleted.length > 0 ? { autoCompleted: extra.autoCompleted } : {}),
     config: { ...config },
     ...(extra.lastMutatedId ? { lastMutatedId: extra.lastMutatedId } : {}),
     ...(extra.lastMutatedRev ? { lastMutatedRev: extra.lastMutatedRev } : {}),
@@ -71,6 +75,8 @@ export function observableFingerprint(b: TodoBoard): string {
     b.effectiveDefaultBot,
     b.itemChats ?? null,
     b.lastDispatches ?? null,
+    b.itemInbox ?? null,
+    b.autoCompleted ?? null,
     b.config,
     b.error ?? '',
     b.mcpWarning ?? '',
@@ -88,6 +94,7 @@ function clampConfigForFallback(cfg: PluginConfig): PluginConfig {
     language: cfg.language,
     agentAccess: cfg.agentAccess,
     notifyOnUrgent: cfg.notifyOnUrgent,
+    inboxAutoComplete: Boolean(cfg.inboxAutoComplete),
     pollIntervalSec: cfg.pollIntervalSec
   }
 }
@@ -111,6 +118,8 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
     effectiveDefaultBot: candidate.effectiveDefaultBot.slice(0, 64),
     itemChats: undefined,
     lastDispatches: undefined,
+    itemInbox: undefined,
+    autoCompleted: undefined,
     config: clampConfigForFallback(candidate.config),
     ...(candidate.error ? { error: candidate.error.slice(0, 512) } : {}),
     ...(candidate.configWarning ? { configWarning: candidate.configWarning.slice(0, 512) } : {}),
@@ -147,16 +156,18 @@ function finalizeBoundedBoard(candidate: TodoBoard, maxBytes: number): TodoBoard
   return minimal
 }
 
+/** 测算空 items 信封字节（`truncated: false` 比 `true` 多 1B，作保守上界，省去重复序列化） */
+function measureEnvelopeBytes(board: TodoBoard): number {
+  return Buffer.byteLength(JSON.stringify({ ...board, items: [], truncated: false }), 'utf8')
+}
+
 /**
  * 单趟线性字节累加裁剪（替代 O(N log N) 二分反复 JSON.stringify）：
  * 先测空 items 信封字节，再逐条累加 UTF-8 长度，超限即停，末了执行完整对象字节终检
  */
 export function capBoardForIpc(board: TodoBoard, maxBytes: number, requestedLimit?: number): TodoBoard {
   const sourceItems = requestedLimit && requestedLimit > 0 ? board.items.slice(0, requestedLimit) : board.items
-  const baseFalse = Buffer.byteLength(JSON.stringify({ ...board, items: [], truncated: false }), 'utf8')
-  const baseTrue = Buffer.byteLength(JSON.stringify({ ...board, items: [], truncated: true }), 'utf8')
-  // `truncated` 从 false(5B) 变 true(4B) 只会更小，按较大者保守留出 1B 余量
-  const envelopeBase = Math.max(baseFalse, baseTrue)
+  const envelopeBase = measureEnvelopeBytes(board)
   if (envelopeBase > maxBytes) {
     return finalizeBoundedBoard({ ...board, items: [], truncated: board.totalItems > 0 }, maxBytes)
   }
@@ -186,9 +197,7 @@ export function capBoardDual(
   postMaxBytes: number = POST_MAX_BYTES,
   respMaxBytes: number = RESPONSE_MAX_BYTES
 ): { postBoard: TodoBoard; responseBoard: TodoBoard } {
-  const baseFalse = Buffer.byteLength(JSON.stringify({ ...board, items: [], truncated: false }), 'utf8')
-  const baseTrue = Buffer.byteLength(JSON.stringify({ ...board, items: [], truncated: true }), 'utf8')
-  const envelopeBase = Math.max(baseFalse, baseTrue)
+  const envelopeBase = measureEnvelopeBytes(board)
 
   if (envelopeBase > postMaxBytes) {
     return {
@@ -219,11 +228,17 @@ export function capBoardDual(
   const postItems = postCount === board.items.length ? board.items : board.items.slice(0, postCount)
   const respItems = respCount === board.items.length ? board.items : board.items.slice(0, respCount)
 
+  const postBoard = finalizeBoundedBoard(
+    { ...board, items: postItems, totalItems: board.totalItems, truncated: postItems.length < board.totalItems },
+    postMaxBytes
+  )
+  // 常见场景广播与响应条目完全一致且未超广播上限，直接复用终检结果避免二次全量 JSON.stringify
+  if (postItems === respItems && postMaxBytes <= respMaxBytes && !postBoard.truncatedMeta) {
+    return { postBoard, responseBoard: postBoard }
+  }
+
   return {
-    postBoard: finalizeBoundedBoard(
-      { ...board, items: postItems, totalItems: board.totalItems, truncated: postItems.length < board.totalItems },
-      postMaxBytes
-    ),
+    postBoard,
     responseBoard: finalizeBoundedBoard(
       { ...board, items: respItems, totalItems: board.totalItems, truncated: respItems.length < board.totalItems },
       respMaxBytes

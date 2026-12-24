@@ -609,22 +609,111 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     })
   }
 
-  async function getVisibleItemChats(
+  async function getVisibleItemChatState(
     ledgerPath: string,
     items: TodoItem[],
-    options: { useCache?: boolean } = {}
-  ): Promise<Pick<TodoBoard, 'itemChats' | 'lastDispatches'>> {
-    const data = await read(ledgerPath, { ...options, allowCachedOnError: true }).catch(() => undefined)
-    if (!data || !Object.keys(data.items).length) return {}
+    options: { useCache?: boolean; strict?: boolean } = {}
+  ): Promise<Pick<TodoBoard, 'itemChats' | 'lastDispatches'> & { ok: boolean; entriesByItem: Record<string, Record<string, SavedChatEntry>> }> {
+    const data = await read(ledgerPath, {
+      useCache: options.useCache,
+      allowCachedOnError: !options.strict
+    }).catch(() => undefined)
+    if (!data) return { ok: false, entriesByItem: {} }
+    if (!Object.keys(data.items).length) return { ok: true, entriesByItem: {} }
     const anchors = uniqueAnchors(items)
     const liveIds = new Set(items.map((i) => i.id))
+
+    // 单趟构建「唯一原始链接 → Bot → 历史任务映射」反向索引，并记录存储原序保证等时间戳下与旧版遍历顺序完全一致
+    const deadByUrl = new Map<string, Map<string, Map<string, SavedChatEntry>>>()
+    const botFirstOrder = new Map<string, number>()
+    let scanSeq = 0
+    if (anchors.size > 0) {
+      for (const [id, botMap] of Object.entries(data.items)) {
+        if (liveIds.has(id)) continue
+        for (const [bot, entry] of Object.entries(botMap)) {
+          if (!entry.primaryUrl || !anchors.has(entry.primaryUrl)) continue
+          const orderKey = `${id}\0${bot}`
+          if (!botFirstOrder.has(orderKey)) botFirstOrder.set(orderKey, scanSeq++)
+          let byBot = deadByUrl.get(entry.primaryUrl)
+          if (!byBot) {
+            byBot = new Map()
+            deadByUrl.set(entry.primaryUrl, byBot)
+          }
+          let byId = byBot.get(bot)
+          if (!byId) {
+            byId = new Map()
+            byBot.set(bot, byId)
+          }
+          byId.set(id, entry)
+        }
+      }
+    }
+
     const itemChats: NonNullable<TodoBoard['itemChats']> = {}
     const lastDispatches: NonNullable<TodoBoard['lastDispatches']> = {}
+    const entriesByItem: Record<string, Record<string, SavedChatEntry>> = {}
     for (const item of items) {
-      const entries = Object.entries(resolveEntriesForItem(data, item, anchors, liveIds))
-      if (!entries.length) continue
-      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-      for (const [bot, entry] of entries) {
+      const direct = data.items[item.id]
+      const matched = new Map<string, { entry: SavedChatEntry; order: number }>()
+      let directOrder = -1_000_000
+      if (direct) {
+        for (const [bot, entry] of Object.entries(direct)) {
+          matched.set(bot, { entry, order: directOrder++ })
+        }
+      }
+
+      if (deadByUrl.size > 0 && item.links.length > 0) {
+        let singleHit: Map<string, Map<string, SavedChatEntry>> | undefined
+        let mergedHit: Map<string, Map<string, SavedChatEntry>> | undefined
+        let seenUrls: Set<string> | undefined
+        for (const link of item.links) {
+          if (!anchors.has(link.url)) continue
+          if (seenUrls?.has(link.url)) continue
+          const byBot = deadByUrl.get(link.url)
+          if (!byBot) continue
+          if (!singleHit && !mergedHit) {
+            singleHit = byBot
+            seenUrls = new Set([link.url])
+          } else {
+            seenUrls!.add(link.url)
+            if (!mergedHit) {
+              mergedHit = new Map()
+              for (const [bot, entries] of singleHit!) mergedHit.set(bot, new Map(entries))
+            }
+            for (const [bot, entries] of byBot) {
+              let dest = mergedHit.get(bot)
+              if (!dest) {
+                dest = new Map()
+                mergedHit.set(bot, dest)
+              }
+              for (const [oldId, entry] of entries) dest.set(oldId, entry)
+            }
+          }
+        }
+        const aliases = mergedHit ?? singleHit
+        if (aliases) {
+          for (const [bot, entries] of aliases) {
+            if (matched.has(bot)) continue
+            const id = currentAlias(entries)
+            if (id) {
+              // 保留该 Bot 在原始存储扫描中首次出现的顺序，保证 updatedAt 相同时与旧版完全等价
+              let minOrder = Number.MAX_SAFE_INTEGER
+              for (const oldId of entries.keys()) {
+                const ord = botFirstOrder.get(`${oldId}\0${bot}`)
+                if (ord !== undefined && ord < minOrder) minOrder = ord
+              }
+              matched.set(bot, { entry: data.items[id][bot], order: minOrder })
+            }
+          }
+        }
+      }
+
+      if (!matched.size) continue
+      const entries = Array.from(matched.entries())
+      entries.sort((a, b) => b[1].entry.updatedAt - a[1].entry.updatedAt || a[1].order - b[1].order)
+      for (const [bot, { entry }] of entries) {
+        entriesByItem[item.id] ??= {}
+        entriesByItem[item.id][bot] = entry
         if (!entry.chatId) continue
         itemChats[item.id] ??= {}
         itemChats[item.id][bot] = entry.chatId
@@ -634,8 +723,22 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
       }
     }
     return {
+      ok: true,
       ...(Object.keys(itemChats).length ? { itemChats } : {}),
-      ...(Object.keys(lastDispatches).length ? { lastDispatches } : {})
+      ...(Object.keys(lastDispatches).length ? { lastDispatches } : {}),
+      entriesByItem
+    }
+  }
+
+  async function getVisibleItemChats(
+    ledgerPath: string,
+    items: TodoItem[],
+    options: { useCache?: boolean } = {}
+  ): Promise<Pick<TodoBoard, 'itemChats' | 'lastDispatches'>> {
+    const { itemChats, lastDispatches } = await getVisibleItemChatState(ledgerPath, items, options)
+    return {
+      ...(itemChats ? { itemChats } : {}),
+      ...(lastDispatches ? { lastDispatches } : {})
     }
   }
 
@@ -648,6 +751,7 @@ export function createDispatchChatStore(orca: OrcaWorkerApi) {
     clearItemChat,
     getBatchSyncChat,
     setBatchSyncChat,
-    getVisibleItemChats
+    getVisibleItemChats,
+    getVisibleItemChatState
   }
 }

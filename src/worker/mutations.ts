@@ -1,4 +1,5 @@
-import { formatShortTimestampLocal, scanMarkdownLinks, type ParsedTodoDoc } from '../parser'
+import { mergeAllLinks, scanMarkdownLinks } from '../markdown-links'
+import { formatShortTimestampLocal, type ParsedTodoDoc } from '../parser'
 import type {
   TodoDeleteInput,
   TodoItem,
@@ -41,21 +42,6 @@ function validateAndNormalizeLinks(rawLinks: TodoLinkInput[] | undefined): { ok:
     }
   }
   return { ok: true, links: out }
-}
-
-function mergeAllLinks(title: string, detail: string, attachmentLinks: TodoLink[]): TodoLink[] {
-  const seen = new Set<string>()
-  const out: TodoLink[] = []
-  const push = (label: string, url: string) => {
-    if (!seen.has(url)) {
-      seen.add(url)
-      out.push({ label, url })
-    }
-  }
-  for (const l of attachmentLinks) push(l.label, l.url)
-  for (const l of scanMarkdownLinks(title)) push(l.label, l.url)
-  for (const l of scanMarkdownLinks(detail)) push(l.label, l.url)
-  return out
 }
 
 function filterNonInlineAttachments(title: string, detail: string, raw: TodoLink[] | undefined): TodoLink[] {

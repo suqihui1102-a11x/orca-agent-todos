@@ -1,4 +1,4 @@
-import { getEffectiveLocale, getStrings } from '../i18n'
+import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import { el, ICONS, svgIcon } from './dom'
 import { computeFilteredBoard, deriveBoardView } from './selectors'
 import type { AppState, FilterTab, SemanticChip } from './state'
@@ -13,19 +13,55 @@ export interface TopbarHandlers {
   onChipChange: (chip: SemanticChip) => void
   onSearchChange: (q: string) => void
   onBotFilterChange: (bot: string) => void
+  onToggleSearch?: () => void
+  onToggleQuickCapture?: () => void
+  onToggleTopbarMenu?: () => void
 }
 
-/** 持久顶栏管理器：搜索输入框 DOM 仅构建一次，永远不因外部刷新或 Toast 而丢焦点/断中文 IME */
+const TAB_DEFS: readonly { id: FilterTab; label: (s: Strings) => string }[] = [
+  { id: 'open', label: (s) => s.tabOpen },
+  { id: 'urgent', label: (s) => s.tabUrgent },
+  { id: 'doing', label: (s) => s.tabDoing },
+  { id: 'todo', label: (s) => s.tabTodo },
+  { id: 'done', label: (s) => s.tabDone }
+]
+
+/** 方向 B 极净两层顶栏：首行仅留标题、搜索图标、更多菜单与「+ 新建」胶囊，搜索筛选条与工具项按需展开 */
 export function createTopbarController(mount: HTMLElement, state: AppState, handlers: TopbarHandlers) {
   let built = false
   let builtLocale = ''
   let searchInputEl: HTMLInputElement | null = null
+  let metaWrapEl: HTMLElement | null = null
+  let metaTextEl: HTMLElement | null = null
+  let syncDotEl: HTMLElement | null = null
+  let searchToggleBtnEl: HTMLButtonElement | null = null
+  let moreBtnEl: HTMLButtonElement | null = null
+  let topbarMenuEl: HTMLElement | null = null
+  let triageBtnEl: HTMLButtonElement | null = null
+  let triageLabelEl: HTMLElement | null = null
+  let quickToggleMarkEl: HTMLElement | null = null
+  let settingsBtnEl: HTMLButtonElement | null = null
+  let navWrapEl: HTMLElement | null = null
+  let filterTrayEl: HTMLElement | null = null
+  let botFilterEl: HTMLSelectElement | null = null
+  let chipBarEl: HTMLElement | null = null
+  let chipAllEl: HTMLButtonElement | null = null
+  let chipPromisedEl: HTMLButtonElement | null = null
+  let truncHintEl: HTMLElement | null = null
+  const tabEls = new Map<FilterTab, HTMLButtonElement>()
 
   function invalidateLocale(): void {
     built = false
   }
 
   function focusSearch(): void {
+    if (!state.searchOpen) {
+      if (handlers.onToggleSearch) handlers.onToggleSearch()
+      else {
+        state.searchOpen = true
+        updateMetaAndCounts()
+      }
+    }
     if (!searchInputEl) return
     searchInputEl.focus()
     searchInputEl.select()
@@ -36,127 +72,123 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
     const locale = getEffectiveLocale(state.board?.config.language ?? 'auto', orca.locale)
     const s = getStrings(locale)
     const view = deriveBoardView(state.board)
-    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
 
-    const metaWrap = mount.querySelector<HTMLElement>('#sync-meta-wrap')
-    const metaText = mount.querySelector<HTMLElement>('#sync-meta-text')
-    if (metaWrap && metaText) {
+    if (metaWrapEl && metaTextEl) {
       const updatedShort = state.board?.updatedAt
         ? state.board.updatedAt.replace(/^\d{4}-/, '').replace(/\s*\([^)]+\)/, '')
         : '…'
-      const fileName = (state.board?.config.todoFilePath || '~/orca/TODO.md').split('/').pop() || 'TODO.md'
-      metaWrap.title = state.board?.filePath || ''
-      metaText.textContent = `${fileName} · ${updatedShort}`
+      metaWrapEl.title = state.board?.filePath || ''
+      metaTextEl.textContent = s.openSummarySubtitle(view.counts.open, updatedShort)
     }
 
-    // 专注清零只计待决策的紧急 + 普通项，自动跳过已移入「进行中」等待跟进的条目
+    if (syncDotEl) {
+      const hasError = Boolean(state.board?.error)
+      const hasWarn = Boolean(
+        !hasError && (state.board?.configWarning || state.board?.storageError || state.board?.mcpWarning)
+      )
+      syncDotEl.hidden = !hasError && !hasWarn
+      syncDotEl.classList.toggle('is-error', hasError)
+      syncDotEl.classList.toggle('is-warn', hasWarn)
+    }
+
     const triageCount = view.counts.urgent + view.counts.todo
-    const triageBtn = mount.querySelector<HTMLButtonElement>('#triage-btn')
-    if (triageBtn) {
-      const labelEl = triageBtn.querySelector<HTMLElement>('.triage-btn-label')
-      const countEl = triageBtn.querySelector<HTMLElement>('.triage-btn-count')
+    if (triageBtnEl) {
       const triageLabel = state.triageMode ? s.triageExit : s.triageEnter(triageCount)
-      triageBtn.classList.toggle('active', state.triageMode)
-      triageBtn.setAttribute('aria-pressed', String(state.triageMode))
-      triageBtn.disabled = !state.triageMode && triageCount === 0
-      triageBtn.title = `${triageLabel} (F)`
-      triageBtn.setAttribute('aria-label', `${triageLabel} (F)`)
-      if (labelEl) {
-        labelEl.textContent = triageLabel
-      }
-      if (countEl) {
-        countEl.textContent = String(triageCount)
-      }
+      triageBtnEl.classList.toggle('active', state.triageMode)
+      triageBtnEl.setAttribute('aria-pressed', String(state.triageMode))
+      triageBtnEl.disabled = !state.triageMode && triageCount === 0
+      triageBtnEl.title = `${triageLabel} (F)`
+      triageBtnEl.setAttribute('aria-label', `${triageLabel} (F)`)
+      if (triageLabelEl) triageLabelEl.textContent = triageLabel
     }
 
-    const settingsBtn = mount.querySelector<HTMLButtonElement>('#settings-btn')
-    if (settingsBtn) {
-      settingsBtn.disabled = !state.board
-      settingsBtn.classList.toggle('active', state.settingsOpen)
+    if (quickToggleMarkEl) {
+      quickToggleMarkEl.textContent = state.quickCaptureOpen ? '✓' : ''
     }
 
-    const navWrap = mount.querySelector<HTMLElement>('#topbar-nav-wrap')
-    if (navWrap) {
-      navWrap.hidden = state.triageMode
+    if (settingsBtnEl) {
+      settingsBtnEl.disabled = !state.board
+      settingsBtnEl.classList.toggle('active', state.settingsOpen)
     }
 
-    // 五个 Tab 显示当前搜索与 Bot 过滤下的实时命中数
-    for (const id of ['open', 'urgent', 'doing', 'todo', 'done'] as const) {
-      const btn = mount.querySelector<HTMLElement>(`button[data-tab="${id}"]`)
-      const badge = mount.querySelector<HTMLElement>(`span[data-count="${id}"]`)
-      if (btn) {
-        btn.classList.toggle('active', state.tab === id)
-        btn.setAttribute('aria-selected', String(state.tab === id))
-        btn.classList.toggle('urgent-tab', id === 'urgent' && filtered.counts.urgent > 0)
-        btn.classList.toggle('doing-tab', id === 'doing' && filtered.counts.doing > 0)
-      }
-      if (badge) badge.textContent = String(filtered.counts[id])
+    const hasActiveFilter = Boolean(state.search.trim() || state.botFilter !== 'all' || state.semanticChip !== 'all')
+    if (searchToggleBtnEl) {
+      searchToggleBtnEl.hidden = state.triageMode || state.settingsOpen
+      searchToggleBtnEl.classList.toggle('active', state.searchOpen)
+      searchToggleBtnEl.classList.toggle('has-filter', hasActiveFilter)
+      searchToggleBtnEl.setAttribute('aria-expanded', String(state.searchOpen || hasActiveFilter))
+    }
+
+    if (moreBtnEl && topbarMenuEl) {
+      moreBtnEl.classList.toggle('active', state.topbarMenuOpen)
+      moreBtnEl.setAttribute('aria-expanded', String(state.topbarMenuOpen))
+      topbarMenuEl.hidden = !state.topbarMenuOpen
+    }
+
+    const hideNav = state.triageMode || state.settingsOpen
+    if (navWrapEl) {
+      navWrapEl.hidden = hideNav
+    }
+    if (hideNav) return
+
+    const filtered = computeFilteredBoard(view, state.search, state.botFilter)
+
+    for (const def of TAB_DEFS) {
+      const btn = tabEls.get(def.id)
+      if (!btn) continue
+      const cnt = filtered.counts[def.id]
+      btn.classList.toggle('active', state.tab === def.id)
+      btn.setAttribute('aria-selected', String(state.tab === def.id))
+      btn.setAttribute('data-count', String(cnt))
+      btn.setAttribute('aria-label', `${def.label(s)} (${cnt})`)
+      btn.title = `${def.label(s)} · ${cnt}`
+    }
+
+    if (filterTrayEl) {
+      filterTrayEl.hidden = !state.searchOpen && !hasActiveFilter
     }
 
     if (searchInputEl && searchInputEl.value !== state.search && document.activeElement !== searchInputEl) {
       searchInputEl.value = state.search
     }
 
-    const botFilter = mount.querySelector<HTMLSelectElement>('#bot-filter-select')
-    if (botFilter) {
+    if (botFilterEl) {
       const desiredValues = ['all', ...view.filterBots, 'none']
-      const existingValues = Array.from(botFilter.options).map((o) => o.value)
+      const existingValues = Array.from(botFilterEl.options ?? []).map((o) => o.value)
       if (desiredValues.join('\0') !== existingValues.join('\0')) {
-        botFilter.replaceChildren()
-        botFilter.append(el('option', { value: 'all' }, s.allBots))
-        for (const b of view.filterBots) botFilter.append(el('option', { value: b }, b))
-        botFilter.append(el('option', { value: 'none' }, s.unassignedBot))
+        botFilterEl.replaceChildren()
+        botFilterEl.append(el('option', { value: 'all' }, s.allBots))
+        for (const b of view.filterBots) botFilterEl.append(el('option', { value: b }, b))
+        botFilterEl.append(el('option', { value: 'none' }, s.unassignedBot))
       }
       if (!desiredValues.includes(state.botFilter)) state.botFilter = 'all'
-      botFilter.value = state.botFilter
+      botFilterEl.value = state.botFilter
     }
 
-    // 语义切片条：严格按当前 Tab 计算「已承诺/催办」命中数，避免在紧急 Tab 误显示普通区的计数
-    const chipBar = mount.querySelector<HTMLElement>('#semantic-bar')
-    if (chipBar) {
-      const tabPromisedCount =
-        state.tab === 'urgent'
-          ? filtered.promisedCounts.urgent
-          : state.tab === 'doing'
-            ? filtered.promisedCounts.doing
-            : state.tab === 'todo'
-              ? filtered.promisedCounts.todo
-              : state.tab === 'open'
-                ? filtered.promisedCounts.open
-                : 0
-      const showChips = !state.triageMode && state.tab !== 'done' && tabPromisedCount > 0
-      const showTruncNotice = Boolean(!state.triageMode && state.board?.truncated && state.search.trim())
-      if (!state.triageMode && !showChips && state.semanticChip !== 'all') {
+    if (chipBarEl) {
+      const tabPromisedCount = state.tab === 'done' ? 0 : filtered.promisedCounts[state.tab]
+      const showChips = state.tab !== 'done' && tabPromisedCount > 0
+      const showTruncNotice = Boolean(state.board?.truncated && state.search.trim())
+      if (!showChips && state.semanticChip !== 'all') {
         state.semanticChip = 'all'
       }
-      chipBar.hidden = !showChips && !showTruncNotice
-      const chipAll = chipBar.querySelector<HTMLButtonElement>('button[data-chip="all"]')
-      const chipPromised = chipBar.querySelector<HTMLButtonElement>('button[data-chip="promised"]')
-      const truncHint = chipBar.querySelector<HTMLElement>('#search-trunc-hint')
-      if (chipAll && chipPromised) {
-        chipAll.hidden = !showChips
-        chipPromised.hidden = !showChips
+      chipBarEl.hidden = !showChips && !showTruncNotice
+      if (chipAllEl && chipPromisedEl) {
+        chipAllEl.hidden = !showChips
+        chipPromisedEl.hidden = !showChips
         if (showChips) {
-          const baseCount =
-            state.tab === 'urgent'
-              ? filtered.counts.urgent
-              : state.tab === 'doing'
-                ? filtered.counts.doing
-                : state.tab === 'todo'
-                  ? filtered.counts.todo
-                  : filtered.counts.open
-          chipAll.textContent = s.chipAll(baseCount)
-          chipAll.classList.toggle('active', state.semanticChip === 'all')
-          chipAll.setAttribute('aria-pressed', String(state.semanticChip === 'all'))
-          chipPromised.textContent = s.chipPromised(tabPromisedCount)
-          chipPromised.classList.toggle('active', state.semanticChip === 'promised')
-          chipPromised.setAttribute('aria-pressed', String(state.semanticChip === 'promised'))
+          chipAllEl.textContent = s.chipAll(filtered.counts[state.tab])
+          chipAllEl.classList.toggle('active', state.semanticChip === 'all')
+          chipAllEl.setAttribute('aria-pressed', String(state.semanticChip === 'all'))
+          chipPromisedEl.textContent = s.chipPromised(tabPromisedCount)
+          chipPromisedEl.classList.toggle('active', state.semanticChip === 'promised')
+          chipPromisedEl.setAttribute('aria-pressed', String(state.semanticChip === 'promised'))
         }
       }
-      if (truncHint) {
-        truncHint.hidden = !showTruncNotice
+      if (truncHintEl) {
+        truncHintEl.hidden = !showTruncNotice
         if (showTruncNotice && state.board) {
-          truncHint.textContent = s.searchTruncatedScope(state.board.items.length, state.board.totalItems)
+          truncHintEl.textContent = s.searchTruncatedScope(state.board.items.length, state.board.totalItems)
         }
       }
     }
@@ -170,75 +202,174 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
     }
     built = true
     builtLocale = localeKey
+    tabEls.clear()
     const s = getStrings(localeKey)
 
     const topbar = el('header', { class: 'topbar' })
     const topRow = el('div', { class: 'topbar-row' })
 
+    syncDotEl = el('span', { class: 'sync-dot', hidden: true })
+    metaTextEl = el('span', { class: 'sync-meta-text', id: 'sync-meta-text' }, '…')
+    metaWrapEl = el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, syncDotEl, metaTextEl)
+
     const brand = el(
       'div',
       { class: 'brand' },
-      el('div', { class: 'brand-icon' }, svgIcon(ICONS.flag, 14)),
-      el(
-        'div',
-        { class: 'brand-text' },
-        el('h1', { class: 'brand-title' }, s.appTitle),
-        el('div', { class: 'sync-meta', id: 'sync-meta-wrap' }, el('span', { class: 'sync-dot' }), el('span', { class: 'sync-meta-text', id: 'sync-meta-text' }, '…'))
-      )
+      el('div', { class: 'brand-text' }, el('h1', { class: 'brand-title' }, s.appTitle), metaWrapEl)
     )
 
-    const triageBtn = el(
+    searchToggleBtnEl = el(
       'button',
-      { id: 'triage-btn', class: 'btn btn-triage', type: 'button', title: `${s.triageEnter(0)} (F)`, 'aria-label': `${s.triageEnter(0)} (F)` },
-      svgIcon(ICONS.spark, 12),
-      el('span', { class: 'triage-btn-label' }, s.triageEnter(0)),
-      el('span', { class: 'triage-btn-count', 'aria-hidden': 'true' }, '0')
+      {
+        id: 'search-toggle-btn',
+        class: 'btn-icon topbar-quiet-btn',
+        type: 'button',
+        title: s.searchToggleTip,
+        'aria-label': s.searchToggleTip,
+        'aria-expanded': 'false'
+      },
+      svgIcon(ICONS.search, 14)
     )
-    triageBtn.addEventListener('click', handlers.onToggleTriage)
+    searchToggleBtnEl.addEventListener('click', () => {
+      if (handlers.onToggleSearch) {
+        handlers.onToggleSearch()
+      } else {
+        state.searchOpen = !state.searchOpen
+        updateMetaAndCounts()
+      }
+      if (state.searchOpen) {
+        searchInputEl?.focus()
+      }
+    })
 
-    const addBtn = el('button', { id: 'new-btn', class: 'btn btn-primary', type: 'button', title: `${s.newBtn} (C)` }, svgIcon(ICONS.plus, 13), s.newBtn)
+    const moreWrap = el('div', { class: 'topbar-menu-wrap' })
+    moreBtnEl = el(
+      'button',
+      {
+        id: 'topbar-more-btn',
+        class: 'btn-icon topbar-quiet-btn',
+        type: 'button',
+        title: s.moreMenuTip,
+        'aria-label': s.moreMenuTip,
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false'
+      },
+      svgIcon(ICONS.dots, 14)
+    )
+    moreBtnEl.addEventListener('click', (e) => {
+      e.stopPropagation()
+      if (handlers.onToggleTopbarMenu) handlers.onToggleTopbarMenu()
+      else {
+        state.topbarMenuOpen = !state.topbarMenuOpen
+        updateMetaAndCounts()
+      }
+    })
+
+    const closeMenuAfter = (fn: () => void) => () => {
+      state.topbarMenuOpen = false
+      updateMetaAndCounts()
+      fn()
+    }
+
+    triageLabelEl = el('span', undefined, s.triageEnter(0))
+    triageBtnEl = el(
+      'button',
+      {
+        id: 'triage-btn',
+        class: 'menu-item',
+        type: 'button',
+        role: 'menuitem',
+        title: `${s.triageEnter(0)} (F)`,
+        'aria-label': `${s.triageEnter(0)} (F)`
+      },
+      svgIcon(ICONS.spark, 13),
+      triageLabelEl
+    )
+    triageBtnEl.addEventListener('click', closeMenuAfter(handlers.onToggleTriage))
+
+    quickToggleMarkEl = el('span', { class: 'menu-check' }, '')
+    const quickToggleBtn = el(
+      'button',
+      {
+        id: 'quick-capture-toggle-btn',
+        class: 'menu-item',
+        type: 'button',
+        role: 'menuitem'
+      },
+      svgIcon(ICONS.plus, 13),
+      el('span', { class: 'menu-item-grow' }, s.quickCaptureToggle),
+      quickToggleMarkEl
+    )
+    quickToggleBtn.addEventListener(
+      'click',
+      closeMenuAfter(() => {
+        if (handlers.onToggleQuickCapture) handlers.onToggleQuickCapture()
+      })
+    )
+
+    const refreshBtn = el(
+      'button',
+      { class: 'menu-item', type: 'button', role: 'menuitem', title: s.refreshTip, 'aria-label': s.refreshTip },
+      svgIcon(ICONS.refresh, 13),
+      el('span', undefined, s.refreshTip)
+    )
+    refreshBtn.addEventListener('click', closeMenuAfter(handlers.onRefresh))
+
+    const openFileBtn = el(
+      'button',
+      { class: 'menu-item', type: 'button', role: 'menuitem', title: s.openFileTip, 'aria-label': s.openFileTip },
+      svgIcon(ICONS.file, 13),
+      el('span', undefined, s.openFileTip)
+    )
+    openFileBtn.addEventListener('click', closeMenuAfter(handlers.onOpenFile))
+
+    settingsBtnEl = el(
+      'button',
+      { id: 'settings-btn', class: 'menu-item', type: 'button', role: 'menuitem', title: s.settingsTip, 'aria-label': s.settingsTip },
+      svgIcon(ICONS.settings, 13),
+      el('span', undefined, s.settingsTitle)
+    )
+    settingsBtnEl.addEventListener('click', closeMenuAfter(handlers.onToggleSettings))
+
+    topbarMenuEl = el(
+      'div',
+      { class: 'topbar-menu', id: 'topbar-menu', role: 'menu', hidden: true },
+      triageBtnEl,
+      quickToggleBtn,
+      refreshBtn,
+      openFileBtn,
+      el('div', { class: 'menu-divider', role: 'separator' }),
+      settingsBtnEl
+    )
+    topbarMenuEl.addEventListener('click', (e) => e.stopPropagation())
+    moreWrap.append(moreBtnEl, topbarMenuEl)
+
+    const addBtn = el(
+      'button',
+      { id: 'new-btn', class: 'btn btn-primary new-pill-btn', type: 'button', title: `${s.newBtn} (C)` },
+      svgIcon(ICONS.plus, 12),
+      el('span', { class: 'new-btn-label' }, s.newBtn)
+    )
     addBtn.addEventListener('click', handlers.onNew)
 
-    const refreshBtn = el('button', { class: 'btn-icon', type: 'button', title: s.refreshTip, 'aria-label': s.refreshTip }, svgIcon(ICONS.refresh, 14))
-    refreshBtn.addEventListener('click', handlers.onRefresh)
-
-    const openFileBtn = el('button', { class: 'btn-icon', type: 'button', title: s.openFileTip, 'aria-label': s.openFileTip }, svgIcon(ICONS.file, 14))
-    openFileBtn.addEventListener('click', handlers.onOpenFile)
-
-    const settingsBtn = el(
-      'button',
-      { id: 'settings-btn', class: 'btn-icon', type: 'button', title: s.settingsTip, 'aria-label': s.settingsTip },
-      svgIcon(ICONS.settings, 14)
-    )
-    settingsBtn.addEventListener('click', handlers.onToggleSettings)
-
-    topRow.append(brand, el('div', { class: 'topbar-actions' }, triageBtn, addBtn, refreshBtn, openFileBtn, settingsBtn))
+    topRow.append(brand, el('div', { class: 'topbar-actions' }, searchToggleBtnEl, moreWrap, addBtn))
     topbar.append(topRow)
 
-    const navWrap = el('div', { id: 'topbar-nav-wrap' })
+    navWrapEl = el('div', { id: 'topbar-nav-wrap' })
     const tabs = el('nav', { class: 'tabs', id: 'tabs-nav', role: 'tablist' })
-    for (const id of ['open', 'urgent', 'doing', 'todo', 'done'] as const) {
-      const label =
-        id === 'open'
-          ? s.tabOpen
-          : id === 'urgent'
-            ? s.tabUrgent
-            : id === 'doing'
-              ? s.tabDoing
-              : id === 'todo'
-                ? s.tabTodo
-                : s.tabDone
+    for (const def of TAB_DEFS) {
       const btn = el(
         'button',
-        { class: 'tab', 'data-tab': id, type: 'button', role: 'tab' },
-        el('span', { class: 'tab-label' }, label),
-        el('span', { class: 'tab-count', 'data-count': id }, '0')
+        { class: 'tab', 'data-tab': def.id, type: 'button', role: 'tab' },
+        el('span', { class: 'tab-label' }, def.label(s))
       )
-      btn.addEventListener('click', () => handlers.onTabChange(id))
+      btn.addEventListener('click', () => handlers.onTabChange(def.id))
+      tabEls.set(def.id, btn)
       tabs.append(btn)
     }
-    navWrap.append(tabs)
+    navWrapEl.append(tabs)
 
+    filterTrayEl = el('div', { class: 'filter-tray', id: 'filter-tray', hidden: true })
     const toolbar = el('div', { class: 'toolbar' })
     const searchWrap = el('div', { class: 'search-wrap' }, el('span', { class: 'search-icon' }, svgIcon(ICONS.search, 13)))
     searchInputEl = el('input', {
@@ -259,24 +390,31 @@ export function createTopbarController(mount: HTMLElement, state: AppState, hand
       if (composing) return
       handlers.onSearchChange(searchInputEl?.value ?? '')
     })
+    searchInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !searchInputEl?.value && state.botFilter === 'all' && state.semanticChip === 'all') {
+        state.searchOpen = false
+        updateMetaAndCounts()
+      }
+    })
     searchWrap.append(searchInputEl)
 
-    const botFilter = el('select', { class: 'bot-select', id: 'bot-filter-select', 'aria-label': s.allBots })
-    botFilter.addEventListener('change', () => handlers.onBotFilterChange(botFilter.value))
+    botFilterEl = el('select', { class: 'bot-select', id: 'bot-filter-select', 'aria-label': s.allBots })
+    botFilterEl.addEventListener('change', () => handlers.onBotFilterChange(botFilterEl!.value))
 
-    toolbar.append(searchWrap, botFilter)
-    navWrap.append(toolbar)
+    toolbar.append(searchWrap, botFilterEl)
+    filterTrayEl.append(toolbar)
 
-    const chipBar = el('div', { class: 'semantic-bar', id: 'semantic-bar', hidden: true })
-    const chipAll = el('button', { class: 'sem-chip active', 'data-chip': 'all', type: 'button' }, s.chipAll(0))
-    chipAll.addEventListener('click', () => handlers.onChipChange('all'))
-    const chipPromised = el('button', { class: 'sem-chip', 'data-chip': 'promised', type: 'button' }, s.chipPromised(0))
-    chipPromised.addEventListener('click', () => handlers.onChipChange('promised'))
-    const truncHint = el('span', { class: 'search-trunc-hint', id: 'search-trunc-hint', hidden: true })
-    chipBar.append(chipAll, chipPromised, truncHint)
-    navWrap.append(chipBar)
+    chipBarEl = el('div', { class: 'semantic-bar', id: 'semantic-bar', hidden: true })
+    chipAllEl = el('button', { class: 'sem-chip active', 'data-chip': 'all', type: 'button' }, s.chipAll(0))
+    chipAllEl.addEventListener('click', () => handlers.onChipChange('all'))
+    chipPromisedEl = el('button', { class: 'sem-chip', 'data-chip': 'promised', type: 'button' }, s.chipPromised(0))
+    chipPromisedEl.addEventListener('click', () => handlers.onChipChange('promised'))
+    truncHintEl = el('span', { class: 'search-trunc-hint', id: 'search-trunc-hint', hidden: true })
+    chipBarEl.append(chipAllEl, chipPromisedEl, truncHintEl)
+    filterTrayEl.append(chipBarEl)
 
-    topbar.append(navWrap)
+    navWrapEl.append(filterTrayEl)
+    topbar.append(navWrapEl)
     mount.replaceChildren(topbar)
     updateMetaAndCounts()
   }

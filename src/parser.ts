@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { scanMarkdownLinks } from './markdown-links'
+import { mergeAllLinks, scanMarkdownLinks } from './markdown-links'
 import type { ResolvedLocale, TodoItem, TodoLink, TodoSection } from './protocol'
 
 export { scanMarkdownLinks } from './markdown-links'
@@ -133,21 +133,6 @@ function extractLinksFromTail(line: string): { body: string; links: TodoLink[] }
     }
   }
   return { body: line.trim(), links: [] }
-}
-
-function collectAllLinks(title: string, detail: string, tailLinks: TodoLink[]): TodoLink[] {
-  const seen = new Set<string>()
-  const out: TodoLink[] = []
-  const push = (label: string, url: string) => {
-    if (!seen.has(url)) {
-      seen.add(url)
-      out.push({ label, url })
-    }
-  }
-  for (const l of tailLinks) push(l.label, l.url)
-  for (const l of scanMarkdownLinks(title)) push(l.label, l.url)
-  for (const l of scanMarkdownLinks(detail)) push(l.label, l.url)
-  return out
 }
 
 /** 仅匹配带显式分隔符的约定委派标记，绝不误伤 `fix assignment` / `don't reassign Bob` */
@@ -350,7 +335,7 @@ export function parseTodoMarkdown(markdown: string, fallbackStyle: DocStyle = 'e
     const detail = d.detailLines.join('\n')
     const note = d.noteLines.join('\n')
     const attachmentLinks = d.tailLinks.map((l) => ({ label: l.label, url: l.url }))
-    const allLinks = collectAllLinks(d.title, detail, attachmentLinks)
+    const allLinks = mergeAllLinks(d.title, detail, attachmentLinks)
     const base: Omit<TodoItem, 'id' | 'rev'> = {
       section: d.section,
       checked: d.checked,

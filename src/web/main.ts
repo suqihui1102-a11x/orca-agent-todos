@@ -72,7 +72,7 @@ boardCtrl = createBoardController(boardMount, dockMount, state, {
       onForceOverwrite: actions.forceOverwriteLatest
     },
     onOpenExternal: (url) => void actions.openExternalSafe(url),
-    onToggle: (item, boundPath) => void actions.toggleItem(item, boundPath),
+    onToggle: (item, boundPath, fromInboxSync) => void actions.toggleItem(item, boundPath, fromInboxSync),
     onToggleExpand: actions.toggleExpand,
     onToggleMenu: actions.toggleMenu,
     onSelectActive: actions.selectActive,
@@ -125,15 +125,26 @@ topbar = createTopbarController(topbarMount, state, {
   onTabChange: actions.setTab,
   onChipChange: actions.setSemanticChip,
   onSearchChange: actions.setSearch,
-  onBotFilterChange: actions.setBotFilter
+  onBotFilterChange: actions.setBotFilter,
+  onToggleSearch: actions.toggleSearchOpen,
+  onToggleQuickCapture: () => {
+    actions.toggleQuickCapture()
+    if (state.quickCaptureOpen) quickCapture.focus()
+  },
+  onToggleTopbarMenu: actions.toggleTopbarMenu
 })
 
-// 点击空白处收起 `⋯` 更多菜单
+// 点击空白处收起顶部「⋯」菜单与卡片菜单，鼠标点击任务区时保持底部键盘动作坞安静退场
 document.addEventListener('click', (e) => {
-  if (!state.menuOpenId) return
   const target = e.target as HTMLElement | null
-  if (!target?.closest('.row-menu, .menu-trigger')) {
+  if (state.topbarMenuOpen && !target?.closest('.topbar-menu-wrap')) {
+    actions.closeTopbarMenu()
+  }
+  if (state.menuOpenId && !target?.closest('.row-menu, .menu-trigger')) {
     actions.closeMenu()
+  }
+  if (state.keyboardNavActive && !target?.closest('.action-dock')) {
+    actions.setKeyboardNavActive(false)
   }
 })
 
@@ -147,6 +158,11 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (inEditable) {
       target?.blur()
+      return
+    }
+    if (state.topbarMenuOpen) {
+      e.preventDefault()
+      actions.closeTopbarMenu()
       return
     }
     if (state.menuOpenId) {
@@ -178,6 +194,16 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault()
       state.expandedId = null
       renderBoard()
+      return
+    }
+    if (state.keyboardNavActive) {
+      e.preventDefault()
+      actions.setKeyboardNavActive(false)
+      return
+    }
+    if (state.searchOpen && !state.search && state.botFilter === 'all' && state.semanticChip === 'all') {
+      e.preventDefault()
+      actions.toggleSearchOpen()
     }
     return
   }
