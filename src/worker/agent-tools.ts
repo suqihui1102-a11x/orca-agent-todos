@@ -27,6 +27,7 @@ const filters: Record<string, Schema> = {
 const write = { ledgerId: nonempty, requestId: nonempty }
 const edit = { ...write, id: nonempty, expectedRev: nonempty }
 const prefix = 'Agent Todos (agent-todos) · TODO 待办 — '
+export const addGuidance = 'Add only tasks with a clear action. Skip placeholders based solely on bare @mentions or greetings.'
 
 export const agentTools = [
   {
@@ -46,7 +47,7 @@ export const agentTools = [
   },
   {
     name: 'agent_todos_add',
-    description: prefix + 'Add up to 20 tasks with deduplication. 记下或批量新增待办，自动查重，重试用相同 requestId。',
+    description: prefix + 'Add up to 20 tasks with deduplication. ' + addGuidance + ' 仅新增有明确动作的待办，勿凭裸 @ 或寒暄占位。自动查重，重试用相同 requestId。',
     inputSchema: object({ ...write, items: {
       type: 'array', minItems: 1, maxItems: 20,
       items: object({ ...fields, section: { type: 'string', enum: ['urgent', 'doing', 'todo'] }, links }, ['title'])
@@ -147,6 +148,12 @@ function listItems(name: string, args: Args, { ledgerId, doc }: Ledger): ToolRes
   }
 }
 
+function isBareMentionTitle(title: string): boolean {
+  // 无分隔符时只识别短汉字姓名，避免把紧随其后的整句动作吞掉。
+  const rest = title.replace(/<at(?:\s[^<>]*?)?(?:\/>|>[^<>]*<\/at>)|@[\p{Script=Latin}\p{M}\p{N}_.-]+|@\p{Script=Han}{1,4}/gu, '')
+  return rest !== title && /^[\s\p{P}]*$/u.test(rest)
+}
+
 async function addItems(args: Args, { doc, commit }: Ledger, receiptBudget: number): Promise<ToolResult> {
   const index = createDedupeIndex(doc.items)
   const added: TodoItem[] = []
@@ -158,6 +165,10 @@ async function addItems(args: Args, { doc, commit }: Ledger, receiptBudget: numb
       message: `items[${i}].links[${outcome.invalidLinkIndex}].url: ${outcome.error}`
     }
     const candidate = outcome.items[0]
+    if (isBareMentionTitle(candidate.title)) return {
+      ok: false, code: 'INVALID_ARGUMENTS',
+      message: `items[${i}].title: expected an actionable task title, got only @mentions`
+    }
     candidate.id = 'td_new_' + added.length
     const found = index.match(candidate)
     matches.push(found)

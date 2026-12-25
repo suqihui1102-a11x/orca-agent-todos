@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { agentTools, isReadOnlyTool, type ToolResult } from './agent-tools'
+import { addGuidance, agentTools, isReadOnlyTool, type ToolResult } from './agent-tools'
 
 const versions = ['2025-06-18', '2025-03-26', '2024-11-05']
 const maxBytes = 256 * 1024
@@ -40,7 +40,7 @@ async function rpc(input: unknown, res: ServerResponse, callTool: CallTool, budg
         protocolVersion: versions.find((v) => v === args.protocolVersion) ?? versions[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'agent-todos', version: '0.7.2' },
-        instructions: 'Agent Todos / 待办: List or search first. Use ledgerId, the latest rev as expectedRev, and a unique requestId per write. Retry only identical requests. Owner notes are read-only.'
+        instructions: 'Agent Todos / 待办: List or search first. Use ledgerId, the latest rev as expectedRev, and a unique requestId per write. Retry only identical requests. Owner notes are read-only. ' + addGuidance
       }
       break
     case 'ping':

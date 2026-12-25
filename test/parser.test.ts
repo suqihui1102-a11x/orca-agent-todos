@@ -7,6 +7,14 @@ test('expands ~ paths cleanly across home directories', () => {
   assert.equal(expandUserPath('/var/data/TODO.md', '/home/alice'), '/var/data/TODO.md')
 })
 
+test('round-trips handwritten tasks even when the title contains only mentions', () => {
+  const titles = ['@alice @bob', '@张三、@李四！', 'Reply to @alice']
+  const doc = parseTodoMarkdown('## Todo\n' + titles.map((title) => '- [ ] **' + title + '**\n').join(''), 'en')
+  assert.deepEqual(doc.items.map((item) => item.title), titles)
+  const written = serializeTodoMarkdown(doc.items, doc.updatedAt, 'en', doc)
+  assert.deepEqual(parseTodoMarkdown(written, 'en').items.map((item) => item.title), titles)
+})
+
 test('round-trips both English and Chinese TODO Markdown without losing links, bots, or notes', () => {
   const enDoc = `# Work Todo Ledger (Agent Todos)
 
