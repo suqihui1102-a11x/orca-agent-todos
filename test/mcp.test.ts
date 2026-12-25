@@ -132,6 +132,7 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
       assert.equal(result.protocolVersion, protocolVersion === 'unknown' ? '2025-06-18' : protocolVersion)
       assert.deepEqual(result.serverInfo, { name: 'agent-todos', version: '0.7.2' })
       assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
+      assert.match(result.instructions, /clear action.*@mentions.*greetings/)
     }
     const notice = await http(port, initialized)
     assert.equal(notice.status, 202)
@@ -141,6 +142,8 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
     assert.equal(replies.length, 2)
     assert.deepEqual(replies[0], { jsonrpc: '2.0', id: 0, result: {} })
     assert.equal(replies[1].result.tools.length, 6)
+    const addTool = replies[1].result.tools.find((tool: { name: string }) => tool.name === 'agent_todos_add')
+    assert.match(addTool.description, /clear action.*@mentions.*greetings/)
     assert.equal((await call('list')).code, 'ACCESS_DENIED')
     await ctrl.handleSaveSettings({ agentAccess: 'read' })
     const { ledgerId } = await call('list')
@@ -437,6 +440,31 @@ test('batch add remaps existing duplicate, already_done and needs_review receipt
     const board = await ctrl.handleLoad()
     assert.equal(board.items.find((i) => i.checked)?.id, open.id)
     assert.deepEqual(board.itemChats, { [open.id]: { bot: 'done' }, [done.id]: { bot: 'open' } })
+  } finally {
+    cleanup()
+  }
+})
+
+test('MCP add rejects bare mentions atomically and accepts actions with mentions', async () => {
+  const { ctrl, file, cleanup } = fixture()
+  try {
+    const original = '## Todo\n- [ ] **Keep**\n'
+    writeFileSync(file, original)
+    const { ledgerId } = await ctrl.callAgentTool('agent_todos_list', {})
+    const action = { title: 'Reply to @alice about release timeline' }
+    for (const title of ['@alice @bob', '<at id="1">Alice</at>', '<at id="1"/>', '@张三、@李四！', '@Renée, @bob-2']) {
+      const result = await ctrl.callAgentTool('agent_todos_add', {
+        ledgerId, requestId: 'invalid-' + title, items: [action, { title }]
+      })
+      assert.equal(result.code, 'INVALID_ARGUMENTS')
+      assert.match(String(result.message), /^items\[1\]\.title:/)
+      assert.equal(readFileSync(file, 'utf8'), original)
+    }
+    const items = [action, { title: '排查 @张三 反馈的接口超时' }, { title: '@张三请确认排期' },
+      { title: '<at id="1" /> please review the draft' }]
+    const { results } = await ctrl.callAgentTool('agent_todos_add', { ledgerId, requestId: 'actions', items })
+    assert.deepEqual((results as { status: string }[]).map((r) => r.status), items.map(() => 'created'))
+    for (const { title } of items) assert.ok(readFileSync(file, 'utf8').includes(title))
   } finally {
     cleanup()
   }
