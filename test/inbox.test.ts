@@ -1,3 +1,5 @@
+import { mock } from 'node:test'
+import type { BoardPatch } from '../src/board-patch'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +11,7 @@ import { createTodoController } from '../src/worker/controller'
 import { hashText } from '../src/worker/disk'
 
 function makeHost(settings: Record<string, unknown>, storage: Record<string, unknown> = {}) {
-  const posted: TodoBoard[] = []
+  const posted: (TodoBoard | BoardPatch)[] = []
   const storageListeners: (() => void)[] = []
   const emitStorageChange = () => {
     for (const fn of storageListeners) fn()
@@ -45,7 +47,7 @@ function makeHost(settings: Record<string, unknown>, storage: Record<string, unk
       }
     },
     panels: {
-      post(_event: string, data: TodoBoard) {
+      post(_event: string, data: TodoBoard | BoardPatch) {
         posted.push(data)
       },
       open() {}
@@ -213,6 +215,7 @@ test('inboxAutoComplete respects startup baseline, auto-completes newly finished
     {
       number: 11,
       title: '进行中任务',
+      closeNote: '',
       status: 'working',
       owner: { name: 'code-reviewer' },
       chat: { id: 'c2', kind: 'chat' },
@@ -610,7 +613,7 @@ test('switching ledgers clears cache, blocks cross-ledger URL leak, and discards
     pollIntervalSec: 60
   })
 
-  let releaseSlowFetch: (() => void) | null = null
+  let releaseSlowFetch!: () => void
   let delayNextFetch = false
 
   const ctrl = createTodoController(
@@ -657,7 +660,7 @@ test('switching ledgers clears cache, blocks cross-ledger URL leak, and discards
     await ctrl.onSettingsChangedExternal()
 
     // 放行台账 A 的迟到响应
-    releaseSlowFetch?.()
+    releaseSlowFetch()
     await staleSync
 
     const boardB = await ctrl.handleLoad({ force: false })
@@ -1314,13 +1317,166 @@ test('removing an active item, stale TTL cache after CLI error, or deleting acti
     const afterDelete = await ctrl.handleLoad({ force: false })
     assert.equal(afterDelete.items.find((i) => i.title === '同种子删除项')!.checked, false, '删除活跃同种子待办后不得将活跃标记遗留给顶替 ID 的存量 done 兄弟项')
 
-    // 场景 3：先将 #202 恢复为 done 但强制拉取失败，随后在 15s TTL 内非强制轮询不得复用失败缓存自动结项
+    // 场景 3：先将 #202 恢复为 done 但强制拉取失败，随后在 30s TTL 内非强制轮询不得复用失败缓存自动结项
     botAItems = [botAItems[0], { number: 202, title: '进行中子项', status: 'done', owner: { name: 'bot-a' }, chat: { id: 'c-a', kind: 'chat' }, updatedAt: 200 }]
     failA = true
     await ctrl.syncInbox(true)
     await ctrl.syncInbox(false)
     const afterStaleTtl = await ctrl.handleLoad({ force: false })
     assert.equal(afterStaleTtl.items[0].checked, false, 'CLI 失败后 TTL 内非强制轮询仍须重新拉取成功，不得凭旧缓存自动结项')
+  } finally {
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('面板活动与自动结项分别控制轮询，隐藏仍能结项，过期心跳不会常驻', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inbox-activity-'))
+  const file = join(dir, 'TODO.md')
+  const idle = () => new Promise<void>(resolve => setImmediate(resolve))
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 0, 1) })
+  try {
+    for (const auto of [false, true]) {
+      writeFileSync(file, [
+        '## 🔵 进行中 / 跟进中',
+        '- [ ] **进行中** · 建议交 `active`',
+        '## 🟡 普通待办',
+        '- [ ] **旧建议** · 建议交 `old`',
+        '- [ ] **已绑定**'
+      ].join('\n'))
+      const { orca, storage, emitStorageChange } = makeHost({ todoFilePath: file, inboxAutoComplete: auto, pollIntervalSec: 120 })
+      const calls: string[] = []
+      let status = 'working'
+      const ctrl = createTodoController(orca, async args => {
+        const bot = args[args.indexOf('--bot') + 1]
+        if (args[1] === 'item') calls.push(bot)
+        const result = args[1] === 'list'
+          ? { bots: ['old', 'active', 'bound'].map(name => ({ name })) }
+          : { botName: bot, items: [{ number: 1, title: 'linked', status, chatId: 'saved' }] }
+        return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+      }, { enableInboxSync: true })
+      try {
+        const board = await ctrl.handleLoad()
+        await idle()
+        assert.deepEqual(calls, auto ? ['active'] : [])
+        const bound = board.items[2]
+        storage['dispatchChats:' + hashText(board.filePath).slice(0, 16)] = {
+          items: { [bound.id]: { bound: { chatId: 'saved', updatedAt: 1 } } }
+        }
+        emitStorageChange()
+        calls.length = 0
+        await ctrl.setPanelActive('first', true)
+        await idle()
+        assert.deepEqual(calls, ['active', 'bound'])
+        await ctrl.setPanelActive('second', true)
+        await ctrl.setPanelActive('first', false)
+        mock.timers.tick(30_000)
+        await idle()
+        assert.deepEqual(calls, ['active', 'bound', 'active', 'bound'])
+        await ctrl.setPanelActive('second', false)
+        status = 'done'
+        calls.length = 0
+        mock.timers.tick(59_999)
+        await idle()
+        assert.deepEqual(calls, [])
+        mock.timers.tick(1)
+        await idle()
+        assert.deepEqual(calls, auto ? ['active', 'bound'] : [])
+        assert.equal((await ctrl.handleLoad()).items.find(i => i.title === bound.title)?.checked, auto)
+        if (!auto) {
+          await ctrl.handleLoad({ force: true })
+          await idle()
+          assert.deepEqual(calls, ['active', 'bound'])
+          await ctrl.setPanelActive('lost', true)
+          await idle()
+          calls.length = 0
+          mock.timers.tick(50_000)
+          await idle()
+          mock.timers.tick(60_000)
+          await idle()
+          assert.ok(calls.length <= 2)
+        }
+      } finally {
+        ctrl.stop()
+      }
+    }
+  } finally {
+    mock.timers.reset()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('慢速 Bot 发现结束后为已激活面板补首轮 URL 匹配，未命中的旧建议不常驻', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inbox-discovery-'))
+  const file = join(dir, 'TODO.md')
+  const url = 'https://github.com/example/repo/issues/2'
+  writeFileSync(file, [
+    '## Todo',
+    '- [ ] **linked** · 建议交 `linked` → [issue](' + url + ')',
+    '- [ ] **old** · 建议交 `old`'
+  ].join('\n'))
+  const { orca } = makeHost({ todoFilePath: file, inboxAutoComplete: false })
+  let release!: () => void
+  const discovery = new Promise<void>(resolve => { release = resolve })
+  const calls: string[] = []
+  const ctrl = createTodoController(orca, async args => {
+    if (args[1] === 'list') await discovery
+    const bot = args[args.indexOf('--bot') + 1]
+    if (args[1] === 'item') calls.push(bot)
+    const result = args[1] === 'list' ? { bots: [{ name: 'old' }, { name: 'linked' }] }
+      : { botName: bot, items: bot === 'old' ? [] : [{ number: 1, title: 'linked', description: url, status: 'working' }] }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  }, { enableInboxSync: true })
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 0, 1) })
+  try {
+    await ctrl.setPanelActive('first', true)
+    assert.deepEqual(calls, [])
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    const board = await ctrl.handleLoad()
+    assert.equal(board.itemInbox?.[board.items[0].id]?.primary.status, 'working')
+    calls.length = 0
+    mock.timers.tick(30_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, ['linked'])
+  } finally {
+    mock.timers.reset()
+    ctrl.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('隐藏时开启自动结项丢弃关闭期间的 working，只处理新基线后的完成', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inbox-enable-'))
+  const file = join(dir, 'TODO.md')
+  const url = 'https://github.com/example/repo/issues/42'
+  writeFileSync(file, '## Todo\n- [ ] **linked** · 建议交 `bot` → [issue](' + url + ')\n')
+  const { orca, settings } = makeHost({ todoFilePath: file, inboxAutoComplete: false })
+  let status = 'working'
+  const ctrl = createTodoController(orca, async args => {
+    const result = args[1] === 'list' ? { bots: [{ name: 'bot' }] }
+      : { botName: 'bot', items: [{ number: 42, title: 'linked', description: url, status }] }
+    return { ok: true, code: 0, stdout: JSON.stringify({ result }), stderr: '' }
+  }, { enableInboxSync: true })
+  try {
+    await ctrl.setPanelActive('panel', true)
+    await new Promise(resolve => setImmediate(resolve))
+    const board = await ctrl.handleLoad()
+    const id = board.items[0].id
+    assert.equal(board.itemInbox?.[id]?.primary.status, 'working')
+    await ctrl.setPanelActive('panel', false)
+    status = 'done'
+    settings.inboxAutoComplete = true
+    await ctrl.onSettingsChangedExternal()
+    await new Promise(resolve => setImmediate(resolve))
+    const baseline = await ctrl.handleLoad()
+    assert.equal(baseline.items[0].checked, false)
+    assert.equal(baseline.itemInbox?.[id]?.primary.status, 'done')
+    status = 'working'
+    await ctrl.syncInbox(true)
+    status = 'done'
+    await ctrl.syncInbox(true)
+    assert.equal((await ctrl.handleLoad()).items[0].checked, true)
   } finally {
     ctrl.stop()
     rmSync(dir, { recursive: true, force: true })

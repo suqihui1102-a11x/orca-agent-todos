@@ -60,7 +60,7 @@ orca plugin install suqihui1102-a11x/orca-agent-todos
 | `todoFilePath` | `~/orca/TODO.md` | 与 Bot 共享的 Markdown 台账路径，支持 `~` 展开；文件不存在时首次写入自动创建。 |
 | `defaultBot` | *（自动检测）* | 变更同步与单条派发的兜底 Bot 名；留空优先选 `secretary`，否则取首个本机 Bot。 |
 | `language` | `auto` | `auto`（跟随 Orca 语言）、`en` 或 `zh-CN`。 |
-| `agentAccess` | `read-write` | 本机 MCP 工具权限，可选读写 `read-write`、只读 `read`、关闭 `off`。关闭后仍可做健康检查。 |
+| `agentAccess` | `read-write` | 本机 MCP 工具权限，可选读写 `read-write`、只读 `read`、关闭 `off`。关闭后停止本机 HTTP 监听，健康检查也随之停用。 |
 | `notifyOnUrgent` | `true` | 外部 Bot 新增 🔴 紧急待办时推送桌面通知。 |
 | `pollIntervalSec` | `5` | 配合 `fs.watch` 的兜底轮询间隔（2–120 秒）。 |
 

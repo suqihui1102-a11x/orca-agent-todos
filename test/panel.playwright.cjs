@@ -44,6 +44,7 @@ async function checkPanel(browser, width, language, theme) {
       locale: language, on: (_, receive) => receive({ colorScheme: theme }),
       plugin: { on() {}, async request(method, input) {
         window.calls.push([method, input])
+        if (method === 'todos.active') return null
         if (method === 'todos.load') return board
         if (method === 'todos.listRelatedItems') return { items: [{
           number: 1234, title: (zh ? '讨论演示流程与发布说明的最后一次修改' : 'Review the demo with final release notes') + ' — long-title-without-breaks',
@@ -161,7 +162,8 @@ async function checkPanel(browser, width, language, theme) {
   if (width === 340) await shot('moved')
   await find('.inline-note-save').click()
   await find('.inline-note-wrap.is-dirty').waitFor({ state: 'hidden' })
-  const writes = await page.evaluate(() => window.calls.filter(([name]) => !['todos.load', 'todos.listRelatedItems'].includes(name)))
+  assert.ok(await page.evaluate(() => window.calls.some(([name, active]) => name === 'todos.active' && active)))
+  const writes = await page.evaluate(() => window.calls.filter(([name]) => !['todos.load', 'todos.active', 'todos.listRelatedItems'].includes(name)))
   assert.deepEqual(writes.map(([method]) => method), ['todos.notifyAgent', 'todos.upsert'])
   assert.ok(writes[0][1].moveToDoing)
   assert.equal(writes[1][1].expectedRev, 'moved')

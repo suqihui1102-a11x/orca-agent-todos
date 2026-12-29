@@ -56,7 +56,7 @@ function send(server: Server | undefined, port: number, body: unknown, headers: 
   return new Promise<{ status: number; body: string; headers: import('node:http').IncomingHttpHeaders }>((resolve, reject) => {
     const req = request({
       hostname: '127.0.0.1', port, method, path,
-      ...(server ? { createConnection: () => memoryConnection(server, port) } : {}),
+      ...(server ? { createConnection: () => memoryConnection(server, port) } : { agent: false }),
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers }
     }, (res) => {
       let data = ''
@@ -76,7 +76,7 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
   const { ctrl, file, dir, events, storage, create, cleanup } = fixture(0)
   try {
     await ctrl.start()
-    const port = ctrl.mcpPort ?? 47921
+    let port = ctrl.mcpPort ?? 47921
     let server: Server | undefined
     if (ctrl.mcpPort === undefined) {
       const board = await ctrl.handleLoad()
@@ -124,7 +124,6 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
       return payload
     }
     assert.equal((await ctrl.handleLoad()).config.agentAccess, 'read-write')
-    await ctrl.handleSaveSettings({ agentAccess: 'off' })
     for (const protocolVersion of ['2025-06-18', '2025-03-26', '2024-11-05', 'unknown']) {
       const init = await http(port, { ...ping, method: 'initialize', params: { protocolVersion } })
       assert.ok(init.headers['mcp-session-id'])
@@ -144,8 +143,15 @@ test('v0.7: MCP HTTP routing, access modes, transactions, idempotency and listen
     assert.equal(replies[1].result.tools.length, 6)
     const addTool = replies[1].result.tools.find((tool: { name: string }) => tool.name === 'agent_todos_add')
     assert.match(addTool.description, /clear action.*@mentions.*greetings/)
-    assert.equal((await call('list')).code, 'ACCESS_DENIED')
+    await ctrl.handleSaveSettings({ agentAccess: 'off' })
+    assert.equal(ctrl.mcpPort, undefined)
+    assert.equal((await ctrl.callAgentTool('agent_todos_list', {})).code, 'ACCESS_DENIED')
+    if (!server) await assert.rejects(http(port, ping), /ECONNREFUSED/)
     await ctrl.handleSaveSettings({ agentAccess: 'read' })
+    if (!server) {
+      assert.ok(ctrl.mcpPort)
+      port = ctrl.mcpPort
+    }
     const { ledgerId } = await call('list')
     assert.ok(ledgerId && !ledgerId.includes(file))
     for (const name of ['add', 'update', 'set_status']) assert.equal((await call(name)).code, 'ACCESS_DENIED')
@@ -715,6 +721,55 @@ test('detail updates preserve timestamp-only owner notes and legacy attachments 
     assert.equal(b.suggestedBot, 'planner')
     assert.deepEqual(b.attachmentLinks, [{ label: 'C:\\', url: 'https://example.com/b' }])
     assert.match(readFileSync(file, 'utf8'), /Note: check budget/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('整组设置只读一次，缺项或读取失败时逐键确认并关闭监听，解除冲突后热恢复', async () => {
+  const { ctrl, file, create, orca, cleanup } = fixture(0)
+  const values: Record<string, string | boolean | number> = {
+    todoFilePath: file, language: 'en', defaultBot: '', agentAccess: 'off',
+    notifyOnUrgent: false, pollIntervalSec: 5, inboxAutoComplete: false
+  }
+  const calls: (string | undefined)[] = []
+  let fail = false
+  orca.settings.get = (async (key?: string) => {
+    calls.push(key)
+    if (fail && (!key || key === 'agentAccess')) throw new Error('offline')
+    return key ? values[key] : { ...values }
+  }) as typeof orca.settings.get
+  try {
+    await ctrl.start()
+    assert.deepEqual(calls, [undefined])
+    assert.equal(ctrl.mcpPort, undefined)
+    values.agentAccess = 'read'
+    await ctrl.onSettingsChangedExternal()
+    const port = ctrl.mcpPort
+    if (port === undefined) {
+      assert.match((await ctrl.handleLoad()).mcpWarning ?? '', /listen EPERM/)
+      return
+    }
+    const other = create(port)
+    try {
+      assert.match((await other.handleLoad()).mcpWarning ?? '', /EADDRINUSE/)
+      calls.length = 0
+      fail = true
+      await ctrl.onSettingsChangedExternal()
+      assert.equal(calls.length, 8)
+      assert.equal((await ctrl.handleLoad()).config.agentAccess, 'off')
+      assert.equal(ctrl.mcpPort, undefined)
+      fail = false
+      values.agentAccess = 'off'
+      await other.onSettingsChangedExternal()
+      assert.equal((await other.handleLoad()).mcpWarning, undefined)
+      values.agentAccess = 'read-write'
+      await other.onSettingsChangedExternal()
+      assert.equal(other.mcpPort, port)
+      assert.equal((await other.handleLoad()).mcpWarning, undefined)
+    } finally {
+      other.stop()
+    }
   } finally {
     cleanup()
   }

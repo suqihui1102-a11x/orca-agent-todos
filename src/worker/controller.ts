@@ -1,4 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { createBoardPatch } from '../board-patch'
 import { getEffectiveLocale } from '../i18n'
 import { defaultCliRunner, type CliRunner } from '../orca-cli'
 import {
@@ -44,7 +45,7 @@ import { createBotService } from './bots'
 import { createDispatchChatStore, uniqueAnchors } from './chats'
 import { createDiskReader, hashText, resolveSymlinkTargetSync, writeAtomicSync, type DiskSnapshot } from './disk'
 import { createFileAndChatOpener } from './file-opener'
-import { createInboxSyncService } from './inbox'
+import { createInboxSyncService, INBOX_CACHE_TTL_MS } from './inbox'
 import {
   applyDeleteMutation,
   applyDispatchDoingMutation,
@@ -145,13 +146,14 @@ export function createTodoController(
   let cachedFileExists = false
   let cachedParsed: ParsedTodoDoc | null = null
   let lastBroadcastFp = ''
+  let lastBroadcast: TodoBoard | undefined
   const agentTools = createAgentTools(orca)
   let mcp: Awaited<ReturnType<typeof startMcpServer>> | undefined
   let mcpWarning: string | undefined
   let configWarning: string | undefined
   let accessBlocked = false
   let snapshotVersion = 0
-  let ledgerGen = 0
+  let inboxGen = 0
   let disposed = false
   const externalDisposables: (() => void)[] = []
 
@@ -200,15 +202,20 @@ export function createTodoController(
       withTxLock(async () => {
         if (disposed) return
         await refreshInternal({ broadcastOnly: true, checkNewUrgent: true, useStatCache: true })
-      }).finally(() => {
-        if (!disposed) void runInboxSync(false)
       }),
     onLog: (msg) => orca.log(msg)
   })
 
   async function loadSettingsPreserveOnFailure(): Promise<void> {
+    let all: Record<string, unknown> | undefined
+    try {
+      all = await orca.settings.get()
+    } catch {
+      // 不支持整组读取的宿主继续逐键获取，单键失败沿用原有的权限保护。
+    }
     const readOne = async (key: string): Promise<{ ok: boolean; value: unknown }> => {
       try {
+        if (all && Object.hasOwn(all, key) && all[key] !== undefined) return { ok: true, value: all[key] }
         return { ok: true, value: await orca.settings.get(key) }
       } catch (e) {
         configWarning = `Settings read warning (${key}): ${e instanceof Error ? e.message : String(e)}`
@@ -233,10 +240,15 @@ export function createTodoController(
     const todoFilePath = fpRes.ok ? normalizeTodoPath(fpRes.value) : config.todoFilePath
     const nextResolved = expandUserPath(todoFilePath)
 
-    if (nextResolved !== config.resolvedFilePath) {
-      ledgerGen++
-      statusService.resetUrgentBaseline()
+    const autoComplete = fpRes.ok && inboxAutoRes.ok && inboxAutoRes.value === true
+    // 开关影响建议 Bot 的探测范围，切换前发出的窄范围请求不能用于切换后自动结项。
+    if (nextResolved !== config.resolvedFilePath || autoComplete !== config.inboxAutoComplete) inboxGen++
+    // 重新开启时按新一轮拉取建立基线，旧缓存也不能在首拉失败后重新提供 working 证据。
+    if (nextResolved !== config.resolvedFilePath || (autoComplete && !config.inboxAutoComplete)) {
       inboxService.resetLedger()
+    }
+    if (nextResolved !== config.resolvedFilePath) {
+      statusService.resetUrgentBaseline()
       disk.invalidate()
       cachedDocHash = ''
       cachedDocPath = ''
@@ -253,8 +265,27 @@ export function createTodoController(
       language: langRes.ok ? normalizeLanguage(langRes.value) : config.language,
       agentAccess: !accessBlocked && accessRes.ok && fpRes.ok ? normalizeAgentAccess(accessRes.value) : 'off',
       notifyOnUrgent: notifyRes.ok ? notifyRes.value !== false : config.notifyOnUrgent,
-      inboxAutoComplete: fpRes.ok && inboxAutoRes.ok ? inboxAutoRes.value === true : false,
+      inboxAutoComplete: autoComplete,
       pollIntervalSec: pollRes.ok ? clampPollSec(pollRes.value) : config.pollIntervalSec
+    }
+
+    if (disposed || options.mcpPort === undefined) return
+    if (config.agentAccess === 'off') {
+      mcp?.close()
+      mcp = undefined
+      mcpWarning = undefined
+    } else if (!mcp) {
+      try {
+        mcp = await startMcpServer(options.mcpPort, callAgentTool)
+        mcpWarning = undefined
+        if (disposed) {
+          mcp.close()
+          mcp = undefined
+        }
+      } catch (e) {
+        mcpWarning = `Agent Todos MCP (127.0.0.1:${options.mcpPort}): ${e instanceof Error ? e.message : String(e)}`
+        orca.log(mcpWarning)
+      }
     }
   }
 
@@ -281,23 +312,26 @@ export function createTodoController(
     return parsed
   }
 
-  async function publishBroadcastIfNeeded(
-    fullBoard: TodoBoard,
-    preCappedPost?: TodoBoard,
-    forceBroadcast = false,
-    precomputedFp?: string
-  ): Promise<void> {
+  async function publishBroadcastIfNeeded(fullBoard: TodoBoard, force = false): Promise<TodoBoard | undefined> {
     if (disposed) return
     await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
-    const fp = precomputedFp ?? observableFingerprint(fullBoard)
-    if (forceBroadcast || fp !== lastBroadcastFp) {
-      lastBroadcastFp = fp
-      orca.panels.post('todos.changed', preCappedPost ?? capBoardForIpc(fullBoard, POST_MAX_BYTES))
-    }
+    const fp = observableFingerprint(fullBoard)
+    if (!force && fp === lastBroadcastFp) return
+
+    // 同一版本以 750 KiB 请求窗口为基准，不能拿 200 KiB 的广播前缀做增量。
+    fullBoard.snapshotVersion = ++snapshotVersion
+    const initial = lastBroadcast?.filePath !== fullBoard.filePath ? capBoardDual(fullBoard) : undefined
+    const response = initial?.responseBoard ?? capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES)
+    const patch = lastBroadcast && createBoardPatch(lastBroadcast, response)
+    const event = patch && Buffer.byteLength(JSON.stringify(patch)) <= POST_MAX_BYTES
+      ? patch : initial?.postBoard ?? capBoardForIpc(fullBoard, POST_MAX_BYTES)
+    lastBroadcastFp = fp
+    lastBroadcast = response
+    orca.panels.post('todos.changed', event)
+    return response
   }
 
   async function refreshInternal(options: {
-    broadcast?: boolean
     broadcastOnly?: boolean
     checkNewUrgent?: boolean
     refreshBots?: boolean
@@ -335,7 +369,6 @@ export function createTodoController(
       clientLocale
     })
 
-    const nextVer = ++snapshotVersion
     const fullBoard = buildBoardObject(
       ledgerPath,
       snap,
@@ -345,7 +378,7 @@ export function createTodoController(
       botsService.resolveDefaultBot(config.defaultBot, bots),
       config,
       {
-        snapshotVersion: nextVer,
+        snapshotVersion,
         legacyPendingCount: legacyPending.length,
         ...(chatState.itemChats ? { itemChats: chatState.itemChats } : {}),
         ...(chatState.lastDispatches ? { lastDispatches: chatState.lastDispatches } : {}),
@@ -357,27 +390,11 @@ export function createTodoController(
       }
     )
 
-    // 后台 watcher / poll 刷新无人消费 750 KiB 响应，直接跳过响应裁剪省去大量 CPU
-    if (options.broadcastOnly) {
-      await publishBroadcastIfNeeded(fullBoard, undefined, false)
-      return { fullBoard, responseBoard: fullBoard }
-    }
-
-    if (options.broadcast) {
-      const fp = observableFingerprint(fullBoard)
-      if (fp !== lastBroadcastFp) {
-        const { postBoard, responseBoard } = options.limit
-          ? { postBoard: capBoardForIpc(fullBoard, POST_MAX_BYTES), responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
-          : capBoardDual(fullBoard)
-        await publishBroadcastIfNeeded(fullBoard, postBoard, true, fp)
-        return { fullBoard, responseBoard }
-      }
-      await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
-      return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
-    }
-
-    await statusService.updateStatusBar(fullBoard, config, docStyle, clientLocale)
-    return { fullBoard, responseBoard: capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit) }
+    const published = await publishBroadcastIfNeeded(fullBoard)
+    if (options.broadcastOnly) return { fullBoard, responseBoard: fullBoard }
+    const responseBoard = published && !options.limit
+      ? published : capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES, options.limit)
+    return { fullBoard, responseBoard }
   }
 
   // 面板和 MCP 共用一次序列化、逐项往返校验和原子写入，校验完成前不产生副作用。
@@ -526,12 +543,12 @@ export function createTodoController(
       const ledgerPath = snap.targetPath
 
       if (expectedFilePath && expectedFilePath !== ledgerPath) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return { ...responseBoard, conflict: 'Active TODO file changed; refreshed latest ledger.' }
       }
 
       if (snap.error) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return {
           ...responseBoard,
           error: snap.error,
@@ -541,7 +558,7 @@ export function createTodoController(
 
       const parsed = parseCached(snap)
       if (snap.fileExists && parsed.hasUnclosedFence) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return {
           ...responseBoard,
           conflict: 'Cannot safely write TODO file: an unclosed Markdown code fence (``` or ~~~) was detected. Please close it first.'
@@ -550,7 +567,7 @@ export function createTodoController(
 
       const outcome = mutator(parsed, snap)
       if (outcome.error || outcome.conflict || !outcome.items) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return {
           ...responseBoard,
           ...(outcome.error ? { error: outcome.error } : {}),
@@ -561,7 +578,7 @@ export function createTodoController(
       const before = parsed.items.find((item) => item.id === outcome.trackInputId)
       const result = await commitLedger(snap, parsed, outcome.items)
       if (!result.saved) {
-        const { responseBoard } = await refreshInternal({ broadcast: true, checkNewUrgent: true })
+        const { responseBoard } = await refreshInternal({ checkNewUrgent: true })
         return { ...responseBoard, conflict: result.conflict }
       }
       const { nextSnap, reparsed } = result
@@ -622,7 +639,6 @@ export function createTodoController(
       if (before?.checked && after && !after.checked) {
         inboxService.clearObservedActive(ledgerPath, [after.id])
       }
-      const nextVer = ++snapshotVersion
       const fullBoard = buildBoardObject(
         ledgerPath,
         nextSnap,
@@ -632,7 +648,7 @@ export function createTodoController(
         botsService.resolveDefaultBot(config.defaultBot, bots),
         config,
         {
-          snapshotVersion: nextVer,
+          snapshotVersion,
           lastMutatedId,
           lastMutatedRev,
           lastMutatedChangeId: pendingResult.addedId,
@@ -647,10 +663,7 @@ export function createTodoController(
         }
       )
 
-      // 单次扫描同时算出 200 KiB 广播包与 750 KiB 响应包
-      const { postBoard, responseBoard } = capBoardDual(fullBoard)
-      await publishBroadcastIfNeeded(fullBoard, postBoard, true)
-      return responseBoard
+      return (await publishBroadcastIfNeeded(fullBoard, true)) ?? capBoardForIpc(fullBoard, RESPONSE_MAX_BYTES)
     })
   }
 
@@ -667,7 +680,7 @@ export function createTodoController(
     invalidateDisk: () => disk.invalidate(),
     ensureWatcher: () => ledgerWatcher.ensureWatcher(),
     parseCached,
-    refreshBoard: async () => (await refreshInternal({ broadcast: true })).responseBoard
+    refreshBoard: async () => (await refreshInternal()).responseBoard
   })
 
   async function itemAssociation(ledgerPath: string, items: TodoItem[], item: TodoItem, targetBot: string) {
@@ -735,7 +748,7 @@ export function createTodoController(
 
     async function retryAck(ledgerPath: string, ids: string[], generation: number | undefined, targetBot: string, isZh: boolean): Promise<NotifyPrep> {
       const ack = await pendingStore.ackSentIds(ledgerPath, ids, generation)
-      const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
+      const { responseBoard } = await refreshInternal({ extraStorageError: ack.storageError })
       return { ok: true, kind: 'ack', result: {
         ok: true, targetBot, board: responseBoard, warning: true,
         message: ack.storageError ? ackWarning(isZh) :
@@ -915,7 +928,7 @@ export function createTodoController(
     })
 
     if (!prep.ok) {
-      const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true, extraStorageError: prep.storageError }))
+      const { responseBoard } = await withTxLock(() => refreshInternal({ extraStorageError: prep.storageError }))
       return { ok: false, targetBot: prep.targetBot ?? input.targetBot ?? '', message: prep.error, board: responseBoard }
     }
 
@@ -938,7 +951,7 @@ export function createTodoController(
             orca.log('Failed to clear closed chat: ' + String(e))
           })
         }
-        const { responseBoard } = await withTxLock(() => refreshInternal({ broadcast: true }))
+        const { responseBoard } = await withTxLock(() => refreshInternal())
         return { ...unavailable, board: responseBoard, closedChatId: usedChatArg }
       }
 
@@ -1041,7 +1054,7 @@ export function createTodoController(
             ackFailed = true
             pendingStore.rememberSent(prep.ledgerPath, prep.sentChangeIds, generation)
           }
-          const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: ack.storageError })
+          const { responseBoard } = await refreshInternal({ extraStorageError: ack.storageError })
           return responseBoard
         })
       }
@@ -1072,7 +1085,7 @@ export function createTodoController(
             : `Sent to ${prep.targetBot} (auto-move write failed: ${detail})`
         }
       } else if (prep.kind === 'item' && !updatedBoard) {
-        updatedBoard = (await withTxLock(() => refreshInternal({ broadcast: true }))).responseBoard
+        updatedBoard = (await withTxLock(() => refreshInternal())).responseBoard
       }
 
       return {
@@ -1094,12 +1107,44 @@ export function createTodoController(
     }
   }
 
+  const activePanels = new Map<string, number>()
+  let initialDiscoveryDone = false
+  let inboxTimer: ReturnType<typeof setTimeout> | undefined
+
+  function panelActive(): boolean {
+    const now = Date.now()
+    for (const [id, expires] of activePanels) {
+      if (expires <= now) activePanels.delete(id)
+    }
+    return activePanels.size > 0
+  }
+
+  // 与文件 watcher 解耦，用户将磁盘轮询调到 120 秒也不影响后台自动结项。
+  function scheduleInboxSync(): void {
+    clearTimeout(inboxTimer)
+    const active = panelActive()
+    if (disposed || (!active && !config.inboxAutoComplete)) return
+    inboxTimer = setTimeout(() => {
+      if (panelActive() || config.inboxAutoComplete) void runInboxSync()
+    }, active ? INBOX_CACHE_TTL_MS : 60_000)
+  }
+
+  async function setPanelActive(id: string, active: boolean): Promise<void> {
+    await ensureInitialized()
+    if (disposed) return
+    const wasActive = panelActive()
+    if (active) activePanels.set(id, Date.now() + 45_000)
+    else activePanels.delete(id)
+    if (active && !wasActive && initialDiscoveryDone) void runInboxSync(true)
+    if (!active && wasActive && !panelActive()) scheduleInboxSync()
+  }
+
   let inboxSyncInFlight: Promise<void> | null = null
   let pendingForceSync = false
 
   async function runInboxSyncOnce(force: boolean): Promise<void> {
     if (disposed || (!options.enableInboxSync && !config.inboxAutoComplete)) return
-    const syncGen = ledgerGen
+    const syncGen = inboxGen
     const snap = disk.readSync(config.resolvedFilePath, { useStatCache: !force })
     if (snap.error) return
     const syncLedgerPath = snap.targetPath
@@ -1112,12 +1157,13 @@ export function createTodoController(
       parsed.items,
       bots,
       chatState.entriesByItem,
-      force
+      force,
+      config.inboxAutoComplete
     )
-    if (disposed || syncGen !== ledgerGen) return
+    if (disposed || syncGen !== inboxGen) return
 
     await withTxLock(async () => {
-      if (disposed || syncGen !== ledgerGen) return
+      if (disposed || syncGen !== inboxGen) return
       const latestSnap = disk.readSync(config.resolvedFilePath, { useStatCache: !force })
       if (latestSnap.error || latestSnap.targetPath !== syncLedgerPath) return
       const latestParsed = parseCached(latestSnap)
@@ -1141,7 +1187,7 @@ export function createTodoController(
         uniqueAnchors(latestParsed.items)
       )
 
-      inboxService.reconcileObservedActive(ledgerPath, latestParsed.items, inboxSnap, config.inboxAutoComplete)
+      inboxService.reconcileObservedActive(ledgerPath, latestParsed.items, inboxSnap, Boolean(config.inboxAutoComplete))
 
       if (config.inboxAutoComplete && !latestParsed.hasUnclosedFence) {
         const candidates: { item: TodoItem; link: NonNullable<TodoBoard['itemInbox']>[string] }[] = []
@@ -1205,7 +1251,6 @@ export function createTodoController(
                 postChats.entriesByItem,
                 uniqueAnchors(write.reparsed.items)
               )
-              const nextVer = ++snapshotVersion
               const fullBoard = buildBoardObject(
                 ledgerPath,
                 write.nextSnap,
@@ -1215,7 +1260,7 @@ export function createTodoController(
                 botsService.resolveDefaultBot(config.defaultBot, latestBots),
                 config,
                 {
-                  snapshotVersion: nextVer,
+                  snapshotVersion,
                   legacyPendingCount: legacyPending.length,
                   ...(postChats.itemChats ? { itemChats: postChats.itemChats } : {}),
                   ...(postChats.lastDispatches ? { lastDispatches: postChats.lastDispatches } : {}),
@@ -1227,8 +1272,7 @@ export function createTodoController(
                   storageError: [migrationError, sealRes.storageError].filter(Boolean).join(' ')
                 }
               )
-              const { postBoard } = capBoardDual(fullBoard)
-              await publishBroadcastIfNeeded(fullBoard, postBoard, true)
+              await publishBroadcastIfNeeded(fullBoard, true)
               return
             }
           }
@@ -1249,6 +1293,7 @@ export function createTodoController(
       await inboxSyncInFlight
       return
     }
+    clearTimeout(inboxTimer)
     const runnerLoop = (async () => {
       let nextForce = force
       while (!disposed) {
@@ -1266,7 +1311,10 @@ export function createTodoController(
     try {
       await runnerLoop
     } finally {
-      if (inboxSyncInFlight === runnerLoop) inboxSyncInFlight = null
+      if (inboxSyncInFlight === runnerLoop) {
+        inboxSyncInFlight = null
+        scheduleInboxSync()
+      }
     }
   }
 
@@ -1304,7 +1352,7 @@ export function createTodoController(
         loadSettingsPreserveOnFailure,
         restartWatcher: () => ledgerWatcher.restart(),
         refreshAfterSave: async (initUrgentBaseline) =>
-          (await refreshInternal({ broadcast: true, refreshBots: false, initUrgentBaseline })).responseBoard
+          (await refreshInternal({ refreshBots: false, initUrgentBaseline })).responseBoard
       })
     )
     // 后台刷新 Bot 列表与关联 Bot Inbox（不阻塞设置保存响应）
@@ -1312,7 +1360,7 @@ export function createTodoController(
       void botsService.discover(true).then(async () => {
         if (disposed) return
         await withTxLock(() => refreshInternal({ broadcastOnly: true, useStatCache: true }))
-        void runInboxSync(true)
+        if (panelActive() || config.inboxAutoComplete) void runInboxSync(true)
       })
     }
     return res
@@ -1326,7 +1374,6 @@ export function createTodoController(
     if (input?.force) await botsService.discover(true)
     const { responseBoard } = await withTxLock(() =>
       refreshInternal({
-        broadcast: false,
         checkNewUrgent: false,
         refreshBots: false,
         useStatCache: !input?.force,
@@ -1344,7 +1391,7 @@ export function createTodoController(
     await ensureInitialized()
     await botsService.discover(true)
     const { fullBoard } = await withTxLock(() =>
-      refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, useStatCache: false })
+      refreshInternal({ checkNewUrgent: false, refreshBots: false, useStatCache: false })
     )
     if (!disposed) void runInboxSync(true)
     const open = fullBoard.items.filter((i) => !i.checked).length
@@ -1364,28 +1411,27 @@ export function createTodoController(
       if (input?.pendingSnapshot !== undefined) {
         const current = await pendingStore.read(ledgerPath)
         if (!current.ok || input.expectedFilePath !== ledgerPath || !matchesPending(ledgerPath, current.items, input.pendingSnapshot)) {
-          const { responseBoard } = await refreshInternal({ broadcast: true })
+          const { responseBoard } = await refreshInternal()
           const zh = getEffectiveLocale(config.language, clientLocale ?? (docStyle === 'zh' ? 'zh-CN' : 'en')) === 'zh-CN'
           return { ...responseBoard, conflict: current.ok ? pendingChanged(zh) : `Pending queue read failed: ${current.error}` }
         }
       }
       if (input?.expectedFilePath && input.expectedFilePath !== ledgerPath) {
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return responseBoard
       }
       if (input?.dismissLegacy) {
         await pendingStore.dismissLegacy()
-        const { responseBoard } = await refreshInternal({ broadcast: true })
+        const { responseBoard } = await refreshInternal()
         return responseBoard
       }
       if (input?.adoptLegacy) {
         const res = await pendingStore.adoptLegacy(ledgerPath)
-        const { responseBoard } = await refreshInternal({ broadcast: true, extraStorageError: res.storageError })
+        const { responseBoard } = await refreshInternal({ extraStorageError: res.storageError })
         return responseBoard
       }
       const saved = await pendingStore.write(ledgerPath, [])
       const { responseBoard } = await refreshInternal({
-        broadcast: true,
         extraStorageError: saved.ok ? undefined : `Pending queue clear failed: ${saved.error}`
       })
       return responseBoard
@@ -1400,19 +1446,7 @@ export function createTodoController(
       if (disposed) return
       await loadSettingsPreserveOnFailure()
       if (disposed) return
-      if (options.mcpPort !== undefined) {
-        try {
-          mcp = await startMcpServer(options.mcpPort, callAgentTool)
-        } catch (e) {
-          mcpWarning = `Agent Todos MCP (127.0.0.1:${options.mcpPort}): ${e instanceof Error ? e.message : String(e)}`
-          orca.log(mcpWarning)
-        }
-        if (disposed) {
-          mcp?.close()
-          return
-        }
-      }
-      await refreshInternal({ broadcast: true, checkNewUrgent: false, refreshBots: false, initUrgentBaseline: true })
+      await refreshInternal({ checkNewUrgent: false, refreshBots: false, initUrgentBaseline: true })
       if (disposed) return
       ledgerWatcher.restart()
     })
@@ -1422,12 +1456,15 @@ export function createTodoController(
         if (disposed) return
         await refreshInternal({ broadcastOnly: true, useStatCache: true })
       })
-      if (!disposed) void runInboxSync(true)
+      // 面板可能早于慢速 Bot 发现激活，首轮仍要立即探测 URL 关联。
+      initialDiscoveryDone = true
+      if (!disposed && (panelActive() || config.inboxAutoComplete)) void runInboxSync(true)
     })
   }
 
   function stop(): void {
     disposed = true
+    clearTimeout(inboxTimer)
     mcp?.close()
     mcp = undefined
     ledgerWatcher.stop()
@@ -1464,8 +1501,10 @@ export function createTodoController(
     openChat,
     notifyAgent,
     syncInbox: runInboxSync,
+    setPanelActive,
     onSettingsChangedExternal: async () => {
       if (disposed) return
+      const prevAuto = config.inboxAutoComplete
       const prevResolved = config.resolvedFilePath
       const prevPoll = config.pollIntervalSec
       await withTxLock(async () => {
@@ -1476,7 +1515,6 @@ export function createTodoController(
           ledgerWatcher.restart()
         }
         await refreshInternal({
-          broadcast: true,
           refreshBots: false,
           initUrgentBaseline: config.resolvedFilePath !== prevResolved
         })
@@ -1488,6 +1526,8 @@ export function createTodoController(
           if (disposed) return
           await refreshInternal({ broadcastOnly: true, useStatCache: true })
         })
+        if ((prevAuto !== config.inboxAutoComplete || prevResolved !== config.resolvedFilePath) &&
+          (panelActive() || config.inboxAutoComplete)) void runInboxSync(true)
       })
     }
   }
