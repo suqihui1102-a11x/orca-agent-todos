@@ -76,7 +76,7 @@ All paths and bots are **100% configurable** — either from **Orca Settings →
 | `todoFilePath` | `~/orca/TODO.md` | Path to your shared Markdown TODO file (`~` expands to your home directory; auto-created on first write). |
 | `defaultBot` | *(auto-detect)* | Bot for edit notifications and fallback dispatch. Leave blank to prefer `secretary` or your first Orca bot. |
 | `language` | `auto` | `auto` (follow Orca locale), `en`, or `zh-CN`. |
-| `agentAccess` | `read-write` | Local MCP tool access. Choose `read-write`, `read` or `off`. Health checks remain available. |
+| `agentAccess` | `read-write` | Local MCP tool access. Choose `read-write`, `read` or `off`. Choosing `off` closes the local HTTP listener, including health checks. |
 | `notifyOnUrgent` | `true` | Send a desktop notification when an external agent adds a new 🔴 Urgent task. |
 | `pollIntervalSec` | `5` | Safety fallback poll interval (2–120s) alongside `fs.watch`. |
 

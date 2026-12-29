@@ -286,6 +286,7 @@ export type SaveSettingsInput = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'todos.active': { input: boolean; output: null }
     'todos.load': { input: TodoLoadInput | undefined; output: TodoBoard }
     'todos.toggle': { input: TodoToggleInput; output: TodoBoard }
     'todos.upsert': { input: TodoUpsertInput; output: TodoBoard }
@@ -303,6 +304,6 @@ declare module 'orca' {
   }
 
   interface PluginPanelEvents {
-    'todos.changed': TodoBoard
+    'todos.changed': TodoBoard | import('./board-patch').BoardPatch
   }
 }

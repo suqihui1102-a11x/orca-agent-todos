@@ -1,3 +1,4 @@
+import { createBoardPatch } from '../src/board-patch'
 import { assert, test } from 'orca/testing'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import { createPanelActions, type RenderCallbacks } from '../src/web/actions'
@@ -1620,5 +1621,66 @@ test('triage restores a hidden list drawer and its custom instruction before tog
     assert.equal(state.dispatchId, null)
   } finally {
     restore()
+  }
+})
+
+drawerTest('补丁只在基线吻合时合并，陈旧事件丢弃，断档回拉并保留同台账草稿', async (actions, state, calls) => {
+  const base = makeBoard()
+  const edited = makeBoard({ snapshotVersion: 2, items: [{ ...base.items[0], note: 'changed' }] })
+  const next = makeBoard({ snapshotVersion: 3 })
+  actions.handleBoardBroadcast(base)
+  actions.handleBoardBroadcast(createBoardPatch(base, edited)!)
+  assert.equal(state.board?.items[0].note, 'changed')
+  actions.handleBoardBroadcast(base)
+  assert.equal(state.board?.items[0].note, 'changed')
+  assert.deepEqual(calls, [])
+  state.inlineNotes.key = { item: edited.items[0], value: 'draft' }
+  const gap = createBoardPatch(base, next)!
+  actions.handleBoardBroadcast(gap)
+  actions.handleBoardBroadcast(gap)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['todos.load'])
+  assert.equal(state.board?.snapshotVersion, 3)
+  assert.equal(state.inlineNotes.key.value, 'draft')
+})
+
+drawerTest('首屏先收到补丁时自动回拉，不跨台账套用差量', async (actions, state, calls) => {
+  const prev = makeBoard({ filePath: '/tmp/B' })
+  const patch = createBoardPatch(prev, { ...prev, snapshotVersion: 2 })!
+  actions.handleBoardBroadcast(patch)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(state.board?.filePath, makeBoard().filePath)
+  assert.deepEqual(calls, ['todos.load'])
+})
+
+test('首屏补丁回拉失败后仍接收原请求的同版快照并结束加载', async () => {
+  const globals = globalThis as Record<string, unknown>
+  const previous = globals.orca
+  const state = createInitialState()
+  const actions = dispatchActions(state)
+  let finish!: (board: TodoBoard) => void
+  let calls = 0
+  globals.orca = {
+    locale: 'en',
+    plugin: {
+      async request() {
+        if (++calls === 1) return new Promise<TodoBoard>(resolve => { finish = resolve })
+        throw new Error('resync failed')
+      }
+    }
+  }
+  try {
+    const initial = actions.loadBoard()
+    const board = makeBoard({ snapshotVersion: 2 })
+    actions.handleBoardBroadcast(createBoardPatch(makeBoard(), board)!)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls, 2)
+    finish(board)
+    await initial
+    assert.equal(state.loading, false)
+    assert.equal(state.board?.snapshotVersion, 2)
+  } finally {
+    if (previous === undefined) delete globals.orca
+    else globals.orca = previous
   }
 })

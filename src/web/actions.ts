@@ -1,3 +1,4 @@
+import { applyBoardPatch, type BoardPatch } from '../board-patch'
 import { getEffectiveLocale, getStrings, type Strings } from '../i18n'
 import { canContinueItem, isOpenItem, type DispatchChatMode, type DispatchIntent, type LanguageMode, type PendingSnapshot, type SaveSettingsInput, type TodoBoard, type TodoItem, type TodoLink, type TodoSection } from '../protocol'
 import { deriveBoardView, initialDispatchTarget, parseQuickCapture, resolveItemChatTarget } from './selectors'
@@ -40,7 +41,8 @@ function computePresetText(intent: DispatchIntent, s: Strings): string {
 
 export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
-  let resyncingShrink = false
+  let resyncVersion = 0
+  let resyncing = false
   let activeDispatchRequests = 0
   let deferredBoardRender = false
   let collapsedTouched = false
@@ -273,7 +275,7 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
   }
 
   const seenAutoCompleteTokens = new Set<string>()
-  function surfaceAutoCompletedToast(board: TodoBoard): void {
+  function surfaceAutoCompletedToast(board: Pick<TodoBoard, 'autoCompleted' | 'filePath'>): void {
     const list = board.autoCompleted
     if (!list || list.length === 0) return
     const fresh = list.filter((n) => !seenAutoCompleteTokens.has(n.token))
@@ -438,53 +440,48 @@ export function createPanelActions(state: AppState, ui: RenderCallbacks) {
     ui.updateDispatchDrawer()
   }
 
-  function handleBoardBroadcast(nextBoard: TodoBoard): void {
-    const nextVer = nextBoard.snapshotVersion ?? 0
-    if (nextVer > 0 && state.lastAppliedVersion > 0 && nextVer < state.lastAppliedVersion) {
+  function handleBoardBroadcast(event: TodoBoard | BoardPatch): void {
+    const patch = 'version' in event
+    const version = patch ? event.version : event.snapshotVersion ?? 0
+    if (version && version < state.lastAppliedVersion) return
+    if (patch && version === state.lastAppliedVersion) return
+    const next = patch ? applyBoardPatch(state.board, event) : event
+    if (next && (patch || !next.truncated)) {
+      applyBroadcast(next)
       return
     }
 
-    const prevBoard = state.board
-    const prevPath = prevBoard?.filePath || ''
-    const pathSwitched = Boolean(prevPath && nextBoard.filePath !== prevPath)
+    // 首屏、断档或超预算广播只回拉一次；旧前缀不能冒充新版本参与下一次合并。
+    if (next && state.board?.filePath !== next.filePath) applyBroadcast(next)
+    else if (event.autoCompleted && event.filePath === state.board?.filePath) surfaceAutoCompletedToast(event)
+    resyncVersion = Math.max(resyncVersion, version)
+    if (!resyncing) void resyncBoard()
+  }
 
-    // 若广播受 200 KiB 裁剪导致可见条目数骤缩（同一台账），保留旧列表并静默回拉 750 KiB 全量快照
-    if (
-      !pathSwitched &&
-      prevBoard &&
-      nextBoard.truncated &&
-      nextBoard.items.length < prevBoard.items.length &&
-      !resyncingShrink
-    ) {
-      if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
-      state.board = {
-        ...nextBoard,
-        items: prevBoard.items,
-        truncated: prevBoard.items.length < nextBoard.totalItems
+  async function resyncBoard(): Promise<void> {
+    resyncing = true
+    const target = resyncVersion
+    // 回拉由 resyncVersion 排序，只观察前台加载序号，不能作废在途首屏请求。
+    const loadSeq = state.loadReqSeq
+    try {
+      const full = await orca.plugin.request('todos.load', { force: false, clientLocale: currentClientLocale() })
+      if (loadSeq === state.loadReqSeq && (full.snapshotVersion ?? 0) >= resyncVersion) applyBroadcast(full)
+    } catch {
+      // 保留原版本，后续广播仍可重新触发回拉。
+    } finally {
+      if (resyncVersion > target && resyncVersion > state.lastAppliedVersion) void resyncBoard()
+      else {
+        resyncVersion = 0
+        resyncing = false
       }
-      state.loading = false
-      surfaceAutoCompletedToast(nextBoard)
-      ui.renderTopbar()
-      ui.syncQuickCapture()
-      resyncingShrink = true
-      const expectedPath = nextBoard.filePath
-      const mySeq = ++state.loadReqSeq
-      void orca.plugin
-        .request('todos.load', { force: false, clientLocale: currentClientLocale() })
-        .then((fullResp) => {
-          if (fullResp.filePath === expectedPath && acceptSnapshot(fullResp, mySeq)) {
-            syncDispatchAfterDiscovery(prevBoard, fullResp)
-            if (!state.creating && !state.editingId && !state.dispatchId && !state.settingsOpen) {
-              ui.renderBoard()
-            }
-          }
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          resyncingShrink = false
-        })
-      return
     }
+  }
+
+  function applyBroadcast(nextBoard: TodoBoard): void {
+    const nextVer = nextBoard.snapshotVersion ?? 0
+    if (nextVer > 0 && nextVer < state.lastAppliedVersion) return
+    const prevBoard = state.board
+    const pathSwitched = Boolean(prevBoard?.filePath && nextBoard.filePath !== prevBoard.filePath)
 
     if (nextVer > state.lastAppliedVersion) state.lastAppliedVersion = nextVer
     state.board = nextBoard

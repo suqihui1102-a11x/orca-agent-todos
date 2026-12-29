@@ -11,6 +11,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('agent-todos.open', () => ctrl.openPanel())
   orca.commands.register('agent-todos.refresh', () => ctrl.handleRefreshCommand())
 
+  orca.panels.handle('todos.active', async (active, { panel }) => {
+    await ctrl.setPanelActive(panel.id, active)
+    return null
+  })
   orca.panels.handle('todos.load', async (input) => ctrl.handleLoad(input))
   orca.panels.handle('todos.toggle', async (input) => ctrl.handleToggle(input))
   orca.panels.handle('todos.move', async (input) => ctrl.handleMove(input))

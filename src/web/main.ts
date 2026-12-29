@@ -274,5 +274,32 @@ document.addEventListener('keydown', (e) => {
 
 orca.plugin.on('todos.changed', actions.handleBoardBroadcast)
 
+// 面板被直接销毁时可能收不到 pagehide，Worker 侧会让心跳过期。
+let inView = false
+let focused = true
+function reportActivity(): void {
+  void orca.plugin.request('todos.active', inView && focused && !document.hidden).catch(() => undefined)
+}
+new IntersectionObserver(([entry]) => {
+  inView = entry.isIntersecting
+  reportActivity()
+}).observe(appRoot)
+document.addEventListener('visibilitychange', reportActivity)
+window.addEventListener('focus', () => {
+  focused = true
+  reportActivity()
+})
+window.addEventListener('blur', () => {
+  focused = false
+  reportActivity()
+})
+window.addEventListener('pagehide', () => {
+  void orca.plugin.request('todos.active', false).catch(() => undefined)
+})
+window.addEventListener('pageshow', reportActivity)
+setInterval(() => {
+  if (inView && focused && !document.hidden) reportActivity()
+}, 20_000)
+
 void actions.hydrateCollapsedSections()
 void actions.loadBoard(false)

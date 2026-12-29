@@ -1,8 +1,8 @@
 import type { CliRunner } from '../orca-cli'
 import type { LinkedInboxItem, TodoInboxLink, TodoItem } from '../protocol'
-import type { SavedChatEntry } from './chats'
+import { uniqueAnchors, type SavedChatEntry } from './chats'
 
-const INBOX_CACHE_TTL_MS = 15_000
+export const INBOX_CACHE_TTL_MS = 30_000
 const SYNC_CONCURRENCY = 2
 const MAX_ITEMS_PER_TODO = 6
 
@@ -141,11 +141,12 @@ function projectNativeRow(row: NativeInboxRow, targetBot: string): CachedNativeI
   }
 }
 
-/** 收集当前台账中所有未完成待办实际涉及的本机 Bot（已绑定会话 + 建议归属），不截断数量 */
+/** 常规轮询仅跟进绑定和进行中任务；有唯一链接时按需探测建议 Bot */
 export function collectRelevantBots(
   items: TodoItem[],
   availableBots: string[],
-  entriesByItem: Record<string, Record<string, SavedChatEntry>>
+  entriesByItem: Record<string, Record<string, SavedChatEntry>>,
+  includeSuggestions = false
 ): Set<string> {
   const allowed = new Set(availableBots)
   const targets = new Set<string>()
@@ -157,7 +158,7 @@ export function collectRelevantBots(
         if (allowed.has(bot)) targets.add(bot)
       }
     }
-    if (item.suggestedBot && allowed.has(item.suggestedBot)) {
+    if ((item.section === 'doing' || includeSuggestions) && item.suggestedBot && allowed.has(item.suggestedBot)) {
       targets.add(item.suggestedBot)
     }
   }
@@ -304,11 +305,20 @@ export function createInboxSyncService(runner: CliRunner) {
     items: TodoItem[],
     availableBots: string[],
     entriesByItem: Record<string, Record<string, SavedChatEntry>>,
-    force = false
+    force = false,
+    autoComplete = false
   ): Promise<InboxSyncOutcome> {
     const st = ensureLedger(ledgerPath)
-    const relevant = collectRelevantBots(items, availableBots, entriesByItem)
-    for (const cachedBot of Array.from(st.botCache.keys())) {
+    // URL 可跨建议归属命中。自动结项和主动刷新保留原探测范围，常规轮询只续拉已命中的 Bot。
+    const anchors = uniqueAnchors(items)
+    const probe = (force || autoComplete) && anchors.size > 0
+    const relevant = collectRelevantBots(items, availableBots, entriesByItem, probe)
+    if (!probe && anchors.size) {
+      for (const bot of collectRelevantBots(items, availableBots, entriesByItem, true)) {
+        if (st.botCache.get(bot)?.rows.some(row => Array.from(row.urls).some(url => anchors.has(url)))) relevant.add(bot)
+      }
+    }
+    for (const cachedBot of st.botCache.keys()) {
       if (!relevant.has(cachedBot)) st.botCache.delete(cachedBot)
     }
 
@@ -352,7 +362,7 @@ export function createInboxSyncService(runner: CliRunner) {
       involvedBotsByItem: new Map()
     }
     if (activeLedger !== ledgerPath || state.botCache.size === 0 || items.length === 0) return empty
-    const relevantBots = collectRelevantBots(items, availableBots, entriesByItem)
+    const relevantBots = collectRelevantBots(items, availableBots, entriesByItem, true)
     if (relevantBots.size === 0) return empty
 
     const chatOwnerCounts = new Map<string, Set<string>>()

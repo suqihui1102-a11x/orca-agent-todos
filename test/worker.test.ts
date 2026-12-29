@@ -17,7 +17,7 @@ import { mock } from 'node:test'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { parseTodoMarkdown, scanMarkdownLinks, serializeTodoMarkdown } from '../src/parser'
-import type { CliRunner } from '../src/orca-cli'
+import { defaultCliRunner, resolveOrcaBinary, type CliRunner } from '../src/orca-cli'
 import type { TodoBoard, TodoItem } from '../src/protocol'
 import * as main from '../src/worker'
 import { createTodoController } from '../src/worker'
@@ -25,7 +25,7 @@ import { createPanelActions } from '../src/web/actions'
 import { createInitialState, draftCacheKey } from '../src/web/state'
 import { createBotService, findMatchingBotChat } from '../src/worker/bots'
 import { createChatMigration, createDispatchChatStore, type LedgerChatBindings, uniqueAnchors } from '../src/worker/chats'
-import { hashText } from '../src/worker/disk'
+import { createDiskReader, hashText, writeAtomicSync } from '../src/worker/disk'
 import { coalesceChanges, createPendingStore } from '../src/worker/pending'
 import { createStatusService } from '../src/worker/status'
 
@@ -6197,5 +6197,50 @@ test('unrelated move cannot transfer a stale draft to a sibling that acquired it
     if (previous === undefined) delete globals.orca
     else globals.orca = previous
     cleanup()
+  }
+})
+
+test('原子写入拒绝同戳等长改写、并发替换和删除，允许同内容重写', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'todos-stat-'))
+  const file = join(dir, 'TODO.md')
+  const disk = createDiskReader()
+  try {
+    writeFileSync(file, 'one')
+    const snap = disk.readSync(file)
+    const expect = { existed: true as const, hash: snap.docHash }
+    const save = () => writeAtomicSync(file, 'new', snap.mode, expect)
+    writeFileSync(file, 'two')
+    // 让读时指纹与等长改写后的 stat 完全一致，稳定复现低精度时间戳碰撞。
+    const sameStamp = { ...expect, stat: statSync(file) }
+    assert.throws(() => writeAtomicSync(file, 'new', snap.mode, sameStamp), /CONFLICT_EXTERNAL_WRITE/)
+    assert.equal(readFileSync(file, 'utf8'), 'two')
+    writeFileSync(file, 'different size')
+    assert.throws(save, /CONFLICT_EXTERNAL_WRITE/)
+    writeFileSync(file + '.external', 'two')
+    renameSync(file + '.external', file)
+    assert.throws(save, /CONFLICT_EXTERNAL_WRITE/)
+    assert.equal(readFileSync(file, 'utf8'), 'two')
+    unlinkSync(file)
+    assert.throws(save, /CONFLICT_EXTERNAL_WRITE/)
+    writeFileSync(file, 'one')
+    save()
+    assert.equal(readFileSync(file, 'utf8'), 'new')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('execFile 同步拒绝参数后下次调用重新探测 CLI 路径', async () => {
+  const previous = process.env.ORCA_CLI_COMMAND
+  const invalidArgs = ['\0']
+  try {
+    const before = resolveOrcaBinary()
+    process.env.ORCA_CLI_COMMAND = before === process.execPath ? process.cwd() : process.execPath
+    await assert.rejects(defaultCliRunner(invalidArgs), /null bytes/)
+    assert.equal(resolveOrcaBinary(), process.env.ORCA_CLI_COMMAND)
+  } finally {
+    if (previous === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = previous
+    await assert.rejects(defaultCliRunner(invalidArgs), /null bytes/)
   }
 })
